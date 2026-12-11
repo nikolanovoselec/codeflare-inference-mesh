@@ -15,7 +15,7 @@ const ACTION_DEPENDENCY_REVIEW = 'actions/dependency-review-action@a1d282b36b6f3
 const ACTION_CODEQL_INIT = 'github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066'
 const ACTION_CODEQL_ANALYZE = 'github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066'
 const ACTION_CODEQL_UPLOAD_SARIF = 'github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066'
-const ACTION_SCORECARD = 'ossf/scorecard-action@fa7117db83c52d787ae5a89f350999701505d78e'
+const ACTION_SCORECARD = 'ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5'
 
 type Step = {
   readonly if?: string
