@@ -12,9 +12,9 @@ const ACTION_SETUP_NODE = 'actions/setup-node@949feb2413d6458794dcd2491c4babbbce
 const ACTION_SETUP_GO = 'actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e'
 const ACTION_UPLOAD_ARTIFACT = 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
 const ACTION_DEPENDENCY_REVIEW = 'actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294'
-const ACTION_CODEQL_INIT = 'github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066'
-const ACTION_CODEQL_ANALYZE = 'github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066'
-const ACTION_CODEQL_UPLOAD_SARIF = 'github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066'
+const ACTION_CODEQL_INIT = 'github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea'
+const ACTION_CODEQL_ANALYZE = 'github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea'
+const ACTION_CODEQL_UPLOAD_SARIF = 'github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea'
 const ACTION_SCORECARD = 'ossf/scorecard-action@fa7117db83c52d787ae5a89f350999701505d78e'
 
 type Step = {
