@@ -12,9 +12,9 @@ const ACTION_SETUP_NODE = 'actions/setup-node@949feb2413d6458794dcd2491c4babbbce
 const ACTION_SETUP_GO = 'actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e'
 const ACTION_UPLOAD_ARTIFACT = 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
 const ACTION_DEPENDENCY_REVIEW = 'actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294'
-const ACTION_CODEQL_INIT = 'github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066'
-const ACTION_CODEQL_ANALYZE = 'github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066'
-const ACTION_CODEQL_UPLOAD_SARIF = 'github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066'
+const ACTION_CODEQL_INIT = 'github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea'
+const ACTION_CODEQL_ANALYZE = 'github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea'
+const ACTION_CODEQL_UPLOAD_SARIF = 'github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea'
 const ACTION_SCORECARD = 'ossf/scorecard-action@fa7117db83c52d787ae5a89f350999701505d78e'
 
 type Step = {
@@ -174,9 +174,9 @@ describe('workflow contract values', () => {
     // The gate blocks only for the results it explicitly asserts, so assert quality is one of them.
     expect(stepByName(ci.jobs.test!, 'Require required checks')?.run).toContain('test "${{ needs.quality.result }}" = "success"')
     expect(stepUses(ci.jobs.agent!)).toEqual(expect.arrayContaining([ACTION_CHECKOUT, ACTION_SETUP_GO]))
-    expect(ci.jobs.agent!.steps.find((step) => step.uses === ACTION_SETUP_GO)?.with).toEqual({ 'go-version': '1.26.11', 'cache-dependency-path': 'packages/node-agent/go.mod' })
-    expect(ci.jobs.packaging!.steps.find((step) => step.uses === ACTION_SETUP_GO)?.with).toEqual({ 'go-version': '1.26.11', 'cache-dependency-path': 'packages/node-agent/go.mod' })
-    expect(ci.jobs['vulnerability-checks']!.steps.find((step) => step.uses === ACTION_SETUP_GO)?.with).toEqual({ 'go-version': '1.26.11', 'cache-dependency-path': 'packages/node-agent/go.mod' })
+    expect(ci.jobs.agent!.steps.find((step) => step.uses === ACTION_SETUP_GO)?.with).toEqual({ 'go-version': '1.26.12', 'cache-dependency-path': 'packages/node-agent/go.mod' })
+    expect(ci.jobs.packaging!.steps.find((step) => step.uses === ACTION_SETUP_GO)?.with).toEqual({ 'go-version': '1.26.12', 'cache-dependency-path': 'packages/node-agent/go.mod' })
+    expect(ci.jobs['vulnerability-checks']!.steps.find((step) => step.uses === ACTION_SETUP_GO)?.with).toEqual({ 'go-version': '1.26.12', 'cache-dependency-path': 'packages/node-agent/go.mod' })
     expect(ci.jobs['dependency-review']!.permissions).toEqual({ contents: 'read', 'pull-requests': 'read' })
     expect(ci.jobs.agent!.steps.map((step) => step.name ?? step.uses)).toEqual(expect.arrayContaining(['Go test', 'Go vet', 'Go race tests', 'Build command']))
     expect(ci.jobs.packaging!.steps.map((step) => step.name ?? step.uses)).toEqual(expect.arrayContaining(['Build staged binary', 'Create archive and checksums', 'Version command', ACTION_UPLOAD_ARTIFACT]))
@@ -214,7 +214,7 @@ describe('workflow contract values', () => {
     expect(runShellBlock(guardRun, { ...guardEnv, EVENT_NAME: 'workflow_dispatch', INPUT_ENVIRONMENT: 'production', GITHUB_REF: 'refs/heads/feature' }).status).toBe(1)
     expect(runShellBlock(guardRun, { EVENT_NAME: 'workflow_run', INPUT_ENVIRONMENT: '', GITHUB_REF: 'refs/heads/main', WORKFLOW_RUN_CONCLUSION: 'success', WORKFLOW_RUN_EVENT: 'push', WORKFLOW_RUN_REPOSITORY: 'nikolanovoselec/codeflare-inference-mesh', EXPECTED_REPOSITORY: 'nikolanovoselec/codeflare-inference-mesh' }).status).toBe(0)
     expect(runShellBlock(guardRun, { EVENT_NAME: 'workflow_run', INPUT_ENVIRONMENT: '', GITHUB_REF: 'refs/heads/main', WORKFLOW_RUN_CONCLUSION: 'success', WORKFLOW_RUN_EVENT: 'pull_request', WORKFLOW_RUN_REPOSITORY: 'nikolanovoselec/codeflare-inference-mesh', EXPECTED_REPOSITORY: 'nikolanovoselec/codeflare-inference-mesh' }).status).toBe(1)
-    expect(deployJob.steps.find((step) => step.uses === ACTION_SETUP_GO)?.with).toEqual({ 'go-version': '1.26.11', 'cache-dependency-path': 'packages/node-agent/go.mod' })
+    expect(deployJob.steps.find((step) => step.uses === ACTION_SETUP_GO)?.with).toEqual({ 'go-version': '1.26.12', 'cache-dependency-path': 'packages/node-agent/go.mod' })
     expect(stepByName(deployJob, 'Install router dependencies')?.run).toBe('npm ci')
     expect(stepNames.indexOf('Resolve deploy settings')).toBeGreaterThan(stepNames.indexOf(ACTION_CHECKOUT))
     expect(stepNames.indexOf('Publish GitHub Release')).toBeGreaterThan(-1)
@@ -564,7 +564,7 @@ describe('workflow contract values', () => {
     expect(stepByName(fuzz.jobs['router-fuzz']!, 'Install dependencies')?.run).toBe('npm ci')
     expect(stepByName(fuzz.jobs['router-fuzz']!, 'Run router fuzz corpus')).toMatchObject({ 'working-directory': 'packages/router-worker' })
     expect(fuzz.jobs['agent-fuzz']).toHaveProperty('defaults.run.working-directory', 'packages/node-agent')
-    expect(fuzz.jobs['agent-fuzz']!.steps.find((step) => step.uses === ACTION_SETUP_GO)?.with).toEqual({ 'go-version': '1.26.11', 'cache-dependency-path': 'packages/node-agent/go.mod' })
+    expect(fuzz.jobs['agent-fuzz']!.steps.find((step) => step.uses === ACTION_SETUP_GO)?.with).toEqual({ 'go-version': '1.26.12', 'cache-dependency-path': 'packages/node-agent/go.mod' })
     expect(stepByName(fuzz.jobs['agent-fuzz']!, 'Run agent fuzz targets')).toBeDefined()
   })
 
