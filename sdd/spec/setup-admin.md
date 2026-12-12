@@ -608,7 +608,7 @@ This domain covers first-run setup, admin access, node setup tokens, Cloudflare 
 
 **Dependencies:** [REQ-ADM-007](#req-adm-007-operator-dashboard), [REQ-GWY-003](gateway.md#req-gwy-003-dynamic-route-automation)
 
-**Verification:** Automated test
+**Verification:** Automated: [Console API and Gateway errors](../../packages/router-worker/src/router-admin-console.test.ts), [Model errors](../../packages/router-worker/src/admin-ui-models.test.ts), [Mesh server errors](../../packages/router-worker/src/admin-ui-mesh.test.ts), [Action feedback](../../packages/router-worker/src/admin-ui-shell.test.ts), [Speed Test feedback](../../packages/router-worker/src/admin-ui-playground.test.ts)
 
 **Status:** Implemented
 

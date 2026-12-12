@@ -475,13 +475,13 @@ func TestREQNODE018StrataDraftFetchFailurePointsToServiceLog(t *testing.T) {
 
 func TestREQNODE018StrataSetupRequiresPreparedMTPRuntime(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		missing bool
-		convert bool
+		name, cause, converterOutput string
+		missing, convert             bool
 	}{
 		{name: "accepts setup with its required MTP runtime"},
-		{name: "rejects successful setup with a missing MTP runtime file", missing: true},
-		{name: "points to the journal when the MTP converter exits zero without its output", missing: true, convert: true},
+		{name: "rejects successful setup with a missing MTP runtime file", missing: true, cause: "prepared Strata MTP is missing dense.bin"},
+		{name: "points to the journal when the MTP converter exits zero without its output", convert: true, cause: "Strata MTP companion did not produce its runtime"},
+		{name: "points to the journal when the converter writes an empty payload", convert: true, converterOutput: "empty", cause: "prepared Strata MTP payload is not a nonempty file"},
 	} {
 		t.Run("REQ-NODE-018: "+tc.name, func(t *testing.T) {
 			profile, prepared, dense, _ := strataPreparedMTPFixture(t)
@@ -506,11 +506,17 @@ func TestREQNODE018StrataSetupRequiresPreparedMTPRuntime(t *testing.T) {
 			const setup = `#!/bin/sh
 case "$1" in
   */setup.py) shift;;
-  */tools/mtp_rt.py) printf '%s\n' 'local-only converter output' >&2; exit 0;;
+  */tools/mtp_rt.py)
+    printf '%s\n' 'local-only converter output' >&2
+    if [ "$STRATA_TEST_CONVERTER_OUTPUT" = empty ]; then
+      [ "$4" = --out ] && mkdir -p "$5" && : > "$5/dense.bin" || exit 4
+    fi
+    exit 0;;
   *) exit 2;;
 esac
 while [ "$#" -gt 1 ]; do
   if [ "$1" = --data-dir ] && [ "$2" = "$STRATA_TEST_DATA" ]; then
+    printf '%s\n' 'local-only setup output' >&2
     printf '%s\n' "$STRATA_TEST_DONE"
     exit 0
   fi
@@ -533,13 +539,14 @@ exit 3
 				files = map[string]string{"mtpFile": filepath.Join(root, "mtp.gguf")}
 			}
 			out, err := prepareStrataModel(ctx, profile, model, control, filepath.Join(control, "bin", "strata"), root, data, root,
-				[]string{"STRATA_TEST_DONE=" + string(done), "STRATA_TEST_DATA=" + data}, files)
-			if tc.convert && (err == nil || !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "Check the node agent service log") || strings.Contains(err.Error(), "local-only converter output")) {
-				t.Fatalf("expected MTP output failure and local journal guidance, got %v", err)
-			}
-			if tc.missing {
-				if err == nil || len(out) != 0 {
-					t.Fatalf("incomplete MTP runtime yielded a usable prepared profile: %s, err=%v", out, err)
+				[]string{"STRATA_TEST_DONE=" + string(done), "STRATA_TEST_DATA=" + data, "STRATA_TEST_CONVERTER_OUTPUT=" + tc.converterOutput}, files)
+			if tc.cause != "" {
+				if len(out) != 0 || err == nil || !strings.Contains(err.Error(), tc.cause) ||
+					!strings.Contains(err.Error(), "Check the node agent service log") || strings.Contains(err.Error(), "local-only") {
+					t.Fatalf("expected unusable MTP result to retain its cause and journal guidance without raw output: %s, err=%v", out, err)
+				}
+				if tc.converterOutput == "" && !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("missing output lost the underlying file error: %v", err)
 				}
 				return
 			}

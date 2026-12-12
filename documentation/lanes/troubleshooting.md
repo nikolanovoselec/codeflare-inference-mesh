@@ -77,6 +77,8 @@
 
 **Fix:** Use the request ID to inspect admin status, then start another compatible node, reactivate a deactivated one (see [Node stays orange and serves nothing](#node-stays-orange-and-serves-nothing)), or switch the public alias to a ready fallback profile. A `502 node_unreachable` instead points at WARP reachability; see [Worker cannot reach node](#worker-cannot-reach-node). ([REQ-SCH-005](../../sdd/spec/state-scheduling.md)) ([REQ-RUN-004](../../sdd/spec/runtime-profiles.md)) ([REQ-SCH-002](../../sdd/spec/state-scheduling.md))
 
+If the console **Speed Test** reports that no machine is ready, check the selected model’s deployment status, then open the machine drawer. Keep the request ID shown with the error. For Strata, see [Strata model deployment fails](#strata-model-deployment-fails). ([REQ-ADM-019](../../sdd/spec/setup-admin.md#req-adm-019-console-error-affordances))
+
 ## Node stays orange and serves nothing
 
 **Symptom:** A node shows online and heartbeats normally, but its status reads deactivated (orange/yellow), it runs no `mesh-llm` process, and it is never selected for inference.
@@ -147,7 +149,7 @@ In **Mesh & Models**, the active Strata model counts a failure from an online, u
 
 The error can identify model selection, download, or setup. For setup, MTP conversion or DFlash2 fetch without a structured error, check `journalctl -u inference-mesh-agent`; raw setup stderr stays on the node. ([REQ-NODE-018](../../sdd/spec/node-agent.md#req-node-018-strata-native-provisioning))
 
-If automatic CPU vision selection finds multiple projectors, choose a compatible candidate from the error. If a saved projector path is unavailable, replace it with an exact path from the pinned revision. If no compatible projector exists in that revision, use text-only mode: set **Vision reader → Off** and clear **Vision projector GGUF** and **Max image tokens** if set. See [custom GGUF vision settings](configuration.md#native-strata-profiles). ([REQ-NODE-018](../../sdd/spec/node-agent.md#req-node-018-strata-native-provisioning))
+If automatic CPU vision selection finds multiple projectors, check the candidates listed in the error. Even a single candidate is rejected if its publisher size or SHA-256 is missing. In **Vision projector GGUF**, enter the exact repository-relative path of a compatible, verifiable file in the pinned revision. To use text-only mode instead, set **Vision reader → Off** and clear **Vision projector GGUF** and **Max image tokens** if set. See [custom GGUF vision settings](configuration.md#native-strata-profiles). ([REQ-NODE-018](../../sdd/spec/node-agent.md#req-node-018-strata-native-provisioning))
 
 ## Direct llama.cpp model fails to load (`failed to load model`)
 

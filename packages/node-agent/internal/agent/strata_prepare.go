@@ -238,6 +238,6 @@ func prepareStrataModel(ctx context.Context,p ModelProfile,m strataModel,control
  }
  encoded,err:=json.Marshal(cfg);if err!=nil{return nil,err}
  // Do not publish completed preparation until its assets and options render.
- if _,err:=renderStrataConfig(p,cfg,root);err!=nil{return nil,err}
+ if _,err:=renderStrataConfig(p,cfg,root);err!=nil{return nil,setupFailure(err)}
  return encoded,nil
 }

@@ -481,7 +481,7 @@ This domain covers the local cross-platform service that registers nodes, proxie
 
 **Dependencies:** [REQ-NODE-013](#req-node-013-runtime-binary-bootstrap), [REQ-RUN-026](runtime-profiles.md#req-run-026-direct-strata-profiles)
 
-**Verification:** Automated: [Native packages and sources](../../packages/node-agent/internal/agent/strata_install_test.go), [Prepared model cache](../../packages/node-agent/internal/agent/strata_prepare_linux_test.go)
+**Verification:** Automated: [Native packages and sources](../../packages/node-agent/internal/agent/strata_install_test.go), [Prepared model cache](../../packages/node-agent/internal/agent/strata_prepare_linux_test.go), [Console text-only recovery](../../packages/router-worker/src/admin-ui-models.test.ts)
 
 **Status:** Implemented
 

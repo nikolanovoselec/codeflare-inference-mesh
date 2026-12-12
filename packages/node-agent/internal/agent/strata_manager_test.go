@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -562,7 +563,8 @@ func TestREQRUN027StrataWithdrawsReadinessWhenLiveEvidenceDisagrees(t *testing.T
 		change func(*strataLiveFixture)
 	}{
 		{"different instance", func(f *strataLiveFixture) { f.instanceID = "previous-instance" }},
-  {"wrong model", func(f *strataLiveFixture) { f.model = "previous-model" }},
+		{"wrong model", func(f *strataLiveFixture) { f.model = "previous-model" }},
+		{"wrong GGUF engine model despite correct API model", func(f *strataLiveFixture) { f.engineModel = "Compact.strata" }},
 		{"model listed but unloaded", func(f *strataLiveFixture) { f.modelState, f.loaded = "unloaded", false }},
 		{"undersized context in models", func(f *strataLiveFixture) { f.modelContext = 8192 }},
 		{"undersized context in status", func(f *strataLiveFixture) { f.statusContext = 8192 }},
