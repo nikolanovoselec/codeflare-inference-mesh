@@ -169,7 +169,7 @@ type strataLaunch struct {
 	proc strataFixtureProcess
 }
 
-func managerWithStrataFixture(t *testing.T, profile ModelProfile, exe string, args []string, withPreparedDrafter bool, launches chan<- strataLaunch) RuntimeManager {
+func managerWithStrataFixture(t *testing.T, profile ModelProfile, exe string, args []string, withPreparedDrafter bool, launches chan<- strataLaunch) *StrataManager {
 	t.Helper()
 	dataDir := t.TempDir()
 	prepared := filepath.Join(dataDir, "prepared.json")
@@ -222,6 +222,57 @@ func managerWithStrataFixture(t *testing.T, profile ModelProfile, exe string, ar
 		_ = manager.Stop(ctx)
 	})
 	return manager
+}
+
+func TestREQRUN027StrataDoesNotLaunchAfterStoppingDuringPreparation(t *testing.T) {
+	t.Run("REQ-RUN-027: a scheduled Strata launch cannot cross the stopping transition", func(t *testing.T) {
+		const model = "qwen4-35b-a3b:Balanced"
+		profile := strataProfileFixture(t, model, `{"modelRef":"qwen4-35b-a3b:Balanced","bindPort":4419,"drafting":"off","vision":"off"}`)
+		launches := make(chan strataLaunch, 1)
+		manager := managerWithStrataFixture(t, profile, "component:strata-q4-lite/strata-q4-lite", []string{"--model", "model.strata", "--ple-gguf", "ple.gguf"}, false, launches)
+		prepared := manager.prepared
+		manager.prepared = strataProvision{}
+		preparing, resume := make(chan struct{}), make(chan struct{})
+		manager.provision = func(context.Context, string, ModelProfile) (strataProvision, error) {
+			close(preparing)
+			// Successful preparation can race with withdrawal; don't depend on the
+			// provisioner noticing cancellation before returning its result.
+			<-resume
+			return prepared, nil
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		if err := manager.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-preparing:
+		case <-ctx.Done():
+			close(resume)
+			t.Fatal("Strata did not reach preparation")
+		}
+		manager.mu.Lock()
+		done := manager.lifetime.done
+		manager.mu.Unlock()
+
+		// Reconciliation withdraws admission before it drains and calls Stop.
+		// Do not call Stop here: that would mask a launch in the drain window.
+		manager.SetState("stopping")
+		close(resume)
+		select {
+		case launch := <-launches:
+			t.Fatalf("Strata launched Control after entering stopping: %q", launch.argv)
+		case <-done:
+		case <-ctx.Done():
+			t.Fatal("scheduled Strata launch did not settle after preparation returned")
+		}
+		select {
+		case launch := <-launches:
+			t.Fatalf("Strata launched Control after entering stopping: %q", launch.argv)
+		default:
+		}
+	})
 }
 
 func waitForStrataLaunch(t *testing.T, ctx context.Context, launches <-chan strataLaunch) strataLaunch {

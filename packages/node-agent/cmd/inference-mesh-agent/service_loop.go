@@ -188,6 +188,13 @@ func (s *serviceLoop) startCurrentRuntime(ctx context.Context, m agent.RuntimeMa
 		return nil
 	}
 	if direct, ok := m.(*agent.StrataManager); ok {
+		// Check replacement ownership before taking the state lock: an outgoing
+		// manager stays published until the new owner's Start has returned.
+		s.restartMu.Lock()
+		defer s.restartMu.Unlock()
+		if s.restartPending {
+			return nil
+		}
 		s.stateMu.RLock()
 		defer s.stateMu.RUnlock()
 		profile, selected := agent.SelectedProfile(*s.cfg)

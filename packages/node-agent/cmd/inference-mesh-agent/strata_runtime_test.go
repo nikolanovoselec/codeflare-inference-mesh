@@ -258,6 +258,66 @@ func TestREQRUN027StrataRestartDoesNotLaunchAfterDeactivation(t *testing.T) {
 	}
 }
 
+func TestREQRUN027DashboardStartLeavesOutgoingStrataStoppedDuringSameProfileReload(t *testing.T) {
+	t.Run("REQ-RUN-027: dashboard Start leaves the outgoing runtime stopped during a same-profile reload", func(t *testing.T) {
+		// No native settings are needed: a stray Start will change the state but
+		// provisioning will fail validation before touching hardware or the network.
+		profile := agent.ModelProfile{ID: "strata-profile", Version: 3, UpstreamModel: "qwen4-35b-a3b:Balanced", Runtime: "strata", Active: true}
+		cfg := agent.Config{
+			Profiles: []agent.ModelProfile{profile}, ActiveProfileIDs: []string{profile.ID},
+			DashboardAddress: "127.0.0.1:17777", DashboardToken: "test-dashboard-token",
+		}
+		outgoing := agent.NewStrataManager(profile, t.TempDir())
+		outgoing.SetState("starting")
+		loop := newLoopForTest(t, cfg, &agent.ActiveCounter{}, outgoing, nil, nil)
+		loop.loadState.SetStarting(profile)
+		if !beginRestart(&loop.restartMu, &loop.restartPending) {
+			t.Fatal("could not claim the same-profile reload")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		stopped, resume, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		replacement := agent.NewStrataManager(profile, t.TempDir())
+		go func() {
+			defer close(finished)
+			defer finishRestart(&loop.restartMu, &loop.restartPending)
+			loop.finishStrataRestart(ctx, cfg, profile, outgoing, func(context.Context, agent.Config, agent.ModelProfile, *agent.MeshBootstrap) (agent.RuntimeManager, string, error) {
+				close(stopped)
+				<-resume
+				return replacement, "", nil
+			})
+		}()
+		defer func() {
+			close(resume)
+			select {
+			case <-finished:
+			case <-ctx.Done():
+				t.Error("same-profile reload did not finish")
+			}
+		}()
+		select {
+		case <-stopped:
+		case <-ctx.Done():
+			t.Fatal("reload did not stop the outgoing manager")
+		}
+		if got := outgoing.State(); got != "stopped" {
+			t.Fatalf("before dashboard Start, outgoing Strata state = %q, want stopped", got)
+		}
+
+		handler := agent.DashboardHandler(func() agent.DashboardStatus { return loop.dashboardStatus("test") }, &currentRuntimeController{loop: loop})
+		req := httptest.NewRequest(http.MethodPost, "http://"+cfg.DashboardAddress+"/api/runtime/start", nil).WithContext(ctx)
+		req.Header.Set("x-inference-mesh-dashboard-token", cfg.DashboardToken)
+		out := httptest.NewRecorder()
+		handler.ServeHTTP(out, req)
+		if out.Code != http.StatusOK {
+			t.Fatalf("dashboard Start = HTTP %d: %s", out.Code, out.Body.String())
+		}
+		if got := outgoing.State(); got != "stopped" {
+			t.Fatalf("dashboard Start revived outgoing Strata during reload: state = %q", got)
+		}
+	})
+}
+
 func TestREQRUN027StrataProxyAdmitsOnlyAuthenticatedInferenceWithoutCallerCredentials(t *testing.T) {
 	const events = "data: {\"choices\":[]}\n\ndata: [DONE]\n\n"
 	seen := make(chan http.Header, 4)

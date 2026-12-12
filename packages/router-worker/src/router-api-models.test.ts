@@ -298,11 +298,22 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
   }
   async function setup() {
     let hubCommit = 'a'.repeat(40)
+    let pendingLookup: (() => Promise<Response>) | undefined
     const hubRequests: string[] = []
-    const { router } = routerFixture({ strataHubFetcher: async (target) => {
+    const { router, store } = routerFixture({ strataHubFetcher: async (target) => {
       hubRequests.push(String(target))
-      return Response.json({ sha: hubCommit })
+      const pending = pendingLookup
+      pendingLookup = undefined
+      return pending ? pending() : Response.json({ sha: hubCommit })
     } })
+    const pauseHub = () => {
+      let started!: () => void
+      let respond!: (response: Response) => void
+      const entered = new Promise<void>((resolve) => { started = resolve })
+      const response = new Promise<Response>((resolve) => { respond = resolve })
+      pendingLookup = () => { started(); return response }
+      return { entered, release: (sha: string) => respond(Response.json({ sha })) }
+    }
     const { token } = await mintKey(router)
     const post = (path: string, body: unknown, credential: string) => router(new Request(`https://router.test${path}`, {
       method: 'POST', headers: { ...bearer(credential), 'content-type': 'application/json' }, body: JSON.stringify(body)
@@ -325,7 +336,10 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
       expect(response.status).toBe(201)
       return (await response.json() as { model: { id: string } }).model
     }
-    return { add, config, list, create, mutate, hubRequests, moveHubRef: (commit: string) => { hubCommit = commit } }
+    const remove = (id: string) => surface === 'API'
+      ? apiDeleteModel(router, token, id)
+      : post('/admin/profiles/delete', { profileId: id }, 'admin-secret')
+    return { add, config, list, create, mutate, remove, hubRequests, pauseHub, store, moveHubRef: (commit: string) => { hubCommit = commit } }
   }
 
   it('REQ-RUN-026: pins a mutable Hub revision once and preserves the exact commit across unrelated edits', async () => {
@@ -337,8 +351,51 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
     moveHubRef('b'.repeat(40))
     expect((await config(model.id, { name: 'Same source' })).status).toBe(200)
     expect((await list()).find((entry) => entry.id === model.id)).toMatchObject({ strata: { resolvedRevision: 'a'.repeat(40) } })
+    for (const revision of ['main', null]) {
+      expect((await config(model.id, { strata: { revision } })).status).toBe(200)
+      expect((await list()).find((entry) => entry.id === model.id)).toMatchObject({ strata: { resolvedRevision: 'a'.repeat(40) } })
+    }
     expect((await config(model.id, { strata: { revision: 'v1.3' } })).status).toBe(200)
     expect((await list()).find((entry) => entry.id === model.id)).toMatchObject({ strata: { revision: 'v1.3', resolvedRevision: 'b'.repeat(40) } })
+  })
+
+  it('REQ-RUN-026: a delayed custom add cannot replace the first committed profile', async () => {
+    const { add, create, list, pauseHub, store } = await setup()
+    const modelRef = 'owner/Qwen4-35B-A3B-GGUF:IQ4_XS'
+    const lookup = pauseHub()
+    const delayed = add({ modelRef, name: 'Delayed' })
+    await lookup.entered
+    const winner = await create({ modelRef, name: 'Winner' })
+    lookup.release('b'.repeat(40))
+    const refused = await delayed
+    expect(refused.status).toBe(409)
+    expect(await refused.json()).toMatchObject({ error: 'duplicate_profile', profileId: winner.id })
+    expect((await list()).find((entry) => entry.id === winner.id)).toMatchObject({ displayName: 'Winner', strata: { resolvedRevision: 'a'.repeat(40) } })
+    expect(store.audit.filter((event) => event.type === 'profile_added' && event.target === winner.id)).toHaveLength(1)
+  })
+
+  it('REQ-RUN-026: a delayed custom edit cannot overwrite a committed edit or restore a deleted profile', async () => {
+    const { create, config, list, remove, pauseHub, store } = await setup()
+    const model = await create({ modelRef: 'owner/Qwen4-35B-A3B-GGUF:IQ4_XS' })
+    const lookup = pauseHub()
+    const delayed = config(model.id, { name: 'Delayed', strata: { revision: 'v2' } })
+    await lookup.entered
+    expect((await config(model.id, { name: 'Winner', strata: { revision: 'c'.repeat(40) } })).status).toBe(200)
+    lookup.release('b'.repeat(40))
+    const refused = await delayed
+    expect(refused.status).toBe(409)
+    expect(await refused.json()).toMatchObject({ error: 'profile_changed' })
+    expect((await list()).find((entry) => entry.id === model.id)).toMatchObject({ displayName: 'Winner', strata: { resolvedRevision: 'c'.repeat(40) } })
+
+    const removalLookup = pauseHub()
+    const afterRemoval = config(model.id, { strata: { revision: 'v3' } })
+    await removalLookup.entered
+    const removed = await remove(model.id)
+    removalLookup.release('d'.repeat(40))
+    expect(removed.status).toBe(200)
+    expect((await afterRemoval).status).toBe(409)
+    expect((await list()).some((entry) => entry.id === model.id)).toBe(false)
+    expect(store.audit.filter((event) => event.type === 'profile_configured' && event.target === model.id)).toHaveLength(1)
   })
 
   it('REQ-RUN-026: does not save a custom profile when the provider cannot pin its revision', async () => {

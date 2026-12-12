@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -23,11 +24,12 @@ type strataPreparedFile struct {
 type strataPreparationStamp struct {
 	Config string                        `json:"config"`
 	Files  map[string]strataPreparedFile `json:"files"`
+	Bindings map[string]string `json:"bindings"`
 }
 
-// Snapshot the inputs named by the final launch plan, not unrelated data or
-// mutable output such as logs. Relative engine inputs resolve from its cwd.
-func strataPreparedFiles(ctx context.Context, rendered []byte, root string) (map[string]strataPreparedFile, error) {
+// Inventory the logical files named by the launch plan and the target each path
+// currently selects. Relative engine inputs resolve from its cwd.
+func strataPreparedBindings(ctx context.Context, rendered []byte, root string) (map[string]string, error) {
 	var cfg struct {
 		Cwd       string   `json:"cwd"`
 		Tokenizer string   `json:"tokenizer"`
@@ -59,42 +61,7 @@ func strataPreparedFiles(ctx context.Context, rendered []byte, root string) (map
 			inputs = append(inputs, arg)
 		}
 	}
-	files := make(map[string]strataPreparedFile)
-	add := func(name string) error {
-		resolved, err := ownedStrataPath(name, root)
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(root, resolved)
-		if err != nil {
-			return err
-		}
-		if _, ok := files[rel]; ok {
-			return nil
-		}
-		f, err := os.Open(resolved)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		stat, err := f.Stat()
-		if err != nil {
-			return err
-		}
-		if !stat.Mode().IsRegular() {
-			return fmt.Errorf("Strata prepared input is not a regular file: %s", rel)
-		}
-		h := sha256.New()
-		n, err := io.Copy(h, strataContextReader{ctx, f})
-		if err != nil {
-			return err
-		}
-		if n != stat.Size() {
-			return fmt.Errorf("Strata prepared input changed during verification: %s", rel)
-		}
-		files[rel] = strataPreparedFile{n, hex.EncodeToString(h.Sum(nil))}
-		return nil
-	}
+	bindings := make(map[string]string)
 	for _, input := range inputs {
 		if input == "" {
 			continue
@@ -110,15 +77,75 @@ func strataPreparedFiles(ctx context.Context, rendered []byte, root string) (map
 			if entry.IsDir() {
 				return ctx.Err()
 			}
-			return add(name)
+			member, err := filepath.Rel(resolved, name)
+			if err != nil {
+				return err
+			}
+			logical, err := filepath.Rel(root, filepath.Join(input, member))
+			if err != nil || logical == "." || !filepath.IsLocal(logical) {
+				return fmt.Errorf("invalid Strata prepared input path: %s", input)
+			}
+			target, err := ownedStrataPath(name, root)
+			if err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(root, target)
+			if err != nil || rel == "." || !filepath.IsLocal(rel) {
+				return fmt.Errorf("invalid resolved Strata prepared input: %s", name)
+			}
+			bindings[logical] = rel
+			return ctx.Err()
 		}); err != nil {
 			return nil, err
 		}
 	}
-	if len(files) == 0 {
+	if len(bindings) == 0 {
 		return nil, errors.New("Strata preparation named no launch files")
 	}
-	return files, nil
+	return bindings, nil
+}
+
+func snapshotStrataPreparation(ctx context.Context, rendered []byte, root string) (strataPreparationStamp, error) {
+	bindings, err := strataPreparedBindings(ctx, rendered, root)
+	if err != nil {
+		return strataPreparationStamp{}, err
+	}
+	files := make(map[string]strataPreparedFile)
+	for _, rel := range bindings {
+		if _, ok := files[rel]; ok {
+			continue
+		}
+		file, err := hashStrataPreparedFile(ctx, filepath.Join(root, rel))
+		if err != nil {
+			return strataPreparationStamp{}, err
+		}
+		files[rel] = file
+	}
+	return strataPreparationStamp{Config: strataIdentity(json.RawMessage(rendered)), Files: files, Bindings: bindings}, nil
+}
+
+func hashStrataPreparedFile(ctx context.Context, path string) (strataPreparedFile, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return strataPreparedFile{}, err
+	}
+	defer f.Close()
+	stat, err := f.Stat()
+	if err != nil {
+		return strataPreparedFile{}, err
+	}
+	if !stat.Mode().IsRegular() {
+		return strataPreparedFile{}, fmt.Errorf("Strata prepared input is not a regular file: %s", path)
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, strataContextReader{ctx, f})
+	if err != nil {
+		return strataPreparedFile{}, err
+	}
+	if n != stat.Size() {
+		return strataPreparedFile{}, fmt.Errorf("Strata prepared input changed during verification: %s", path)
+	}
+	return strataPreparedFile{n, hex.EncodeToString(h.Sum(nil))}, nil
 }
 
 func staleStrataPreparedFiles(ctx context.Context, root string, files map[string]strataPreparedFile) ([]string, error) {
@@ -154,10 +181,27 @@ func reuseStrataPreparation(ctx context.Context, p ModelProfile, prepared, root,
 	}
 	err = json.NewDecoder(io.LimitReader(f, 16<<20)).Decode(&stamp)
 	_ = f.Close()
-	if err != nil || len(stamp.Files) == 0 {
+	if err != nil || len(stamp.Files) == 0 || len(stamp.Bindings) == 0 {
 		return false, nil
 	}
-	stale, err := staleStrataPreparedFiles(ctx, root, stamp.Files)
+	rendered, err := renderStrataProfile(p, prepared, root)
+	if err != nil || stamp.Config != strataIdentity(json.RawMessage(rendered)) {
+		return false, nil
+	}
+	bindings, err := strataPreparedBindings(ctx, rendered, root)
+	if err != nil || !maps.Equal(bindings, stamp.Bindings) {
+		return false, ctx.Err()
+	}
+	// Never hash or repair a historical target not selected by this launch.
+	files := make(map[string]strataPreparedFile, len(stamp.Files))
+	for _, rel := range bindings {
+		file, ok := stamp.Files[rel]
+		if !ok || file.Size < 0 || !strataDigest.MatchString(file.SHA256) {
+			return false, nil
+		}
+		files[rel] = file
+	}
+	stale, err := staleStrataPreparedFiles(ctx, root, files)
 	if err != nil {
 		return false, err
 	}
@@ -177,9 +221,5 @@ func reuseStrataPreparation(ctx context.Context, p ModelProfile, prepared, root,
 			return false, err
 		}
 	}
-	if len(stale) > 0 {
-		return false, nil
-	}
-	rendered, err := renderStrataProfile(p, prepared, root)
-	return err == nil && stamp.Config == strataIdentity(json.RawMessage(rendered)), nil
+	return len(stale) == 0, nil
 }

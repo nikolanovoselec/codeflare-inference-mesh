@@ -65,9 +65,9 @@ func provisionStrata(ctx context.Context,dataDir string,p ModelProfile)(result s
  if err:=json.Unmarshal(sourceCfg,&cfg);err!=nil{return result,err}
  rendered,err:=renderStrataConfig(p,cfg,root)
  if err!=nil{return result,err}
- verified,err:=strataPreparedFiles(ctx,rendered,root)
+ verified,err:=snapshotStrataPreparation(ctx,rendered,root)
  if err!=nil{return result,err}
- stamp,err:=json.Marshal(strataPreparationStamp{Config:strataIdentity(json.RawMessage(rendered)),Files:verified})
+ stamp,err:=json.Marshal(verified)
  if err!=nil{return result,err}
  if err:=writeStrataPrivateFile(prepared,sourceCfg);err!=nil{return result,err}
  if err:=writeStrataPrivateFile(prepared+".verified",stamp);err!=nil{return result,err}

@@ -26,6 +26,7 @@ type StrataManager struct {
  profile ModelProfile
  dataDir string
  prepared strataProvision
+ provision func(context.Context, string, ModelProfile) (strataProvision, error)
  launch meshLauncher
  client *http.Client
  lifetime *strataLifetime
@@ -53,7 +54,7 @@ func NewStrataManager(profile ModelProfile,dataDir string)*StrataManager {
 }
 
 func newStrataManager(profile ModelProfile,prepared,control,root string,launch meshLauncher)*StrataManager {
- return &StrataManager{profile:profile,prepared:strataProvision{prepared:prepared,control:control,root:root},launch:launch,state:"stopped",
+ return &StrataManager{profile:profile,prepared:strataProvision{prepared:prepared,control:control,root:root},provision:provisionStrata,launch:launch,state:"stopped",
   client:&http.Client{Timeout:2*time.Second, Transport:&http.Transport{DisableKeepAlives:true},CheckRedirect:func(*http.Request,[]*http.Request)error{return http.ErrUseLastResponse}}}
 }
 
@@ -114,6 +115,7 @@ func (m *StrataManager) run(ctx context.Context,run *strataLifetime,p ModelProfi
   m.clearReady();m.lifetime=nil
   switch {
   case run.stopping:m.state="stopped"
+  case run.blocked: // Preserve the lifecycle state set by withdrawal.
   case errors.Is(runErr,ErrRuntimeDependencyMissing):m.state="dependency-missing";m.lastError=runErr.Error()
   default:m.state="failed";if runErr!=nil{m.lastError=runErr.Error()}
   }
@@ -121,7 +123,7 @@ func (m *StrataManager) run(ctx context.Context,run *strataLifetime,p ModelProfi
  }()
  if prepared.prepared==""{
   prep,cancel:=context.WithTimeout(ctx,6*time.Hour)
-  prepared,runErr=provisionStrata(prep,m.dataDir,p)
+  prepared,runErr=m.provision(prep,m.dataDir,p)
   cancel()
   m.mu.Lock()
   if prepared.control!=""{m.live.StrataControlVersion=strataControl.version}
@@ -152,7 +154,7 @@ func (m *StrataManager) run(ctx context.Context,run *strataLifetime,p ModelProfi
  // The ready file's time is compared with this launch, not merely its mtime.
  started:=time.Now().Truncate(time.Millisecond)
  m.mu.Lock()
- if ctx.Err()!=nil || run.stopping{m.mu.Unlock();runErr=ctx.Err();return}
+ if ctx.Err()!=nil || run.stopping || run.blocked{m.mu.Unlock();runErr=ctx.Err();return}
  proc,err:=m.launch(ctx,prepared.control,args,prepared.env,&m.log)
  if err!=nil{m.mu.Unlock();runErr=fmt.Errorf("start Strata Control: %w",err);return}
  run.proc,run.target=proc,target

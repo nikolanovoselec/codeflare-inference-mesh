@@ -67,11 +67,11 @@ func TestREQNODE018StrataPreparedCacheRejectsMissingAndSameSizeChangedArtifacts(
 			if err != nil {
 				t.Fatal(err)
 			}
-			files, err := strataPreparedFiles(ctx, rendered, root)
+			verification, err := snapshotStrataPreparation(ctx, rendered, root)
 			if err != nil {
 				t.Fatal(err)
 			}
-			stamp, err := json.Marshal(strataPreparationStamp{Config: strataIdentity(json.RawMessage(rendered)), Files: files})
+			stamp, err := json.Marshal(verification)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -93,7 +93,7 @@ func TestREQNODE018StrataPreparedCacheRejectsMissingAndSameSizeChangedArtifacts(
 			if err != nil {
 				t.Fatal(err)
 			}
-			if stale, err := staleStrataPreparedFiles(ctx, root, files); err != nil || !slices.Equal(stale, []string{changed}) {
+			if stale, err := staleStrataPreparedFiles(ctx, root, verification.Files); err != nil || !slices.Equal(stale, []string{changed}) {
 				t.Fatalf("invalidated paths = %q, err=%v; want %q", stale, err, changed)
 			}
 			if usable, err := reuseStrataPreparation(ctx, profile, prepared, root, root); err != nil || usable {
@@ -107,6 +107,85 @@ func TestREQNODE018StrataPreparedCacheRejectsMissingAndSameSizeChangedArtifacts(
 			}
 			if usable, err := reuseStrataPreparation(ctx, profile, prepared, root, root); err != nil || !usable {
 				t.Fatalf("regenerated preparation is not reusable: %v", err)
+			}
+		})
+	}
+}
+
+func TestREQNODE018StrataPreparedCacheRejectsChangedInputBindings(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		retarget bool
+	}{
+		{name: "rejects a retargeted relative engine input with identical bytes", retarget: true},
+		{name: "rejects a vanished directory member even when its target survives"},
+	} {
+		t.Run("REQ-NODE-018: "+tc.name, func(t *testing.T) {
+			profile, prepared, dense, shard := strataPreparedMTPFixture(t)
+			root := filepath.Dir(prepared)
+			cwd := filepath.Dir(shard)
+			original := filepath.Join(cwd, "original-artifact")
+			const data = "unchanged artifact bytes"
+			if err := os.WriteFile(original, []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			artifacts := []string{original}
+			replacement := filepath.Join(cwd, "replacement-artifact")
+			link := filepath.Join(filepath.Dir(dense), "manifest.json")
+			if tc.retarget {
+				if err := os.WriteFile(replacement, []byte(data), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				artifacts = append(artifacts, replacement)
+				// The config already refers to shard1.gguf relative to the engine cwd.
+				link = shard
+				if err := os.Remove(link); err != nil {
+					t.Fatal(err)
+				}
+			}
+			target, err := filepath.Rel(filepath.Dir(link), original)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+
+			ctx := context.Background()
+			rendered, err := renderStrataProfile(profile, prepared, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stamp, err := snapshotStrataPreparation(ctx, rendered, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			encoded, err := json.Marshal(stamp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := writeStrataPrivateFile(prepared+".verified", encoded); err != nil {
+				t.Fatal(err)
+			}
+			if usable, err := reuseStrataPreparation(ctx, profile, prepared, root, root); err != nil || !usable {
+				t.Fatalf("unchanged preparation is not reusable: usable=%t err=%v", usable, err)
+			}
+
+			if err := os.Remove(link); err != nil {
+				t.Fatal(err)
+			}
+			if tc.retarget {
+				if err := os.Symlink(filepath.Base(replacement), link); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if usable, err := reuseStrataPreparation(ctx, profile, prepared, root, root); err != nil || usable {
+				t.Fatalf("changed binding must cause a cache miss: usable=%t err=%v", usable, err)
+			}
+			for _, artifact := range artifacts {
+				if got, err := os.ReadFile(artifact); err != nil || string(got) != data {
+					t.Errorf("cache miss damaged intact artifact %s: contents=%q err=%v", artifact, got, err)
+				}
 			}
 		})
 	}

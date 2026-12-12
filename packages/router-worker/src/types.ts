@@ -422,6 +422,7 @@ export interface Store {
   getProfileByPublicModel(publicModel: string): Promise<ModelProfile | undefined>
   listProfiles(): Promise<readonly ModelProfile[]>
   setProfile(profile: ModelProfile): Promise<void>
+  setProfileIfCurrent(profile: ModelProfile, expected: ModelProfile | null): Promise<boolean>
   setActiveProfile(profileId: string, rolloutPercent: number): Promise<void>
   deleteProfile(profileId: string): Promise<void>
   listNodes(now: number): Promise<readonly NodeRecord[]>

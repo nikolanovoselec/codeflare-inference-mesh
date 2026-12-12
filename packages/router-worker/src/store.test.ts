@@ -58,10 +58,18 @@ class FakeD1Statement {
       if (row) this.db.tokens.set(key, { ...row, active: 0 })
       return ok()
     }
-    if (q.startsWith('INSERT OR REPLACE INTO model_profiles')) {
+    if (q.startsWith('INSERT OR REPLACE INTO model_profiles') || q.startsWith('INSERT INTO model_profiles')) {
+      if (q.endsWith('ON CONFLICT(id) DO NOTHING') && this.db.profiles.has(text(values[0]))) return ok(0)
       this.db.profiles.set(text(values[0]), { profile_json: text(values[1]), active: number(values[2]), rollout_percent: number(values[3]), version: number(values[4]), updated_at: number(values[5]) })
-      return ok()
+      return ok(1)
     }
+    if (q.startsWith('UPDATE model_profiles SET')) {
+      const id = text(values[5])
+      if (this.db.profiles.get(id)?.profile_json !== values[6]) return ok(0)
+      this.db.profiles.set(id, { profile_json: text(values[0]), active: number(values[1]), rollout_percent: number(values[2]), version: number(values[3]), updated_at: number(values[4]) })
+      return ok(1)
+    }
+    if (q === 'DELETE FROM model_profiles WHERE id = ?') return ok(this.db.profiles.delete(text(values[0])) ? 1 : 0)
     if (q.startsWith('INSERT OR REPLACE INTO nodes')) {
       this.db.nodes.set(text(values[0]), { node_json: text(values[1]), status: text(values[2]), mesh_ip: text(values[3]), inference_port: number(values[4]), in_flight: number(values[5]), capacity: number(values[6]), last_seen_at: number(values[7]), updated_at: number(values[8]) })
       return ok()
@@ -130,8 +138,8 @@ class FakeD1Statement {
   }
 }
 
-function ok(): D1Result {
-  return { success: true, meta: {} } as D1Result
+function ok(changes = 0): D1Result {
+  return { success: true, meta: { changes } } as D1Result
 }
 
 function tokenKey(kind: string, id: string): string {
@@ -202,6 +210,24 @@ describe('D1 store behavioral contracts', () => {
     expect(await reader.listAudit(1)).toEqual([audit])
     expect(selection.node?.id).toBe('node-a')
     expect(selection.profile?.upstreamModel).toBe(profile.upstreamModel)
+  })
+
+  it('REQ-RUN-026 conditionally stores a profile without overwriting a competing generation or recreating a deleted row', async () => {
+    const db = new FakeD1Database()
+    const store = new D1Store(db as unknown as D1Database, () => 1)
+    const initial = { ...DEFAULT_MODEL_PROFILES[0]!, id: 'strata-conditional', version: 1 }
+    const changed = { ...initial, version: 2, displayName: 'Committed edit' }
+    expect(await store.setProfileIfCurrent(initial, null)).toBe(true)
+    expect(await store.setProfileIfCurrent({ ...initial, displayName: 'Concurrent insert' }, null)).toBe(false)
+    expect(await store.setProfileIfCurrent(changed, initial)).toBe(true)
+    expect(await store.setProfileIfCurrent({ ...changed, displayName: 'Stale edit' }, initial)).toBe(false)
+    expect(await store.getProfileById(initial.id)).toMatchObject(changed)
+    await store.deleteProfile(initial.id)
+    expect(await store.setProfileIfCurrent({ ...changed, version: 3 }, changed)).toBe(false)
+    const recreated = { ...initial, displayName: 'New profile' }
+    expect(await store.setProfileIfCurrent(recreated, null)).toBe(true)
+    expect(await store.setProfileIfCurrent(changed, initial)).toBe(false)
+    expect(await store.getProfileById(initial.id)).toMatchObject(recreated)
   })
 
   it('REQ-SEC-002 listNodes excludes revoked tombstone rows that getNode can still reach', async () => {

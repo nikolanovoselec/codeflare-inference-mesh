@@ -116,10 +116,14 @@ func (s *serviceLoop) handleResponse(ctx context.Context, response agent.Heartbe
 	// Tear down a running runtime (idempotent) and hold it down until the taint clears. REQ-NODE-011.
 	if response.Deactivated {
 		s.stateMu.Lock()
+		manager := s.currentManager()
+		if !s.deactivated && manager != nil && manager.Runtime() == "strata" {
+			manager.SetState("stopping")
+			s.loadState.Clear()
+		}
 		s.strataDeactivated.Store(true)
 		s.stateMu.Unlock()
-		if manager := s.currentManager(); !s.deactivated && manager != nil {
-   if manager.Runtime()=="strata" { manager.SetState("stopping");s.loadState.Clear() }
+		if !s.deactivated && manager != nil {
 			_ = waitForDrain(ctx, s.activeRequests, manager, s.drainTimeout)
 			stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			_ = manager.Stop(stopCtx)

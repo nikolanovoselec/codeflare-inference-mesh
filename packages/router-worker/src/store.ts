@@ -59,6 +59,23 @@ export class D1Store implements Store {
       .run()
   }
 
+  async setProfileIfCurrent(profile: ModelProfile, expected: ModelProfile | null): Promise<boolean> {
+    const normalized = normalizeModelProfile(profile)
+    const values = [JSON.stringify(normalized), normalized.active ? 1 : 0, normalized.rolloutPercent, normalized.version, this.now()]
+    if (!expected) {
+      const result = await this.db.prepare('INSERT INTO model_profiles (id, profile_json, active, rollout_percent, version, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING')
+        .bind(normalized.id, ...values).run()
+      return result.meta.changes === 1
+    }
+    const row = await this.db.prepare('SELECT profile_json FROM model_profiles WHERE id = ?').bind(normalized.id).first<{ profile_json: string }>()
+    // Compare the normalized snapshot so migrated defaults do not cause false
+    // conflicts. The UPDATE then checks the exact stored bytes atomically.
+    if (!row || JSON.stringify(normalizeModelProfile(parseJson<ModelProfile>(row.profile_json))) !== JSON.stringify(normalizeModelProfile(expected))) return false
+    const result = await this.db.prepare('UPDATE model_profiles SET profile_json = ?, active = ?, rollout_percent = ?, version = ?, updated_at = ? WHERE id = ? AND profile_json = ?')
+      .bind(...values, normalized.id, row.profile_json).run()
+    return result.meta.changes === 1
+  }
+
   async setActiveProfile(profileId: string, rolloutPercent: number): Promise<void> {
     const profile = await this.getProfileById(profileId)
     if (!profile) throw new Error(`unknown profile ${profileId}`)

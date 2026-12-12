@@ -157,7 +157,7 @@ POST /node/heartbeat
 - `peerCount`, `splitEnabled`, `stageCount`, `stageAssignments[]` (`stageId`, `stageIndex`, `nodeId`, `layerStart`, `layerEnd`, `state`, optional backend/device fields), `apiReady`, `consoleReady`, `meshllmVersion`, and `meshMaxVramGb` (the launched MeshLLM `--max-vram` budget).
 - `llamacppBackend` — verified managed backend family; `unknown` for a custom or host binary whose build is not verified by the installer.
 - `vllmVersion` — the installed vLLM version (read from the node's completion marker, so it can disagree with the desired selection mid-upgrade) when the node runs a direct vLLM profile.
-- `strataControlVersion` and `strataEngineVersion` report the installed native components. `strataContextWindow`, `strataDrafting`, and `strataVision` report observed effective settings. ([REQ-RUN-027](../../sdd/spec/runtime-profiles.md#req-run-027-managed-native-strata-lifecycle))
+- `strataControlVersion` and `strataEngineVersion` report the installed native components. `strataContextWindow`, `strataDrafting`, and `strataVision` report observed effective settings. Even in Auto, Strata needs a positive live `strataContextWindow` to count as ready or receive traffic. ([REQ-RUN-027](../../sdd/spec/runtime-profiles.md#req-run-027-managed-native-strata-lifecycle))
 - `platform` and `cudaAvailable` — observed host OS and NVIDIA CUDA probe results; absent when the agent has not probed. ([REQ-NODE-016](../../sdd/spec/node-agent.md#req-node-016-direct-runtime-backend-identity))
 - The scheduler's vLLM capability gate fails closed on absent capabilities, so an observed `false` is a real answer distinct from "not reported". ([REQ-SCH-003](../../sdd/spec/state-scheduling.md#req-sch-003-node-eligibility-and-scheduler-miss-responses))
 - `multimodal` — true when the current direct model cannot use llama.cpp's cross-divergence reuse optimization; ordinary text prefix caching remains separate.
@@ -862,7 +862,7 @@ POST /api/v1/models
 | Status | Outcome | Body |
 | --- | --- | --- |
 | `201` | A new inactive model is created in its mesh carrying that mesh's stable callable name (`codeflare-mesh` for the default mesh); it reaches production only through `POST /api/v1/models/{id}/enable`. | `{ "ok": true, "model": ModelProjection }`. |
-| `400` | `modelRef` is missing/blank or carries a `:quant` tag with `runtime: "vllm"`, `runtime` is invalid, a direct runtime was requested with `mode: "split"`, or `meshId` named no existing mesh. | `invalid_model_ref` / `invalid_runtime` / `split_requires_meshllm` / `unknown_mesh` error body. |
+| `400` | `modelRef` is missing/blank or carries a `:quant` tag with `runtime: "vllm"`, `runtime` is invalid, a direct runtime was requested with `mode: "split"`, or `meshId` named no existing mesh. | `invalid_model_ref` / `invalid_runtime` / `split_requires_meshllm` / `unknown_mesh` error body. See [Strata validation errors](#strata-validation-errors). |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
 | `409` | The reference's derived id already exists. | `duplicate_profile` error body. |
 | `502` | Could not resolve the immutable revision for a custom Strata source. Nothing was saved. | `strata_revision_unavailable` error body. |
@@ -897,6 +897,8 @@ For direct vLLM profiles, send `runtime: "vllm"` and a `vllm` block: `maxNumSeqs
 
 An invalid `vllm` block answers `400` with `invalid_vllm`, `invalid_maxNumSeqs`, `invalid_gpuMemoryUtilization`, `invalid_dtype`, or `invalid_quantization`; the shared `invalid_contextWindow`, `invalid_bindPort`, and `invalid_hfRepo` tokens cover its numeric and source fields. Naming a `runtime` converts a direct profile between `llamacpp` and `vllm` (the stale source block is dropped); converting a direct profile back to `meshllm` is not supported and answers `invalid_model_config`. <!-- @impl: packages/router-worker/src/profile-config.ts::configureVllmProfile --> ([REQ-RUN-021](../../sdd/spec/runtime-profiles.md#req-run-021-direct-vllm-custom-profiles))
 
+#### Strata settings and resets
+
 For Strata, the existing add and edit routes accept `runtime: "strata"` and a `strata` settings object. The model reference explicitly selects an upstream catalog build or a compatible Hugging Face split GGUF build. Omitted create values resolve to the applicable [Strata defaults](configuration.md#native-strata-profiles). An omitted edit leaves the current value alone; `null` resets an individual setting or the entire block and explicit `false`, `0`, or `"off"` are retained where valid. The response includes the resolved `strata` settings and effective profile context. See [Strata validation errors](#strata-validation-errors). ([REQ-RUN-026](../../sdd/spec/runtime-profiles.md#req-run-026-direct-strata-profiles)) Custom model responses include the read-only `strata.resolvedRevision` commit. An unchanged reference and requested revision keep their existing pin, even when the upstream label moves.
 
 The profile-level `sampling` block applies to every runtime: `mode` (`thinking` \| `instruct`; `null`/`""` restores the reasoning-derived Auto), `temperature` (`0`–`2`), `topP` (above `0` up to `1`), `topK` (integer `>= 0`), `minP` (`0`–`1`), `presencePenalty` (`-2` to `2`), and `repetitionPenalty` (above `0` up to `2`). A `null` value clears one parameter back to the mode preset, a `null` block clears every override, and an invalid value answers `400` with `invalid_sampling`, `invalid_sampling_mode`, or the parameter's `invalid_sampling_<field>` token; unset parameters resolve from the mode preset and take effect per request at the data plane. <!-- @impl: packages/router-worker/src/sampling.ts::resolveSampling --> ([REQ-RUN-023](../../sdd/spec/runtime-profiles.md#req-run-023-sampling-parameter-defaults))
@@ -911,11 +913,11 @@ The launch source is carried by the `llamacpp` block's `hfRepo`, `quant`, and op
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | The updated model projection (`callableNames` reflects a changed call name). | `{ "ok": true, "model": ModelProjection }`. |
-| `400` | The context window, model reference, VRAM budget, display name, call name, mesh id, runtime, or runtime tunable was invalid — including a launch source that no longer reconstructs from the reference or a quant tag that resolves no file. | One token from the `400` list below the table. |
+| `200` | The updated model projection (`callableNames` reflects a changed call name). | `{ "ok": true, "model": ModelProjection }`. Strata: `{ "ok": true, "profileId": string, "model": ModelProjection }` (see [ModelProjection](#get-apiv1models)). |
+| `400` | The context window, model reference, VRAM budget, display name, call name, mesh id, runtime, or runtime tunable was invalid — including a launch source that no longer reconstructs from the reference or a quant tag that resolves no file. | One token from the `400` list below the table. See [Strata validation errors](#strata-validation-errors). |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
 | `404` | No model with that id exists. | `unknown_profile` error body. |
-| `409` | The call name is a reserved mesh stable alias (`codeflare-mesh` or a `codeflare-mesh-` prefix) or collides with another model. | `call_name_conflict` error body. |
+| `409` | The call name is a reserved mesh stable alias (`codeflare-mesh` or a `codeflare-mesh-` prefix) or collides with another model. | `call_name_conflict` error body. A competing Strata profile change returns `profile_changed`; reload the profile before retrying. |
 | `502` | Could not resolve the immutable revision for a custom Strata source. Nothing was saved. | `strata_revision_unavailable` error body. |
 
 The `400` token is one of `invalid_context_window`, `invalid_model_ref`, `invalid_max_vram`, `invalid_display_name`, `invalid_call_name`, `unknown_mesh`, `invalid_runtime`, `invalid_parallel`, `invalid_batch`, `invalid_ubatch`, `invalid_maxOutputTokens`, `invalid_cacheTypeK`, `invalid_cacheTypeV`, `invalid_flash_attn`, `invalid_mmproj`, `invalid_kv_unified`, `kv_unified_auto_conflict`, `invalid_reasoning`, `invalid_llamacpp`, `invalid_contextWindow`, `invalid_bindPort`, `invalid_hfRepo`, `invalid_cachePrompt`, `bind_port_conflict`, `invalid_quant_tag`, `model_source_mismatch`, `invalid_model_config`, `invalid_sampling`, `invalid_sampling_mode`, or the failing parameter's `invalid_sampling_<field>`.
@@ -924,7 +926,7 @@ The `400` token is one of `invalid_context_window`, `invalid_model_ref`, `invali
 
 #### Strata validation errors
 
-Invalid references return `invalid_model_ref`; a conflicting reference or carried artifact override returns `model_source_mismatch`. Invalid settings return `invalid_strata`, `invalid_strata_shards`, `invalid_strata_artifacts`, or `invalid_<field>`; port conflicts return `bind_port_conflict`. A custom source whose immutable revision cannot be resolved returns `strata_revision_unavailable`; no profile change is saved.
+Invalid references return `invalid_model_ref`; a conflicting reference or carried artifact override returns `model_source_mismatch`. Split mode returns `split_requires_meshllm`; incompatible runtime settings blocks or fields return `invalid_model_config`. Invalid settings return `invalid_strata`, `invalid_strata_shards`, `invalid_strata_artifacts`, or `invalid_<field>`; port conflicts return `bind_port_conflict`. A custom source whose immutable revision cannot be resolved returns `strata_revision_unavailable`; no profile change is saved.
 
 ### POST /api/v1/models/{id}/enable
 

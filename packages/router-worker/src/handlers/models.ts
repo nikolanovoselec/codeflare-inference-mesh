@@ -57,7 +57,7 @@ export async function handleProfileConfig(request: Request, deps: RouterDeps, re
   if (body.llamacpp !== undefined && target !== 'llamacpp') return json({ error: 'invalid_model_config', requestId }, 400, requestId)
   if (body.vllm !== undefined && target !== 'vllm') return json({ error: 'invalid_model_config', requestId }, 400, requestId)
   if (body.strata !== undefined && target !== 'strata') return json({ error: 'invalid_model_config', requestId }, 400, requestId)
-  if (target === 'strata') return saveStrataProfile(deps, existing, profiles, body, reassignment.change, actor, requestId, now)
+  if (target === 'strata') return saveStrataProfile(deps, found, existing, profiles, body, reassignment.change, actor, requestId, now)
   if (target === 'llamacpp') {
     const direct = configureLlamaCppProfile(existing, profiles, body)
     if ('error' in direct) return json({ error: direct.error, requestId }, direct.status, requestId)
@@ -116,13 +116,13 @@ export async function handleProfileConfig(request: Request, deps: RouterDeps, re
   return json({ ok: true, profileId: updated.id, contextWindow, modelRef: meshllm.modelRef, maxVramGb: meshllm.maxVramGb ?? 0, displayName: updated.displayName, callableNames: updated.publicAliases, meshId: profileMeshId(updated) }, 200, requestId)
 }
 
-async function saveStrataProfile(deps: RouterDeps, existing: ModelProfile, profiles: readonly ModelProfile[], body: ModelConfigBody, meshChange: { readonly from: string; readonly to: string } | undefined, actor: string, requestId: string, now: number): Promise<Response> {
+async function saveStrataProfile(deps: RouterDeps, expected: ModelProfile, existing: ModelProfile, profiles: readonly ModelProfile[], body: ModelConfigBody, meshChange: { readonly from: string; readonly to: string } | undefined, actor: string, requestId: string, now: number): Promise<Response> {
   const result = configureStrataProfile(existing, profiles, body)
   if ('error' in result) return json({ error: result.error, requestId }, result.status, requestId)
   const { settings } = result
   const profile = await pinStrataRevision(result.profile, existing, deps.strataHubFetcher)
   if (!profile) return json({ error: 'strata_revision_unavailable', requestId }, 502, requestId)
-  await deps.store.setProfile(profile)
+  if (!await deps.store.setProfileIfCurrent(profile, expected)) return json({ error: 'profile_changed', requestId }, 409, requestId)
   if (meshChange) await deps.store.appendAudit({ id: crypto.randomUUID(), type: 'model_mesh_assigned', at: now, actor, target: profile.id, detail: { ...meshChange } })
   await deps.store.appendAudit({ id: requestId, type: 'profile_configured', at: now, actor, target: profile.id, detail: { contextWindow: profile.contextWindow, modelRef: settings.modelRef, runtime: 'strata' } })
   return json({ ok: true, profileId: profile.id, model: toApiModel(profile) }, 200, requestId)
@@ -161,11 +161,22 @@ export async function handleProfileAdd(request: Request, deps: RouterDeps, reque
     if (quantError) return json({ error: quantError, requestId }, 400, requestId)
   }
   if (existing.some((profile) => profile.id === candidate.id)) return json({ error: 'duplicate_profile', profileId: candidate.id, requestId }, 409, requestId)
-  const profile = await pinStrataRevision(candidate, undefined, deps.strataHubFetcher)
-  if (!profile) return json({ error: 'strata_revision_unavailable', requestId }, 502, requestId)
-  await deps.store.setProfile(profile)
+  const saved = await saveOnboardedProfile(deps, candidate, requestId)
+  if (saved instanceof Response) return saved
+  const profile = saved
   await deps.store.appendAudit({ id: requestId, type: 'profile_added', at: now, actor, target: profile.id, detail: { modelRef, split, runtime, meshId } })
   return json({ ok: true, profileId: profile.id, displayName: profile.displayName, split, runtime, model: toApiModel(profile) }, 201, requestId)
+}
+
+async function saveOnboardedProfile(deps: RouterDeps, candidate: ModelProfile, requestId: string): Promise<ModelProfile | Response> {
+  if (candidate.runtime !== 'strata') {
+    await deps.store.setProfile(candidate)
+    return candidate
+  }
+  const profile = await pinStrataRevision(candidate, undefined, deps.strataHubFetcher)
+  if (!profile) return json({ error: 'strata_revision_unavailable', requestId }, 502, requestId)
+  if (!await deps.store.setProfileIfCurrent(profile, null)) return json({ error: 'duplicate_profile', profileId: profile.id, requestId }, 409, requestId)
+  return profile
 }
 
 function buildOnboardedProfile(input: Omit<Parameters<typeof buildCustomProfile>[0], 'runtime'> & { runtime: RuntimeKind }, body: ModelAddBody): { profile: ModelProfile } | { error: string } {
@@ -260,9 +271,9 @@ export async function handleApiModelAdd(request: Request, deps: RouterDeps, requ
     if (quantError) return json({ error: quantError, requestId }, 400, requestId)
   }
   if (existing.some((profile) => profile.id === candidate.id)) return json({ error: 'duplicate_profile', profileId: candidate.id, requestId }, 409, requestId)
-  const profile = await pinStrataRevision(candidate, undefined, deps.strataHubFetcher)
-  if (!profile) return json({ error: 'strata_revision_unavailable', requestId }, 502, requestId)
-  await deps.store.setProfile(profile)
+  const saved = await saveOnboardedProfile(deps, candidate, requestId)
+  if (saved instanceof Response) return saved
+  const profile = saved
   await deps.store.appendAudit({ id: requestId, type: 'profile_added', at: now, actor: actor, target: profile.id, detail: { modelRef, split, runtime } })
   return json({ ok: true, model: toApiModel(profile) }, 201, requestId)
 }
@@ -338,7 +349,7 @@ export async function handleApiModelConfigure(request: Request, deps: RouterDeps
   if (body.llamacpp !== undefined && target !== 'llamacpp') return json({ error: 'invalid_model_config', requestId }, 400, requestId)
   if (body.vllm !== undefined && target !== 'vllm') return json({ error: 'invalid_model_config', requestId }, 400, requestId)
   if (body.strata !== undefined && target !== 'strata') return json({ error: 'invalid_model_config', requestId }, 400, requestId)
-  if (target === 'strata') return saveStrataProfile(deps, existing, profiles, body, reassignment.change, actor, requestId, now)
+  if (target === 'strata') return saveStrataProfile(deps, found, existing, profiles, body, reassignment.change, actor, requestId, now)
   if (target === 'llamacpp') {
     const direct = configureLlamaCppProfile(existing, profiles, body)
     if ('error' in direct) return json({ error: direct.error, requestId }, direct.status, requestId)

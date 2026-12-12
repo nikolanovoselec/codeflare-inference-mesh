@@ -165,7 +165,7 @@ export async function pinStrataRevision(profile: ModelProfile, previous?: ModelP
   if (!settings || strataSource(settings.modelRef) !== 'custom') return profile
   const requested = settings.revision ?? 'main'
   const old = previous?.strata
-  const current = old?.modelRef === settings.modelRef && old.revision === settings.revision ? old.resolvedRevision : undefined
+  const current = old?.modelRef === settings.modelRef && (old.revision ?? 'main') === requested ? old.resolvedRevision : undefined
   let commit = current && HUB_COMMIT.test(current) ? current : requested
   if (!HUB_COMMIT.test(commit)) {
     const repo = settings.modelRef.split(':', 1)[0]!

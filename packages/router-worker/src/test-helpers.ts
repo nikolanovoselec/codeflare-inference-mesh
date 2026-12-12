@@ -34,6 +34,13 @@ export class MemoryStore implements Store {
     this.profiles.set(normalized.id, normalized)
   }
 
+  async setProfileIfCurrent(profile: ModelProfile, expected: ModelProfile | null): Promise<boolean> {
+    const current = this.profiles.get(profile.id)
+    if (expected ? !current || JSON.stringify(normalizeModelProfile(current)) !== JSON.stringify(normalizeModelProfile(expected)) : current !== undefined) return false
+    this.profiles.set(profile.id, normalizeModelProfile(profile))
+    return true
+  }
+
   async setActiveProfile(profileId: string, rolloutPercent: number): Promise<void> {
     const profile = this.profiles.get(profileId)
     if (!profile) throw new Error(`unknown profile ${profileId}`)
