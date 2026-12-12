@@ -94,17 +94,38 @@ func fetchStrataWithTransport(ctx context.Context, rawURL string, transport http
  return resp.Body,nil
 }
 
-func (p strataPackage) archive(ctx context.Context,root,state string,download strataDownload)(string,error){
- relative:=filepath.Join("downloads",p.sha256,p.name)
- if root!=state {
-  // Reuse the service's old package bytes only after re-verification. Model
-  // data and prepared launch state stay exclusively under the new root.
-  old:=filepath.Join(state,relative)
-  if matchesStrataDigest(ctx,old,p.size,p.sha256){return old,nil}
- }
- local:=filepath.Join(root,relative)
- err:=ensureStrataArchive(ctx,local,p.size,p.sha256,func(ctx context.Context)(io.ReadCloser,error){return download(ctx,strataReleases+p.release+"/"+p.name)})
- if err!=nil{return "",fmt.Errorf("Strata package %s: %w",p.name,err)};return local,nil
+func (p strataPackage) archive(ctx context.Context, root, state string, download strataDownload) (string, error) {
+	relative := filepath.Join("downloads", p.sha256, p.name)
+	local := filepath.Join(root, relative)
+	if matchesStrataDigest(ctx, local, p.size, p.sha256) {
+		return local, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if root != state && p.stageLegacyArchive(ctx, filepath.Join(state, relative), local) {
+		return local, nil
+	}
+	err := ensureStrataArchive(ctx, local, p.size, p.sha256, func(ctx context.Context) (io.ReadCloser, error) {
+		return download(ctx, strataReleases+p.release+"/"+p.name)
+	})
+	if err != nil {
+		return "", fmt.Errorf("Strata package %s: %w", p.name, err)
+	}
+	return local, nil
+}
+
+// Verify the bytes written into private storage, not a pathname to be reopened
+// in the legacy cache. Failure leaves the old entry untouched.
+func (p strataPackage) stageLegacyArchive(ctx context.Context, old, local string) bool {
+	archive, err := openStrataLegacyArchive(old)
+	if err != nil {
+		return false
+	}
+	defer archive.Close()
+	info, err := archive.Stat()
+	return err == nil && info.Mode().IsRegular() && info.Size() == p.size &&
+		stageStrataArchive(ctx, local, archive, p.size, p.sha256) == nil
 }
 
 // Control ships relative Python symlinks. Create them only after all regular

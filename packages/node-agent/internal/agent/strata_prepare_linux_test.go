@@ -1,8 +1,11 @@
 package agent
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -14,15 +17,15 @@ import (
 
 func TestREQNODE018StrataUsesModelStorageOutsideSystemState(t *testing.T) {
 	state := "/var/lib/inference-mesh/strata"
-	root := strataProvisionRoot(state)
+	root := strataProvisionRoot(state, strataServiceStorage)
 	if parent := filepath.Dir(root); parent != "/srv/inference-mesh-strata" || filepath.Base(root) == "." {
 		t.Fatalf("system service model root must be private storage beneath /srv/inference-mesh-strata, got %q", root)
 	}
-	if other := strataProvisionRoot("/var/lib/other-agent/strata"); other == root {
+	if other := strataProvisionRoot("/var/lib/other-agent/strata", strataServiceStorage); other == root {
 		t.Fatal("different agents share a model storage root")
 	}
 	for _, state := range []string{"/mnt/models/strata", "/var/library/strata", "/run/media/user/drive/strata"} {
-		if got := strataProvisionRoot(state); got != state {
+		if got := strataProvisionRoot(state, strataServiceStorage); got != state {
 			t.Errorf("compatible model root %q was relocated to %q", state, got)
 		}
 	}
@@ -54,30 +57,135 @@ func TestREQNODE018StrataRejectsUnsafeServiceStorage(t *testing.T) {
 
 func TestREQNODE018StrataReusesVerifiedServiceArchivesAfterRelocation(t *testing.T) {
 	ctx := context.Background()
-	state, root := t.TempDir(), t.TempDir()
 	const trusted = "abc"
-	pin := strataPackage{name: "control.tar.gz", size: int64(len(trusted)), sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}
-	old := filepath.Join(state, "downloads", pin.sha256, pin.name)
-	if err := os.MkdirAll(filepath.Dir(old), 0o700); err != nil {
+	pin := strataPackage{name: "control.tar.gz", size: int64(len(trusted)), sha256: fmt.Sprintf("%x", sha256.Sum256([]byte(trusted)))}
+	for _, tc := range []struct{ name, legacy string }{{"offline reuse", trusted}, {"corrupt cache fallback", "bad"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, root := t.TempDir(), t.TempDir()
+			relative := filepath.Join("downloads", pin.sha256, pin.name)
+			old, private := filepath.Join(state, relative), filepath.Join(root, relative)
+			if err := os.MkdirAll(filepath.Dir(old), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(old, []byte(tc.legacy), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			download := func(context.Context, string) (io.ReadCloser, error) {
+				if tc.legacy == trusted {
+					return nil, fmt.Errorf("publisher unavailable")
+				}
+				return io.NopCloser(strings.NewReader(trusted)), nil
+			}
+			got, err := pin.archive(ctx, root, state, download)
+			if err != nil || got != private {
+				t.Fatalf("expected verified private archive: path=%q err=%v", got, err)
+			}
+			if got, err := os.ReadFile(old); err != nil || string(got) != tc.legacy {
+				t.Fatalf("legacy archive was modified: %q, err=%v", got, err)
+			}
+			if err := os.WriteFile(old, []byte("new"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if content, err := os.ReadFile(got); err != nil || string(content) != trusted {
+				t.Fatalf("consumed archive changed with legacy cache: %q, err=%v", content, err)
+			}
+		})
+	}
+}
+
+func TestREQNODE018StrataProvisioningUsesRelocatedSetupAndLaunchPaths(t *testing.T) {
+	isolated := t.TempDir()
+	// Use a canonical system path as input to provisioning, but only create
+	// files in the isolated service storage directory.
+	state := filepath.Join("/var/lib", "inference-mesh-ci-"+filepath.Base(isolated), "strata")
+	service := filepath.Join(isolated, "service")
+	const modelRef = "qwen4-35b-a3b:UD-IQ4_XS"
+	profile := strataProfileFixture(t, modelRef, `{"modelRef":"qwen4-35b-a3b:UD-IQ4_XS","contextWindow":327680,"drafting":"off"}`)
+	model, err := validateStrataProfile(profile)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(old, []byte(trusted), 0o600); err != nil {
+	const engine = "engine"
+	manifest := fmt.Sprintf(`{"files":[{"path":"strata","bytes":%d,"sha":"%x"},{"path":"strata-q4-lite","bytes":%d,"sha":"%x"}]}`,
+		len(engine), sha256.Sum256([]byte(engine)), len(engine), sha256.Sum256([]byte(engine)))
+	installer := `#!/bin/sh
+set -eu
+[ "$1" = components ] && [ "$2" = install-file ] || exit 2
+engine_dir="$STRATA_COMPONENTS_DIR/shapes/q4_lite/engine/0.0.1-linux-x86_64-cuda-cuda13"
+mkdir -p "$engine_dir"
+for name in strata strata-q4-lite; do
+  printf '%s' engine > "$engine_dir/$name"
+  chmod 700 "$engine_dir/$name"
+done
+printf '%s' '` + manifest + `' > "$engine_dir/engine-component.json"
+`
+	const setup = `#!/bin/sh
+set -eu
+setup_dir="${1%/*}"
+shift
+while [ "$#" -gt 1 ]; do
+  if [ "$1" = --data-dir ]; then data="$2"; break; fi
+  shift
+done
+# Never write outside the isolated execution tree, even if --data-dir regresses.
+root="${setup_dir%/*}"
+case "$data" in "$root"/models/*) ;; *) exit 3;; esac
+# If setup runs again, fail: the prepared launch files should be reusable.
+[ ! -e "$data/weights.gguf" ] || exit 4
+printf '%s' fixture > "$data/weights.gguf"
+printf '{}' > "$data/tokenizer.json"
+config="$STRATA_INSTALL_DIR/fixture.json"
+printf '{"exe":"component:strata-q4-lite","cwd":"%s","tokenizer":"%s/tokenizer.json","args":["--model","%s/weights.gguf"]}\n' "$setup_dir" "$data" "$data" > "$config"
+printf '{"event":"done","exit_code":0,"run_config":"%s"}\n' "$config"
+`
+	archive := buildFakeMeshLLMTarGz(t, []fakeArchiveEntry{
+		{name: "bin/strata", body: []byte(installer), mode: 0o700},
+		{name: "python/bin/python3.12", body: []byte(setup), mode: 0o700},
+		{name: "setup.py", body: []byte("fixture"), mode: 0o600},
+		{name: "strata.py", body: []byte("fixture"), mode: 0o600},
+	})
+	controlPin := strataPackage{version: "0.0.1", name: "control.tar.gz", size: int64(len(archive)), unpacked: 1 << 20,
+		sha256: fmt.Sprintf("%x", sha256.Sum256(archive))}
+	enginePin := strataPackage{version: "0.0.1", name: "engine.tar.gz", size: int64(len(engine)),
+		sha256: fmt.Sprintf("%x", sha256.Sum256([]byte(engine))), manifest: fmt.Sprintf("%x", sha256.Sum256([]byte(manifest)))}
+	download := func(_ context.Context, url string) (io.ReadCloser, error) {
+		switch filepath.Base(url) {
+		case controlPin.name:
+			return io.NopCloser(bytes.NewReader(archive)), nil
+		case enginePin.name:
+			return io.NopCloser(strings.NewReader(engine)), nil
+		default:
+			return nil, fmt.Errorf("unexpected package request: %s", url)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	prepared, err := provisionStrataAt(ctx, state, service, uint32(os.Geteuid()), profile, model, strataBaselineRelease, controlPin, enginePin, download)
+	if err != nil {
 		t.Fatal(err)
 	}
-	download := func(context.Context, string) (io.ReadCloser, error) {
-		return io.NopCloser(strings.NewReader(trusted)), nil
+	controlDir := filepath.Dir(filepath.Dir(prepared.control))
+	if filepath.Dir(prepared.root) != service || filepath.Dir(controlDir) != prepared.root {
+		t.Fatalf("expected relocated execution root and Control, got %q and %q", prepared.root, prepared.control)
 	}
-	if got, err := pin.archive(ctx, root, state, download); err != nil || got != old {
-		t.Fatalf("verified cached archive was not reused: path=%q err=%v", got, err)
-	}
-	if err := os.WriteFile(old, []byte("bad"), 0o600); err != nil {
+	rendered, err := renderStrataProfile(profile, prepared.prepared, prepared.root)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := pin.archive(ctx, root, state, download); err != nil || got != filepath.Join(root, "downloads", pin.sha256, pin.name) {
-		t.Fatalf("corrupt legacy archive should not be used: path=%q err=%v", got, err)
+	var launch struct {
+		Cwd, Tokenizer string
+		Args           []string
 	}
-	if got, err := os.ReadFile(old); err != nil || string(got) != "bad" {
-		t.Fatalf("legacy archive was modified: %q, err=%v", got, err)
+	if err := json.Unmarshal(rendered, &launch); err != nil {
+		t.Fatal(err)
+	}
+	data := filepath.Dir(launch.Tokenizer)
+	if filepath.Dir(data) != filepath.Join(prepared.root, "models") || launch.Cwd != controlDir ||
+		strataFlagValue(launch.Args, "--model") != filepath.Join(data, "weights.gguf") || !strings.HasPrefix(prepared.prepared, filepath.Join(data, "setup")+"/") {
+		t.Fatalf("setup and launch did not use consistent relocated paths: %s", rendered)
+	}
+	if _, err := provisionStrataAt(ctx, state, service, uint32(os.Geteuid()), profile, model, strataBaselineRelease, controlPin, enginePin, download); err != nil {
+		t.Fatalf("relocated preparation was not reusable: %v", err)
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 )
 
 const strataMetadataTimeout=30*time.Second
+const strataServiceStorage = "/srv/inference-mesh-strata"
 
 // StrataProvision carries the private prepared profile and verified installed
 // pair used by one foreground launch. Methods below do not accept router paths.
@@ -36,7 +37,12 @@ func provisionStrata(ctx context.Context,dataDir string,p ModelProfile,release s
  state,err:=filepath.Abs(filepath.Join(dataDir,"strata"));if err!=nil{return result,err}
  if err:=os.MkdirAll(state,0700);err!=nil{return result,err}
  state,err=filepath.EvalSymlinks(state);if err!=nil{return result,err}
- root,err:=prepareStrataStorage(state);if err!=nil{return result,fmt.Errorf("%w: %v",ErrRuntimeDependencyMissing,err)}
+ return provisionStrataAt(ctx,state,strataServiceStorage,0,p,m,release,controlPin,enginePin,download)
+}
+
+// Provision from the canonical state path using already selected package pins.
+func provisionStrataAt(ctx context.Context,state,service string,serviceParentUID uint32,p ModelProfile,m strataModel,release string,controlPin,enginePin strataPackage,download strataDownload)(result strataProvision,err error){
+ root,err:=prepareStrataStorage(state,service,serviceParentUID);if err!=nil{return result,fmt.Errorf("%w: %v",ErrRuntimeDependencyMissing,err)}
  controlDir,err:=installStrataControl(ctx,root,state,controlPin,download);if err!=nil{return result,fmt.Errorf("%w: %v",ErrRuntimeDependencyMissing,err)}
  result.control=filepath.Join(controlDir,"bin","strata")
  result.controlVersion=controlPin.version
