@@ -222,7 +222,9 @@ The standard node agent prepares and serves Strata natively on supported Linux x
 
 Strata uses the resolved `<dataDir>/strata` path unless Control blocks it as a system location, such as `/var/lib`. In that case the agent uses `/srv/inference-mesh-strata/<state-hash>`, a separate root per resolved state path. Setup receives `<root>/models/<model-id>` as `--data-dir`; prepared-cache reuse and serving use the same root. `/srv` must be a real, root-owned directory with no group or other write access. Both `/srv/inference-mesh-strata` and its per-state child must be real directories owned by the service user, with no group or other permissions. The node’s listener and config path do not change. ([REQ-NODE-018](../../sdd/spec/node-agent.md#req-node-018-strata-native-provisioning))
 
-Allow space for models and native packages. The agent reuses a legacy archive only by making a private copy and verifying its pinned byte length and SHA-256. If no usable copy can be made, it downloads and verifies the package normally. Legacy files are left untouched.
+If the service cannot create `/srv/inference-mesh-strata`, an administrator must create that directory with mode `0700` and ownership assigned to the service user. The service creates the per-state child. Do not loosen `/srv` permissions.
+
+Allow space for models and native packages. The agent first checks the archive in the selected root against its pinned byte length and SHA-256. On a cache miss after relocation, it tries to make and verify a private copy of the legacy archive. If that fails, it downloads and verifies the package normally. Legacy files stay untouched. ([REQ-NODE-018](../../sdd/spec/node-agent.md#req-node-018-strata-native-provisioning))
 
 ## GitHub secrets
 
