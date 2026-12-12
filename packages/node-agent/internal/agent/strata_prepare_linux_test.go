@@ -106,7 +106,7 @@ func TestREQNODE018StrataProvisioningUsesRelocatedSetupAndLaunchPaths(t *testing
 		t.Fatal(err)
 	}
 	const engine = "engine"
-	manifest := fmt.Sprintf(`{"files":[{"path":"strata","bytes":%d,"sha":"%x"},{"path":"strata-q4-lite","bytes":%d,"sha":"%x"}]}`,
+	manifest := fmt.Sprintf(`{"files":[{"path":"strata","bytes":%d,"sha256":"%x"},{"path":"strata-q4-lite","bytes":%d,"sha256":"%x"}]}`,
 		len(engine), sha256.Sum256([]byte(engine)), len(engine), sha256.Sum256([]byte(engine)))
 	installer := `#!/bin/sh
 set -eu
@@ -172,10 +172,11 @@ printf '{"event":"done","exit_code":0,"run_config":"%s"}\n' "$config"
 	if err != nil {
 		t.Fatal(err)
 	}
-	var launch struct {
+	type launchPaths struct {
 		Cwd, Tokenizer string
 		Args           []string
 	}
+	var launch launchPaths
 	if err := json.Unmarshal(rendered, &launch); err != nil {
 		t.Fatal(err)
 	}
@@ -184,8 +185,21 @@ printf '{"event":"done","exit_code":0,"run_config":"%s"}\n' "$config"
 		strataFlagValue(launch.Args, "--model") != filepath.Join(data, "weights.gguf") || !strings.HasPrefix(prepared.prepared, filepath.Join(data, "setup")+"/") {
 		t.Fatalf("setup and launch did not use consistent relocated paths: %s", rendered)
 	}
-	if _, err := provisionStrataAt(ctx, state, service, uint32(os.Geteuid()), profile, model, strataBaselineRelease, controlPin, enginePin, download); err != nil {
+	reused, err := provisionStrataAt(ctx, state, service, uint32(os.Geteuid()), profile, model, strataBaselineRelease, controlPin, enginePin, download)
+	if err != nil {
 		t.Fatalf("relocated preparation was not reusable: %v", err)
+	}
+	cached, err := renderStrataProfile(profile, reused.prepared, reused.root)
+	if err != nil {
+		t.Fatalf("reused preparation did not render a launch config: %v", err)
+	}
+	var cachedLaunch launchPaths
+	if err := json.Unmarshal(cached, &cachedLaunch); err != nil {
+		t.Fatal(err)
+	}
+	if reused.root != prepared.root || reused.prepared != prepared.prepared || cachedLaunch.Cwd != launch.Cwd ||
+		cachedLaunch.Tokenizer != launch.Tokenizer || strataFlagValue(cachedLaunch.Args, "--model") != strataFlagValue(launch.Args, "--model") {
+		t.Fatalf("reused preparation changed relocated launch paths: first=%s cached=%s", rendered, cached)
 	}
 }
 
