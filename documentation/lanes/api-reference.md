@@ -1061,20 +1061,22 @@ GET /api/v1/agent-versions
 
 **Origin check:** n/a (automation-key bearer path; Access-backed mutation guard does not apply).
 
+**Query parameters:** `refresh=1` rechecks GitHub even if the cached list is still fresh. It does not change the fleet version.
+
 **Request body:** None.
 
 **Response**
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | The available versions. | `{ "tags": string[], "stale": boolean, "desired"?: string }`. |
+| `200` | Available versions, including the deployed installer’s published tag if GitHub’s list is stale or unavailable. | `{ "tags": string[], "stale": boolean, "desired"?: string }`. |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
 
 **Implements:** [REQ-API-010](../../sdd/spec/control-plane-api.md#req-api-010-programmatic-version-and-gateway-management)
 
 ### PUT /api/v1/agent-version
 
-Sets the fleet-wide desired node-agent version; nodes converge on it through heartbeats.
+Sets the fleet-wide desired node-agent version from the release list or the deployed installer’s published tag. Nodes converge through heartbeats.
 
 ```http
 PUT /api/v1/agent-version

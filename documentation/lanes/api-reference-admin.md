@@ -967,20 +967,22 @@ GET /admin/agent-versions
 
 **Origin check:** n/a
 
+**Query parameters:** `refresh=1` rechecks GitHub even if the cached list is still fresh. It does not change the fleet version.
+
 **Request body:** None.
 
 **Response**
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | Release tags are served from the `router_config` cache with a 10-minute TTL; when the GitHub fetch fails, the last cached list is served with `stale: true`, or an empty list with `error: "releases_fetch_failed"` when no cache exists yet. | `{ "tags": string[], "fetchedAt"?: number, "stale": boolean, "desired"?: string, "error"?: string }` |
+| `200` | Normal reads use a 10-minute cache. A failed refresh returns the last list as stale, or `releases_fetch_failed` if no list is cached. The deployed installer’s published tag remains listed either way. | `{ "tags": string[], "fetchedAt"?: number, "stale": boolean, "desired"?: string, "error"?: string }` |
 | `401` | Admin credential is missing or invalid. | `{ "error": "unauthorized" }` |
 
 **Implements:** [REQ-ADM-008](../../sdd/spec/setup-admin.md)
 
 ### POST /admin/agent-version
 
-Selects the fleet-wide desired node-agent version from the release-tag list, refreshing the cache once when the requested tag is missing.
+Selects the fleet-wide desired node-agent version from the release list or the deployed installer’s published tag. Other missing tags trigger a refresh before rejection.
 
 ```http
 POST /admin/agent-version
@@ -996,7 +998,7 @@ POST /admin/agent-version
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | Version is validated against the release-tag list after a cache refresh when needed, stored as the single fleet-wide desired agent version, and recorded as an `agent_version_selected` audit event; a subsequent successful heartbeat response includes `desiredAgentVersion` when the selection resolves. | `{ "ok": true, "desired": string }` |
+| `200` | The validated version becomes the fleet’s desired version and records an `agent_version_selected` audit event. A subsequent successful heartbeat includes `desiredAgentVersion`. | `{ "ok": true, "desired": string }` |
 | `400` | `version` is missing, or the tag is still absent from the release-tag list after refresh. | `{ "error": "invalid_version" }` or `{ "error": "unknown_version", "version": string }` |
 | `401` | Admin credential is missing or invalid. | `{ "error": "unauthorized" }` |
 

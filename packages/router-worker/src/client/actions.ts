@@ -390,7 +390,7 @@ export const CLIENT_ACTIONS = `\
       await loadApiKeys().catch(() => undefined);
   });
   bindAction('agent-versions-refresh', async ({ action, button, prefix, out }) => {
-      await loadVersions();
+      await loadVersions(true);
   });
   bindAction('agent-version-set', async ({ action, button, prefix, out }) => {
       const select = byId(config.agentVersion.selectId);

@@ -432,8 +432,8 @@ export const CLIENT_STATUS_PANELS = `\
     setOutput('api-key-output', (body && body.token) || '');
     toast('API key ready. Copy it now, it is shown only once');
   }
-  async function loadVersions() {
-    const view = await request('/admin/agent-versions', { headers: headers(false) });
+  async function loadVersions(refresh = false) {
+    const view = await request('/admin/agent-versions' + (refresh ? '?refresh=1' : ''), { headers: headers(false) });
     renderVersions(view);
     setOutput('agent-version-output', 'Loaded ' + ((view.tags || []).length) + ' versions' + (view.stale ? ' (list may be out of date)' : ''));
     return view;
