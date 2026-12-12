@@ -482,10 +482,10 @@ describe('nodes table and node drawer contracts', () => {
   })
 
   it.each([
-    ['unloaded', false, 'Engine unloaded; Control is reachable'],
-    ['restarting', false, 'Restarting after the engine unloaded'],
+    ['unloaded', undefined, 'Last observation: Control responded with no loaded engine'],
+    ['restarting', undefined, 'Restarting after the engine unloaded'],
     ['recovered', true, 'Last recovery: engine returned to service'],
-    ['failed', false, 'Recovery failed; inspect the runtime error or reload the model']
+    ['failed', undefined, 'Recovery failed; inspect the runtime error or reload the model']
   ] as const)('REQ-OBS-015 distinguishes Strata recovery from inference readiness (%s)', async (strataRecovery, apiReady, label) => {
     const nodes = [{
       id: 'strata-node', status: 'online', runtime: 'strata',

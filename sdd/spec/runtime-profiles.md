@@ -153,7 +153,7 @@ This domain covers stable aliases, concrete model profiles, profile rollout, man
 4. The agent launches the `mesh-llm` binary provisioned per REQ-NODE-013; a missing or failed install surfaces as a dependency-missing error instead of a runtime start. <!-- @impl: packages/node-agent/internal/agent/meshllm_manager.go::MeshLLMManager --> <!-- @test: packages/node-agent/internal/agent/meshllm_manager_test.go (TestREQRUN010MissingBinaryReportsDependencyMissing) -->
 5. When the selected profile changes, the agent preempts an in-flight download or start of a now-deselected profile and switches to the newly selected profile without requiring a manual restart. <!-- @impl: packages/node-agent/cmd/inference-mesh-agent/profile_restart.go::beginRuntimeProfileRestart --> <!-- @test: packages/node-agent/cmd/inference-mesh-agent/profile_restart_test.go (TestREQRUN010PreemptsDeselectedInflightDownload) -->
 
-6. Each heartbeat reconciles the running manager's runtime kind against the selected profile's: two disagreeing managed kinds relaunch through the cross-runtime switch path until actual matches desired, while a runtime already loading or serving the selected profile is never restarted — including a crashed legacy runtime for the still-selected profile, which stays failed rather than hot-relaunching in a loop; recovery arrives only through a profile or version re-key. <!-- @impl: packages/node-agent/cmd/inference-mesh-agent/heartbeat.go::runtimeKindMismatch --> <!-- @impl: packages/node-agent/cmd/inference-mesh-agent/profile_restart.go::beginRuntimeProfileRestart --> <!-- @test: packages/node-agent/cmd/inference-mesh-agent/profile_restart_test.go (TestREQRUN010RuntimeKindMismatchSelfHealsEachHeartbeat) --> <!-- @test: packages/node-agent/cmd/inference-mesh-agent/profile_restart_test.go (TestREQRUN010ReadyRuntimeForSelectedProfileIsNotRestarted) --> <!-- @test: packages/node-agent/cmd/inference-mesh-agent/vllm_runtime_test.go (TestREQRUN010CrashedVllmRuntimeIsNotHotRelaunched) --> <!-- @test: packages/node-agent/cmd/inference-mesh-agent/profile_restart_test.go (TestREQRUN010LlamaProfileWithoutRestartSeamFailsClosed) -->
+6. Each heartbeat reconciles a mismatched runtime kind through the cross-runtime switch path. <!-- @impl: packages/node-agent/cmd/inference-mesh-agent/heartbeat.go::runtimeKindMismatch --> <!-- @impl: packages/node-agent/cmd/inference-mesh-agent/profile_restart.go::beginRuntimeProfileRestart --> <!-- @test: packages/node-agent/cmd/inference-mesh-agent/profile_restart_test.go (TestREQRUN010RuntimeKindMismatchSelfHealsEachHeartbeat) -->
 7. A runtime stop/restart attempt is timeout-bounded, releases the restart latch, marks failure on timeout, and allows later heartbeat retry. <!-- @impl: packages/node-agent/cmd/inference-mesh-agent/profile_restart.go::finishProfileRestart --> <!-- @impl: packages/node-agent/cmd/inference-mesh-agent/profile_restart.go::restartCtx --> <!-- @test: packages/node-agent/cmd/inference-mesh-agent/profile_restart_test.go (TestREQRUN010RestartLatchReleasedWhenRuntimeHangs) -->
 
 **Constraints:** [CON-RUNTIME-001](constraints.md#con-runtime-001-runtime-boundaries)
@@ -162,7 +162,7 @@ This domain covers stable aliases, concrete model profiles, profile rollout, man
 
 **Dependencies:** [REQ-RUN-003](#req-run-003-managed-meshllm-runtime), [REQ-NODE-002](node-agent.md#req-node-002-node-claim-and-heartbeat), [REQ-NODE-013](node-agent.md#req-node-013-runtime-binary-bootstrap)
 
-**Verification:** Automated test
+**Verification:** Automated: [Runtime reconciliation](../../packages/node-agent/cmd/inference-mesh-agent/profile_restart_test.go), [vLLM lifecycle](../../packages/node-agent/cmd/inference-mesh-agent/vllm_runtime_test.go)
 
 **Status:** Implemented
 
@@ -632,7 +632,7 @@ This domain covers stable aliases, concrete model profiles, profile rollout, man
 **Acceptance Criteria:**
 
 1. The existing model-add endpoints accept a supported Strata reference in single-node mode, return the resolved settings, and create an inactive profile. Invalid references and split mode are rejected. <!-- @impl: packages/router-worker/src/handlers/models.ts::buildOnboardedProfile --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-026: creates an inactive single-machine profile and returns the resolved Qwen4 GGUF defaults) -->
-2. The editor and API expose the same applicable Strata settings. Omitted create values use shared defaults; an omitted edit preserves the saved value; reset restores the default. Explicit zero and off are preserved where supported. Fixed context below 262,144 and unsupported combinations are rejected. New native Qwen4 Compact profiles default to `int8` KV, including on explicit reset. <!-- @impl: packages/router-worker/src/strata-profile.ts::resolveStrataSettings --> <!-- @test: packages/router-worker/src/admin-ui-models.test.ts (REQ-RUN-026: adds and edits Strata through the existing console with defaults and resets visible in the API) --> <!-- @test: packages/router-worker/src/admin-ui-models.test.ts (explains and saves the text-only recovery for a custom Strata model with vision settings) --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-026: preserves explicit false, zero and off across an omitted edit and restores the same defaults on reset) --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-026: rejects a fixed context below 262,144 on create and accepts the floor) --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-026: rejects a below-floor edit through %s without changing the saved model) --> <!-- @impl: packages/node-agent/internal/agent/strata_profile.go::validateStrataProfile --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQRUN026StrataProfileRejectsFixedContextBelowFloor) --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-026: rejects a conflicting Strata context reset and accepts matching nulls) --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-026: new native Compact profiles default to int8 and explicit KV choices survive edits) -->
+2. The editor and API expose the same applicable Strata settings. Omitted create values use shared defaults; an omitted edit preserves the saved value; reset restores the default. Explicit zero and off are preserved where supported. Fixed context below 262,144 and unsupported combinations are rejected. <!-- @impl: packages/router-worker/src/strata-profile.ts::resolveStrataSettings --> <!-- @test: packages/router-worker/src/admin-ui-models.test.ts (REQ-RUN-026: adds and edits Strata through the existing console with defaults and resets visible in the API) --> <!-- @test: packages/router-worker/src/admin-ui-models.test.ts (explains and saves the text-only recovery for a custom Strata model with vision settings) --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-026: preserves explicit false, zero and off across an omitted edit and restores the same defaults on reset) --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-026: rejects a fixed context below 262,144 on create and accepts the floor) --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-026: rejects a below-floor edit through %s without changing the saved model) --> <!-- @impl: packages/node-agent/internal/agent/strata_profile.go::validateStrataProfile --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQRUN026StrataProfileRejectsFixedContextBelowFloor) --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-026: rejects a conflicting Strata context reset and accepts matching nulls) -->
 3. A duplicated profile retains its settings and mesh assignment on a fresh bind port. <!-- @impl: packages/router-worker/src/profiles.ts::buildDuplicateProfile --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-026: rejects repeat onboarding but clones settings to an inactive sibling on a fresh port) --> <!-- @impl: packages/router-worker/src/handlers/models.ts::duplicateProfileCore --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-026 REQ-API-005: overlapping duplicates cannot replace an already committed Strata copy) -->
 4. Existing node status surfaces show installed Strata versions and observed context, drafting and vision. The Strata machine drawer omits unsupported direct-runtime context, slot and cache rows. <!-- @impl: packages/router-worker/src/client/drawers.ts::openNodeDrawer --> <!-- @impl: packages/router-worker/src/handlers/status.ts::runtimeBinaryStatus --> <!-- @test: packages/router-worker/src/admin-ui-models.test.ts (REQ-RUN-026: shows both observed Strata versions plus effective context, drafting and vision in the existing machine drawer) -->
 5. For custom Strata, a blank revision resolves `main`, and named revisions keep their case. A 40-digit hexadecimal commit SHA skips save-time lookup regardless of letter case. Saves pin the resolved commit in lowercase; unrelated edits and assigned nodes retain that immutable pin. <!-- @impl: packages/router-worker/src/admin-ui-views.ts::addModelCard --> <!-- @impl: packages/router-worker/src/client/events.ts::applyModelAddContext --> <!-- @impl: packages/router-worker/src/client/actions.ts::CLIENT_ACTIONS --> <!-- @test: packages/router-worker/src/admin-ui-models.test.ts (REQ-RUN-026: adds a custom Strata profile at a pinned commit when the Hub lookup is unavailable) --> <!-- @impl: packages/router-worker/src/strata-profile.ts::pinStrataRevision --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-026: pins a mutable Hub revision once and preserves the exact commit across unrelated edits) --> <!-- @test: packages/router-worker/src/router-meshes.test.ts (REQ-RUN-026: activates, disables and reassigns Strata through the same mesh-scoped desired profile handshake) -->
@@ -691,7 +691,7 @@ This domain covers stable aliases, concrete model profiles, profile rollout, man
 
 1. An empty model list and an unloaded, idle engine for the assigned model withdraw inference readiness. <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::pollStrataLive --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQRUN028StrataRecoversUnloadedEngineWithoutInference) -->
 2. Repeated matching observations and a backoff allow replacement of supervised Control without sending or replaying inference. Routing resumes only after fresh readiness evidence. <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::serveStrata --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQRUN028StrataRecoversUnloadedEngineWithoutInference) -->
-3. A recovery that fails before stable serving remains out of rotation on unchanged heartbeats, without preventing an explicit reload or a new assignment or release. <!-- @impl: packages/node-agent/cmd/inference-mesh-agent/profile_restart.go::reconcileStrata --> <!-- @test: packages/node-agent/cmd/inference-mesh-agent/strata_runtime_test.go (TestREQRUN028UnchangedHeartbeatPreservesFailedStrataRecovery) -->
+3. A recovery that fails before stable serving remains out of rotation on unchanged heartbeats, without preventing an explicit reload or a new assignment or release. <!-- @impl: packages/node-agent/cmd/inference-mesh-agent/profile_restart.go::reconcileStrata --> <!-- @test: packages/node-agent/cmd/inference-mesh-agent/strata_runtime_test.go (TestREQRUN028UnchangedHeartbeatPreservesFailedStrataRecovery) --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQRUN028StrataRecoversUnloadedEngineWithoutInference) --> <!-- @test: packages/node-agent/cmd/inference-mesh-agent/strata_version_test.go (TestREQNODE013StrataVersionOnlyHeartbeatDrainsAndRollsSelectedRuntime) -->
 4. Assignment withdrawal cancels pending automatic recovery. <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::PauseForReconcile --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQRUN028StrataCancelsUnloadedRecoveryDuringWithdrawal) -->
 
 **Constraints:** [CON-RUNTIME-001](constraints.md#con-runtime-001-runtime-boundaries)
@@ -701,6 +701,51 @@ This domain covers stable aliases, concrete model profiles, profile rollout, man
 **Dependencies:** [REQ-RUN-027](#req-run-027-managed-native-strata-lifecycle)
 
 **Verification:** Automated: [Native manager](../../packages/node-agent/internal/agent/strata_manager_test.go), [Heartbeat lifecycle](../../packages/node-agent/cmd/inference-mesh-agent/strata_runtime_test.go)
+
+**Status:** Implemented
+
+---
+
+### REQ-RUN-029: Compact KV defaults
+
+**Intent:** Use `int8` KV as the safer starting value for native Qwen4 Compact profiles.
+
+**Applies To:** Admin, Automation
+
+**Acceptance Criteria:**
+
+1. New Compact profiles and explicit KV resets use `int8`. Omitting KV on edits preserves the saved choice or its absence. <!-- @impl: packages/router-worker/src/strata-profile.ts::resolveStrataSettings --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-029: new native Compact profiles default to int8 and explicit KV choices survive edits) -->
+
+**Constraints:** [CON-RUNTIME-001](constraints.md#con-runtime-001-runtime-boundaries)
+
+**Priority:** P2
+
+**Dependencies:** [REQ-RUN-026](#req-run-026-direct-strata-profiles)
+
+**Verification:** Automated: [Profile mutation tests](../../packages/router-worker/src/router-api-models.test.ts)
+
+**Status:** Implemented
+
+---
+
+### REQ-RUN-030: Unchanged legacy runtime assignment
+
+**Intent:** Avoid unnecessary or repeated automatic restarts for an unchanged legacy assignment.
+
+**Applies To:** Node Agent
+
+**Acceptance Criteria:**
+
+1. An unchanged heartbeat does not relaunch a legacy runtime already loading or serving the selected profile. <!-- @impl: packages/node-agent/cmd/inference-mesh-agent/profile_restart.go::beginRuntimeProfileRestart --> <!-- @test: packages/node-agent/cmd/inference-mesh-agent/profile_restart_test.go (TestREQRUN010ReadyRuntimeForSelectedProfileIsNotRestarted) -->
+2. A crashed legacy runtime for the still-selected profile stays failed instead of relaunching on each unchanged heartbeat. A profile or version change can restart it. <!-- @impl: packages/node-agent/cmd/inference-mesh-agent/profile_restart.go::beginRuntimeProfileRestart --> <!-- @test: packages/node-agent/cmd/inference-mesh-agent/vllm_runtime_test.go (TestREQRUN010CrashedVllmRuntimeIsNotHotRelaunched) --> <!-- @test: packages/node-agent/cmd/inference-mesh-agent/profile_restart_test.go (TestREQRUN010LlamaProfileWithoutRestartSeamFailsClosed) -->
+
+**Constraints:** [CON-RUNTIME-001](constraints.md#con-runtime-001-runtime-boundaries)
+
+**Priority:** P1
+
+**Dependencies:** [REQ-RUN-010](#req-run-010-meshllm-process-lifecycle)
+
+**Verification:** Automated: [Runtime reconciliation](../../packages/node-agent/cmd/inference-mesh-agent/profile_restart_test.go), [vLLM lifecycle](../../packages/node-agent/cmd/inference-mesh-agent/vllm_runtime_test.go)
 
 **Status:** Implemented
 

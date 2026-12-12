@@ -151,6 +151,8 @@ The error can identify model selection, download, or setup. For setup, MTP conve
 
 If automatic CPU vision selection finds multiple projectors, check the candidates listed in the error. Even a single candidate is rejected if its publisher size or SHA-256 is missing. In **Vision projector GGUF**, enter the exact repository-relative path of a compatible, verifiable file in the pinned revision. To use text-only mode instead, set **Vision reader → Off** and clear **Vision projector GGUF** and **Max image tokens** if set. See [custom GGUF vision settings](configuration.md#native-strata-profiles). ([REQ-NODE-018](../../sdd/spec/node-agent.md#req-node-018-strata-native-provisioning))
 
+When **Engine recovery** reports failure, unchanged heartbeats do not retry an exhausted recovery. Inspect the machine drawer's runtime error, use **Force Reload** when appropriate, and check **Inference readiness** separately; reload acknowledgement does not mean the model is serving. ([REQ-RUN-028](../../sdd/spec/runtime-profiles.md#req-run-028-bounded-strata-engine-recovery))
+
 ## Direct llama.cpp model fails to load (`failed to load model`)
 
 **Symptom:** The node stays `online` but the profile never serves: `runtimeState: failed`, `lastError: "llama.cpp readiness timed out"`, and the gateway returns `503 no_healthy_node` fleet-wide. The runtime's stderr shows the model resolving to nothing:

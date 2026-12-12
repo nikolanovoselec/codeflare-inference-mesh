@@ -842,6 +842,11 @@ func TestREQRUN028UnchangedHeartbeatPreservesFailedStrataRecovery(t *testing.T) 
 				t.Fatal("unchanged heartbeat restarted a runtime that exhausted automatic recovery")
 			}
 		}
+		loop.handleResponse(context.Background(), agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{profile}, ReloadNonce: "manual-recovery"})
+		synctest.Wait()
+		if loop.currentManager() == failed || loop.currentManager() == nil {
+			t.Fatal("explicit reload did not replace the failed runtime")
+		}
 	})
 }
 

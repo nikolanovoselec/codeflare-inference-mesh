@@ -846,6 +846,9 @@ func TestREQRUN027StrataManagerClearsTargetOnExitAndCanRestart(t *testing.T) {
 	awaitStrata(t, ctx, "exited runtime still serves a target", func() bool {
 		return manager.State() == "failed" && !manager.APIReady() && len(manager.ReadyModels()) == 0 && manager.TargetURL() == ""
 	})
+	if manager.(*StrataManager).RecoveryFailed() {
+		t.Fatal("an ordinary Control exit must not exhaust automatic recovery")
+	}
 	if manager.LastError() == "" {
 		t.Error("unexpected process exit must be diagnosable")
 	}
@@ -869,6 +872,13 @@ func TestREQRUN027StrataManagerClearsTargetOnExitAndCanRestart(t *testing.T) {
 }
 
 func TestREQRUN028StrataRecoversUnloadedEngineWithoutInference(t *testing.T) {
+	for _, nextFailure := range []string{"unload", "exit"} {
+		t.Run(nextFailure, func(t *testing.T) { testStrataRecovery(t, nextFailure) })
+	}
+}
+
+func testStrataRecovery(t *testing.T, nextFailure string) {
+	t.Helper()
 	manager, live, launches, port, model := startStrataLiveFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -898,11 +908,18 @@ func TestREQRUN028StrataRecoversUnloadedEngineWithoutInference(t *testing.T) {
 	if got := manager.(*StrataManager).Metrics().StrataRecovery; got != "recovered" {
 		t.Errorf("recovery report = %q, want recovered", got)
 	}
-	// A second persistent unload before a stable serving interval exhausts this incident's retry.
-	live.Store(&failed)
+	// Either failure before stable serving exhausts this incident's retry.
+	if nextFailure == "exit" {
+		replacement.proc.exitNow(errors.New("replacement Control exited"))
+	} else {
+		live.Store(&failed)
+	}
 	awaitStrata(t, ctx, "failed recovery does not settle out of rotation", func() bool {
 		return manager.State() == "failed" && !manager.APIReady() && manager.TargetURL() == ""
 	})
+	if !manager.(*StrataManager).RecoveryFailed() || strings.Contains(manager.LastError(), "is reachable") {
+		t.Fatalf("terminal recovery not fenced or reports current reachability: %s", manager.LastError())
+	}
 	if got := inference.Load(); got != 0 {
 		t.Errorf("recovery sent %d inference requests", got)
 	}

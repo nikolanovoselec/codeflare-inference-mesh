@@ -55,7 +55,7 @@ const (
  strataStableServing = 5 * time.Minute
 )
 
-var errStrataEngineUnloaded = errors.New("Strata Control is reachable, but the engine is unloaded")
+var errStrataEngineUnloaded = errors.New("Strata Control reported an unloaded engine")
 var errStrataRetry = errors.New("restart unloaded Strata engine")
 
 var _ RuntimeManager = (*StrataManager)(nil)
@@ -206,6 +206,7 @@ func (m *StrataManager) Start(ctx context.Context)error{
 
 func (m *StrataManager) run(ctx context.Context,run *strataLifetime,p ModelProfile,prepared strataProvision){
  var runErr error
+ retried := false
  defer func(){
   run.cancel()
   m.mu.Lock();defer m.mu.Unlock()
@@ -219,7 +220,7 @@ func (m *StrataManager) run(ctx context.Context,run *strataLifetime,p ModelProfi
    if errors.Is(runErr,ErrRuntimeDependencyMissing){m.state="dependency-missing"}
    if runErr!=nil{
     m.lastError=runErr.Error()
-    if m.live.StrataRecovery == "restarting" { m.live.StrataRecovery = "failed" }
+    if retried { m.live.StrataRecovery = "failed" }
     m.live.StrataFailedProfileID=p.ID
     m.live.StrataFailedProfileVersion=p.Version
    }
@@ -240,7 +241,6 @@ func (m *StrataManager) run(ctx context.Context,run *strataLifetime,p ModelProfi
   m.mu.Unlock()
   if runErr!=nil{return}
  }
- retried := false
  for {
   runErr = m.serveStrata(ctx, run, p, prepared, &retried)
   if !errors.Is(runErr, errStrataRetry) { return }
@@ -343,7 +343,8 @@ func (m *StrataManager) serveStrata(ctx context.Context,run *strataLifetime,p Mo
        m.mu.Lock()
        run.proc=nil
        m.mu.Unlock()
-       if *retried || killErr!=nil {return fmt.Errorf("Strata recovery failed: %w",errStrataEngineUnloaded)}
+       if killErr!=nil {*retried=true;return fmt.Errorf("Strata recovery could not stop Control after an unload: %w",killErr)}
+       if *retried {return errors.New("Strata engine unloaded again before stable serving")}
        *retried=true
        return errStrataRetry
       }

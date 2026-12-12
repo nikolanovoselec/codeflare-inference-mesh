@@ -556,7 +556,7 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
     })
   })
 
-  it('REQ-RUN-026: new native Compact profiles default to int8 and explicit KV choices survive edits', async () => {
+  it('REQ-RUN-029: new native Compact profiles default to int8 and explicit KV choices survive edits', async () => {
     const { create, config, store } = await setup()
     const model = await create({ modelRef: 'qwen4-35b-a3b:Compact' })
     expect(model).toMatchObject({ strata: { kv: 'int8' } })

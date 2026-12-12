@@ -364,7 +364,7 @@ This domain covers response metadata, admin status, node metrics, mesh health, a
 
 **Dependencies:** [REQ-OBS-011](#req-obs-011-runtime-error-surface), [REQ-OBS-013](#req-obs-013-direct-runtime-capability-reporting)
 
-**Verification:** Automated test
+**Verification:** Automated: [Node diagnostics and machine drawer](../../packages/router-worker/src/admin-ui-nodes.test.ts)
 
 **Status:** Implemented
 
