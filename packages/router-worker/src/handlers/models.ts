@@ -1,10 +1,10 @@
 /** Model profiles: the catalogue, its rollout state, and per-profile configuration. */
 import { buildCustomProfile, buildDuplicateProfile, llamaCppQuantError, parseLlamaCppModelRef, profileMeshId } from '../profiles'
-import { configureLlamaCppProfile, configureVllmProfile, INVALID_MAX_VRAM, resolveCallNameAliases, resolveMaxVram, resolveMeshReassignment, resolveMeshllmTunables, resolveRuntime, resolveTargetRuntime, type ModelConfigBody } from '../profile-config'
+import { configureLlamaCppProfile, configureStrataProfile, configureVllmProfile, INVALID_MAX_VRAM, resolveCallNameAliases, resolveMaxVram, resolveMeshReassignment, resolveMeshllmTunables, resolveRuntime, resolveStrataProfileSettings, resolveTargetRuntime, type ModelConfigBody } from '../profile-config'
 import { applySamplingUpdate } from '../sampling'
 import { json, readJson } from '../http'
 import { listMeshes } from '../meshes'
-import type { ModelProfile } from '../types'
+import type { ModelProfile, RuntimeKind } from '../types'
 import type { RouterDeps } from '../deps'
 import { singleActiveActivation } from '../store'
 
@@ -55,6 +55,8 @@ export async function handleProfileConfig(request: Request, deps: RouterDeps, re
   if (target === 'invalid_runtime') return json({ error: 'invalid_runtime', requestId }, 400, requestId)
   if (body.llamacpp !== undefined && target !== 'llamacpp') return json({ error: 'invalid_model_config', requestId }, 400, requestId)
   if (body.vllm !== undefined && target !== 'vllm') return json({ error: 'invalid_model_config', requestId }, 400, requestId)
+  if (body.strata !== undefined && target !== 'strata') return json({ error: 'invalid_model_config', requestId }, 400, requestId)
+  if (target === 'strata') return saveStrataProfile(deps, existing, profiles, body, reassignment.change, actor, requestId, now)
   if (target === 'llamacpp') {
     const direct = configureLlamaCppProfile(existing, profiles, body)
     if ('error' in direct) return json({ error: direct.error, requestId }, direct.status, requestId)
@@ -113,14 +115,26 @@ export async function handleProfileConfig(request: Request, deps: RouterDeps, re
   return json({ ok: true, profileId: updated.id, contextWindow, modelRef: meshllm.modelRef, maxVramGb: meshllm.maxVramGb ?? 0, displayName: updated.displayName, callableNames: updated.publicAliases, meshId: profileMeshId(updated) }, 200, requestId)
 }
 
+async function saveStrataProfile(deps: RouterDeps, existing: ModelProfile, profiles: readonly ModelProfile[], body: ModelConfigBody, meshChange: { readonly from: string; readonly to: string } | undefined, actor: string, requestId: string, now: number): Promise<Response> {
+  const result = configureStrataProfile(existing, profiles, body)
+  if ('error' in result) return json({ error: result.error, requestId }, result.status, requestId)
+  const { profile, settings } = result
+  await deps.store.setProfile(profile)
+  if (meshChange) await deps.store.appendAudit({ id: crypto.randomUUID(), type: 'model_mesh_assigned', at: now, actor, target: profile.id, detail: { ...meshChange } })
+  await deps.store.appendAudit({ id: requestId, type: 'profile_configured', at: now, actor, target: profile.id, detail: { contextWindow: profile.contextWindow, modelRef: settings.modelRef, runtime: 'strata' } })
+  return json({ ok: true, profileId: profile.id, model: toApiModel(profile) }, 200, requestId)
+}
+
+type ModelAddBody = Pick<ModelConfigBody, 'modelRef' | 'mode' | 'split' | 'runtime' | 'name' | 'meshId' | 'strata' | 'contextWindow' | 'sampling' | 'maxVramGb' | 'llamacpp' | 'vllm'>
+
 // handleProfileAdd creates a new inactive model profile from an operator-supplied
 // model reference, serving mode, and runtime, so a model beyond the seeded set joins
 // the catalog for rollout and activation without redeploying the Worker. The reference
 // is trimmed and must be non-empty; mode "split" builds a MeshLLM layer-package profile,
-// while direct llama.cpp is allowed only for single-machine profiles. A reference whose
+// while direct runtimes are allowed only for single-machine profiles. A reference whose
 // derived id collides with an existing profile is refused rather than overwriting it.
 export async function handleProfileAdd(request: Request, deps: RouterDeps, requestId: string, now: number, actor: string): Promise<Response> {
-  const body = await readJson<{ modelRef?: string; mode?: string; runtime?: unknown; name?: string; meshId?: unknown }>(request)
+  const body = await readJson<ModelAddBody>(request)
   const modelRef = typeof body?.modelRef === 'string' ? body.modelRef.trim() : ''
   if (!modelRef) return json({ error: 'invalid_model_ref', requestId }, 400, requestId)
   const split = body?.mode === 'split'
@@ -134,7 +148,9 @@ export async function handleProfileAdd(request: Request, deps: RouterDeps, reque
   if (meshId === undefined) return json({ error: 'unknown_mesh', requestId }, 400, requestId)
   const name = typeof body?.name === 'string' ? body.name : undefined
   const existing = await deps.store.listProfiles()
-  const profile = buildCustomProfile({ modelRef, split, existing, name, runtime, meshId })
+  const result = buildOnboardedProfile({ modelRef, split, existing, name, runtime, meshId }, body)
+  if ('error' in result) return json({ error: result.error, requestId }, 400, requestId)
+  const { profile } = result
   // A quant tag that resolves no Hugging Face file (trailing dot, whitespace) is
   // refused before it can cost an outage; the node would only fail at load time.
   if (runtime === 'llamacpp') {
@@ -145,6 +161,18 @@ export async function handleProfileAdd(request: Request, deps: RouterDeps, reque
   await deps.store.setProfile(profile)
   await deps.store.appendAudit({ id: requestId, type: 'profile_added', at: now, actor, target: profile.id, detail: { modelRef, split, runtime, meshId } })
   return json({ ok: true, profileId: profile.id, displayName: profile.displayName, split, runtime, model: toApiModel(profile) }, 201, requestId)
+}
+
+function buildOnboardedProfile(input: Omit<Parameters<typeof buildCustomProfile>[0], 'runtime'> & { runtime: RuntimeKind }, body: ModelAddBody): { profile: ModelProfile } | { error: string } {
+  if (input.runtime !== 'strata') {
+    if (body?.strata !== undefined) return { error: 'invalid_model_config' }
+    return { profile: buildCustomProfile({ ...input, runtime: input.runtime }) }
+  }
+  if (body?.split === true) return { error: 'split_requires_meshllm' }
+  if (body?.maxVramGb !== undefined || body?.llamacpp !== undefined || body?.vllm !== undefined) return { error: 'invalid_model_config' }
+  const result = resolveStrataProfileSettings(input.modelRef, input.existing, body)
+  if ('error' in result) return result
+  return applySamplingUpdate(buildCustomProfile({ ...input, runtime: 'strata', strata: result.settings }), body?.sampling)
 }
 
 // Resolves an optional onboarding mesh: absent means the default mesh; a present
@@ -160,6 +188,7 @@ export function toApiModel(profile: ModelProfile) {
   const m = profile.meshllm
   const l = profile.llamacpp
   const v = profile.vllm
+  const s = profile.strata
   return {
     id: profile.id,
     displayName: profile.displayName,
@@ -168,7 +197,7 @@ export function toApiModel(profile: ModelProfile) {
     rolloutPercent: profile.rolloutPercent,
     contextWindow: profile.contextWindow,
     runtime: profile.runtime,
-    modelRef: l?.modelRef ?? v?.hfRepo ?? m?.modelRef ?? profile.upstreamModel,
+    modelRef: s?.modelRef ?? l?.modelRef ?? v?.hfRepo ?? m?.modelRef ?? profile.upstreamModel,
     split: m?.split ?? false,
     meshId: profileMeshId(profile),
     maxVramGb: m?.maxVramGb ?? 0,
@@ -189,6 +218,7 @@ export function toApiModel(profile: ModelProfile) {
     } : null,
     ...(l ? { llamacpp: l } : {}),
     ...(v ? { vllm: v } : {}),
+    ...(s ? { strata: s } : {}),
     ...(profile.sampling ? { sampling: profile.sampling } : {})
   }
 }
@@ -203,7 +233,7 @@ export async function handleApiModelList(deps: RouterDeps, requestId: string): P
 // session, wrapping the same buildCustomProfile lever so the API and console never
 // diverge. The new model is inactive and reaches production only through the enable path.
 export async function handleApiModelAdd(request: Request, deps: RouterDeps, requestId: string, now: number, actor: string): Promise<Response> {
-  const body = await readJson<{ modelRef?: string; mode?: string; runtime?: unknown; name?: string; meshId?: unknown }>(request)
+  const body = await readJson<ModelAddBody>(request)
   const modelRef = typeof body?.modelRef === 'string' ? body.modelRef.trim() : ''
   if (!modelRef) return json({ error: 'invalid_model_ref', requestId }, 400, requestId)
   const split = body?.mode === 'split'
@@ -217,7 +247,9 @@ export async function handleApiModelAdd(request: Request, deps: RouterDeps, requ
   if (meshId === undefined) return json({ error: 'unknown_mesh', requestId }, 400, requestId)
   const name = typeof body?.name === 'string' ? body.name : undefined
   const existing = await deps.store.listProfiles()
-  const profile = buildCustomProfile({ modelRef, split, existing, name, runtime, meshId })
+  const result = buildOnboardedProfile({ modelRef, split, existing, name, runtime, meshId }, body)
+  if ('error' in result) return json({ error: result.error, requestId }, 400, requestId)
+  const { profile } = result
   if (runtime === 'llamacpp') {
     const quantError = llamaCppQuantError(profile.llamacpp?.quant)
     if (quantError) return json({ error: quantError, requestId }, 400, requestId)
@@ -267,6 +299,7 @@ export async function duplicateProfileCore(deps: RouterDeps, profileId: string, 
   const source = profiles.find((profile) => profile.id === profileId)
   if (!source) return json({ error: 'unknown_profile', requestId }, 404, requestId)
   const copy = buildDuplicateProfile(source, profiles)
+  if (copy.strata && copy.strata.bindPort > 65535) return json({ error: 'bind_port_conflict', requestId }, 409, requestId)
   await deps.store.setProfile(copy)
   await deps.store.appendAudit({ id: requestId, type: 'model_duplicated', at: now, actor, target: copy.id, detail: { from: source.id } })
   return json({ ok: true, profileId: copy.id, model: toApiModel(copy) }, 201, requestId)
@@ -297,6 +330,8 @@ export async function handleApiModelConfigure(request: Request, deps: RouterDeps
   if (target === 'invalid_runtime') return json({ error: 'invalid_runtime', requestId }, 400, requestId)
   if (body.llamacpp !== undefined && target !== 'llamacpp') return json({ error: 'invalid_model_config', requestId }, 400, requestId)
   if (body.vllm !== undefined && target !== 'vllm') return json({ error: 'invalid_model_config', requestId }, 400, requestId)
+  if (body.strata !== undefined && target !== 'strata') return json({ error: 'invalid_model_config', requestId }, 400, requestId)
+  if (target === 'strata') return saveStrataProfile(deps, existing, profiles, body, reassignment.change, actor, requestId, now)
   if (target === 'llamacpp') {
     const direct = configureLlamaCppProfile(existing, profiles, body)
     if ('error' in direct) return json({ error: direct.error, requestId }, direct.status, requestId)

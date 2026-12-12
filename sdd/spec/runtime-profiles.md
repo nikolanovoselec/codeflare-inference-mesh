@@ -621,6 +621,56 @@ This domain covers stable aliases, concrete model profiles, profile rollout, man
 
 ---
 
+### REQ-RUN-026: Direct Strata profiles
+
+**Intent:** Operators can manage a native Strata profile through the existing console and automation API and serve it through the unchanged authenticated Gateway path.
+
+**Applies To:** Admin, Automation, Router Worker
+
+**Acceptance Criteria:**
+
+1. The existing model-add endpoints accept a supported Strata reference in single-node mode, return the resolved settings, and create an inactive profile. Invalid references and split mode are rejected. <!-- @impl: packages/router-worker/src/handlers/models.ts::buildOnboardedProfile --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-026: creates an inactive single-machine profile and returns the resolved Qwen4 GGUF defaults) -->
+2. The model editor and API expose the same applicable Strata settings. Omitted create values use shared defaults; an omitted edit preserves the saved value; reset restores the default. Explicit zero and off are preserved where supported. Unsupported combinations fail validation. <!-- @impl: packages/router-worker/src/strata-profile.ts::resolveStrataSettings --> <!-- @test: packages/router-worker/src/admin-ui-models.test.ts (REQ-RUN-026: adds and edits Strata through the existing console with defaults and resets visible in the API) --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-026: preserves explicit false, zero and off across an omitted edit and restores the same defaults on reset) -->
+3. Profile duplication and activation retain existing alias, mesh assignment and activation rules. A duplicate retains settings on a fresh bind port. <!-- @impl: packages/router-worker/src/profiles.ts::buildDuplicateProfile --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-026: rejects repeat onboarding but clones settings to an inactive sibling on a fresh port) --> <!-- @test: packages/router-worker/src/router-meshes.test.ts (REQ-RUN-026: activates, disables and reassigns Strata through the same mesh-scoped desired profile handshake) -->
+4. The existing direct-session affinity and streaming path serves Strata only on live same-mesh nodes reporting the loaded profile ID/version, model, supported hardware and sufficient context. <!-- @impl: packages/router-worker/src/scheduler.ts::isDirectEligible --> <!-- @test: packages/router-worker/src/router-routing.test.ts (REQ-RUN-026: routes only live Linux CUDA nodes reporting the loaded profile, revision, model and sufficient context) --> <!-- @test: packages/router-worker/src/router-routing.test.ts (REQ-RUN-026: independently pins two users with the same session label across eligible Strata nodes) --> <!-- @test: packages/router-worker/src/router-routing.test.ts (REQ-RUN-026: streams an authenticated tool call before upstream EOF and keeps caller sampling overrides) -->
+5. Existing node status surfaces show installed Strata versions and observed context, drafting and vision. <!-- @impl: packages/router-worker/src/client/drawers.ts::openNodeDrawer --> <!-- @impl: packages/router-worker/src/handlers/status.ts::runtimeBinaryStatus --> <!-- @test: packages/router-worker/src/admin-ui-models.test.ts (REQ-RUN-026: shows both observed Strata versions plus effective context, drafting and vision in the existing machine drawer) -->
+
+**Constraints:** [CON-MODEL-001](constraints.md#con-model-001-stable-gateway-aliases), [CON-RUNTIME-001](constraints.md#con-runtime-001-runtime-boundaries)
+
+**Priority:** P2
+
+**Dependencies:** [REQ-RUN-011](#req-run-011-custom-model-onboarding), [REQ-RUN-017](#req-run-017-profile-duplication), [REQ-SCH-004](state-scheduling.md#req-sch-004-direct-session-affinity), [REQ-API-005](control-plane-api.md#req-api-005-programmatic-model-management)
+
+**Verification:** Automated test
+
+**Status:** Implemented
+
+---
+
+### REQ-RUN-027: Managed native Strata lifecycle
+
+**Intent:** The standard node agent owns Strata from profile preparation through withdrawal and reports only observed readiness.
+
+**Applies To:** Node Agent
+
+**Acceptance Criteria:**
+
+1. Strata runs the prepared profile under the agent in the foreground on loopback with typed settings. The existing authenticated proxy forwards chat completions without exposing management endpoints or forwarding caller credentials. <!-- @impl: packages/node-agent/internal/agent/strata_render.go::renderStrataProfile --> <!-- @impl: packages/node-agent/internal/agent/proxy.go::ProxyHandler --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQRUN027StrataLaunchRendersFormatSpecificSettingsAndUsesOfflineLoopback) --> <!-- @test: packages/node-agent/cmd/inference-mesh-agent/strata_runtime_test.go (TestREQRUN027StrataProxyAdmitsOnlyAuthenticatedInferenceWithoutCallerCredentials) -->
+2. The agent reports ready only while the current process serves the requested model with sufficient context and honors explicit drafting and vision choices. Unloaded responses, stale ready files and process exit do not make a profile ready. <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::pollStrataLive --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQRUN027StrataWithdrawsReadinessWhenLiveEvidenceDisagrees) --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQRUN027StrataManagerClearsTargetOnExitAndCanRestart) -->
+3. Strata follows the existing drain, switch and reload lifecycle. Withdrawal stops it even if no replacement is assigned; non-Strata behavior is unchanged. <!-- @impl: packages/node-agent/cmd/inference-mesh-agent/profile_restart.go::reconcileStrata --> <!-- @test: packages/node-agent/cmd/inference-mesh-agent/strata_runtime_test.go (TestREQRUN027HeartbeatWithdrawalDrainsAndStopsStrataWithoutReplacement) --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQRUN027StrataWithdrawalDoesNotChangeLegacyEmptyAssignment) -->
+
+**Constraints:** [CON-RUNTIME-001](constraints.md#con-runtime-001-runtime-boundaries)
+
+**Priority:** P2
+
+**Dependencies:** [REQ-RUN-026](#req-run-026-direct-strata-profiles), [REQ-NODE-003](node-agent.md#req-node-003-upstream-proxy), [REQ-NODE-018](node-agent.md#req-node-018-strata-native-provisioning)
+
+**Verification:** Automated test
+
+**Status:** Implemented
+
+---
+
 ### REQ-RUN-012: Model removal
 
 **Intent:** Operators must be able to remove any model they no longer serve — including the seed-once starter — so the catalog does not accumulate abandoned entries, while the one model currently answering a mesh's stable route stays protected.

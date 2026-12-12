@@ -199,6 +199,25 @@ Direct vLLM profiles use these settings:
 | Quantization method | `--quantization` | Auto-detect | Override for the checkpoint's quantization method (`awq`, `gptq`, `fp8`, …); vLLM detects it from the checkpoint when unset. |
 | Bind port | `--port` | derived per profile | The node-local vLLM API port; reserved mesh/proxy ports are rejected. The host is always `127.0.0.1`. |
 
+### Native Strata profiles
+
+Select **Strata** in the existing model form, choose single-node serving, and supply a supported model reference. For example, `qwen4-35b-a3b:UD-IQ4_XS` selects an upstream catalog build; `unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS` selects a custom repository for that build. A custom repository can pin a revision and specify repository-relative GGUF shard and companion filenames when selection is ambiguous. A newly added profile stays inactive until enabled. ([REQ-RUN-026](../../sdd/spec/runtime-profiles.md#req-run-026-direct-strata-profiles))
+
+The model drawer and `/api/v1/models/{id}` use the same validated settings. For Qwen4 GGUF, the starting defaults are 327,680 context, one slot, INT8 host-backed KV (32,768 GPU-resident cells), 3,072 MiB reserved VRAM, automatic expert caching, RAM-backed PLE, 1,024-token prefill chunks and 4,096 MiB of parked conversation cache with a 12,288 MiB free-RAM floor. Other supported formats only receive applicable settings. A hardware target that cannot serve the requested configuration remains unready; 262K input throughput, memory use and desktop responsiveness still require workload measurement.
+
+The existing drawer shows settings applicable to the selected format. The same fields go inside the API's `strata` block:
+
+| Setting group | Fields |
+| --- | --- |
+| Serving | `bindPort`, `contextWindow`, `parallel`, `maxQueue`, `queueTimeoutSeconds` |
+| Placement and cache | `gpu`, `kv`, `kvStreaming`, `kvResident`, `vramReserveMib`, `expertCache`, `pleIO`, `prefill`, `conversationCacheMib`, `conversationCacheMinFreeMib` |
+| Inference | `drafting`, `vision`, `visionTokens`, `effort`, `loop`; sampling stays in the shared top-level `sampling` block. |
+| Custom split GGUF source | `revision`, `shard1`, `shard2`, `projector`, `mtpFile`. Use exact repository-relative names to resolve ambiguities. |
+
+A Qwen4 GGUF profile serves one request at a time per node and offers CPU vision where a matching projector is available. Native Qwen4 packs have a different memory layout and do not accept the GGUF-only host KV, expert-cache, PLE placement, or conversation-cache settings. DFlash2 is selectable on supported configurations; its performance is not assumed by the defaults. An explicit drafting or vision selection must match the runtime's observed state before the profile serves traffic. When live evidence shows that vision is active but does not identify its device, the node omits the device metric; a profile that explicitly requires that device stays unready.
+
+The standard node agent prepares and serves Strata natively on supported Linux x86-64/NVIDIA CUDA hosts. The initial package pin requires NVIDIA driver 580.65 or newer. The agent verifies the pinned packages and uses agent-owned storage; it does not install a GPU driver or require Docker. Strata binds only to loopback; clients continue to use the existing authenticated Gateway and node proxy. ([REQ-NODE-018](../../sdd/spec/node-agent.md#req-node-018-strata-native-provisioning)) ([REQ-RUN-027](../../sdd/spec/runtime-profiles.md#req-run-027-managed-native-strata-lifecycle))
+
 ## GitHub secrets
 
 The GitHub Actions secret inventory is maintained in the private operations repository:

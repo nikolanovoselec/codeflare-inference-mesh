@@ -85,6 +85,7 @@ func profileKey(profile agent.ModelProfile) string {
 		MeshLLM       agent.MeshLLMSettings
 		LlamaCpp      agent.LlamaCppSettings
 		Vllm          agent.VllmSettings
+  Strata *agent.StrataSettings `json:",omitempty"`
 	}{
 		Runtime:       profile.Runtime,
 		ID:            profile.ID,
@@ -94,6 +95,7 @@ func profileKey(profile agent.ModelProfile) string {
 		MeshLLM:       profile.MeshLLM,
 		LlamaCpp:      profile.LlamaCpp,
 		Vllm:          profile.Vllm,
+  Strata: profile.Strata,
 	}
 	encoded, err := json.Marshal(launch)
 	if err != nil {

@@ -52,6 +52,7 @@ var runtimeSpecs = map[string]runtimeSpec{
 	"meshllm":  {start: startMeshRuntimeManager, restart: restartMeshRuntime},
 	"llamacpp": {start: startLlamaCppRuntime, restart: restartLlamaCppRuntime},
 	"vllm":     {start: startVllmRuntime, restart: restartVllmRuntime},
+ "strata": {start: startStrataRuntime, restart: restartStrataRuntime},
 }
 
 // effectiveRuntimeKind resolves a profile's runtime kind the way launch dispatch
@@ -221,4 +222,16 @@ func meshFlavorFlag(cfg agent.Config) string {
 		return "cuda"
 	}
 	return flavor
+}
+
+func startStrataRuntime(ctx context.Context, cfg agent.Config, profile agent.ModelProfile, _ *agent.MeshBootstrap) (agent.RuntimeManager, string, error) {
+ manager := agent.NewStrataManager(profile, cfg.DataDir)
+ if err := manager.Start(ctx); err != nil { return nil, "", err }
+ return manager, "", nil
+}
+
+func restartStrataRuntime(ctx context.Context, _ agent.Config, profile agent.ModelProfile, manager agent.RuntimeManager) (string, error) {
+ direct, ok := manager.(*agent.StrataManager)
+ if !ok { return "", fmt.Errorf("no restart path for Strata manager") }
+ return "", direct.RestartWithProfile(ctx, profile)
 }

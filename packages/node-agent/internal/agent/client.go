@@ -106,6 +106,10 @@ func ApplyClaim(cfg Config, claim ClaimResponse, path string) (Config, error) {
 	if len(activeProfiles) > 0 {
 		next.ActiveProfileIDs = profileIDs(activeProfiles)
 		next.PublicModels = profileAliases(activeProfiles)
+	} else if before, ok := SelectedProfile(cfg); ok && before.Runtime == "strata" {
+		next.ActiveProfileIDs = nil
+		next.PublicModels = nil
+		next.RuntimeModel = ""
 	}
 	if selected, ok := SelectedProfile(next); ok {
 		next.RuntimeModel = selected.UpstreamModel
@@ -130,16 +134,21 @@ func ApplyDesiredRuntimeVersions(cfg Config, desired RuntimeBinaryVersions, path
 }
 
 func ApplyDesiredProfiles(cfg Config, desired []ModelProfile, path string) (Config, bool, bool, error) {
-	if len(desired) == 0 {
+	before, hadBefore := SelectedProfile(cfg)
+	strataWithdrawal := hadBefore && before.Runtime == "strata"
+	if len(desired) == 0 && (desired == nil || !strataWithdrawal) {
 		return cfg, false, false, nil
 	}
-	before, hadBefore := SelectedProfile(cfg)
 	next := cfg
 	next.Profiles = append([]ModelProfile(nil), desired...)
 	activeProfiles := activeDesiredProfiles(desired)
 	if len(activeProfiles) > 0 {
 		next.ActiveProfileIDs = profileIDs(activeProfiles)
 		next.PublicModels = profileAliases(activeProfiles)
+	} else if strataWithdrawal {
+		next.ActiveProfileIDs = nil
+		next.PublicModels = nil
+		next.RuntimeModel = ""
 	}
 	if selected, ok := SelectedProfile(next); ok {
 		next.RuntimeModel = selected.UpstreamModel

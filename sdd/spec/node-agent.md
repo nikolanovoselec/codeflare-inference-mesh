@@ -454,6 +454,30 @@ This domain covers the local cross-platform service that registers nodes, proxie
 
 ---
 
+### REQ-NODE-018: Strata native provisioning
+
+**Intent:** The standard node agent provisions the selected Strata runtime and model without a container or a manual workstation install.
+
+**Applies To:** Node Agent
+
+**Acceptance Criteria:**
+
+1. The agent verifies the pinned native Control and engine packages before running them. Unsupported hosts fail closed; corrupt or incomplete downloads do not replace a working installation. <!-- @impl: packages/node-agent/internal/agent/strata_install.go::stageStrataArchive --> <!-- @impl: packages/node-agent/internal/agent/strata_prepare.go::provisionStrata --> <!-- @test: packages/node-agent/internal/agent/strata_install_test.go (TestREQNODE018StrataStagesOnlyVerifiedNativeArchives) --> <!-- @test: packages/node-agent/internal/agent/strata_install_test.go (TestREQNODE018StrataRejectsUnsupportedPlatforms) -->
+2. Provisioning prepares the selected catalog model or immutable custom revision and required companions. It refuses missing or ambiguous artifacts instead of substituting another model. <!-- @impl: packages/node-agent/internal/agent/strata_hub.go::resolveStrataHubArtifacts --> <!-- @impl: packages/node-agent/internal/agent/strata_prepare.go::prepareStrataModel --> <!-- @test: packages/node-agent/internal/agent/strata_install_test.go (TestREQNODE018StrataResolvesImmutableHubArtifacts) -->
+3. Verified packages and prepared artifacts are reusable on subsequent starts. File corruption cannot become a cache hit, and profile withdrawal does not remove reusable artifacts. <!-- @impl: packages/node-agent/internal/agent/strata_install.go::ensureStrataArchive --> <!-- @impl: packages/node-agent/internal/agent/strata_prepare.go::provisionStrata --> <!-- @test: packages/node-agent/internal/agent/strata_install_test.go (TestREQNODE018StrataReusesVerifiedArchiveOffline) -->
+
+**Constraints:** [CON-REL-001](constraints.md#con-rel-001-release-artifacts-are-verifiable), [CON-RUNTIME-001](constraints.md#con-runtime-001-runtime-boundaries)
+
+**Priority:** P2
+
+**Dependencies:** [REQ-NODE-013](#req-node-013-runtime-binary-bootstrap), [REQ-RUN-026](runtime-profiles.md#req-run-026-direct-strata-profiles)
+
+**Verification:** Automated test
+
+**Status:** Implemented
+
+---
+
 ## Related documentation
 
 - [documentation/lanes/architecture.md](../../documentation/lanes/architecture.md)

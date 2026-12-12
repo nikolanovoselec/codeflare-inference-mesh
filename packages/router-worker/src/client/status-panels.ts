@@ -192,7 +192,7 @@ export const CLIENT_STATUS_PANELS = `\
         modelRow.appendChild(file);
         const pillRow = document.createElement('div');
         pillRow.className = 'mesh-card-pills';
-        const pills = profilePills(model, model.runtime === 'llamacpp' || model.runtime === 'vllm', Boolean(model.meshllm && model.meshllm.split));
+        const pills = profilePills(model, model.runtime === 'llamacpp' || model.runtime === 'vllm' || model.runtime === 'strata', Boolean(model.meshllm && model.meshllm.split));
         pillRow.append(pills[0], pills[1]);
         modelRow.appendChild(pillRow);
       } else {

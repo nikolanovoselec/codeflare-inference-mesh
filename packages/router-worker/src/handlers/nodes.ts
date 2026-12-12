@@ -106,14 +106,21 @@ export async function handleApiNodeList(deps: RouterDeps, url: URL, requestId: s
   const page = nodes.slice(0, limit)
   const nextCursor = nodes.length > limit ? page[page.length - 1]!.id : null
   const runtimeVersions = await desiredRuntimeVersions(deps.store)
-  return json({ nodes: page.map((node) => toApiNode(node, runtimeVersions)), nextCursor }, 200, requestId)
+  const readiness = page.some((node) => node.runtime === 'strata') ? { profiles: await deps.store.listProfiles(), now, env: deps.env } : undefined
+  return json({ nodes: page.map((node) => toApiNode(node, runtimeVersions, readiness)), nextCursor }, 200, requestId)
 }
 
 export async function handleApiNodeGet(deps: RouterDeps, url: URL, requestId: string, now: number): Promise<Response> {
   const nodeId = decodeURIComponent(url.pathname.split('/')[4] ?? '')
   const node = (await deps.store.listNodes(now)).find((candidate) => candidate.id === nodeId)
   if (!node) return json({ error: 'not_found', requestId }, 404, requestId)
-  return json({ node: toApiNode(node, await desiredRuntimeVersions(deps.store)) }, 200, requestId)
+  return json({ node: await apiNodeWithReadiness(deps, node, now) }, 200, requestId)
+}
+
+async function apiNodeWithReadiness(deps: RouterDeps, node: NodeRecord, now: number) {
+  const runtimeVersions = await desiredRuntimeVersions(deps.store)
+  const readiness = node.runtime === 'strata' ? { profiles: await deps.store.listProfiles(), now, env: deps.env } : undefined
+  return toApiNode(node, runtimeVersions, readiness)
 }
 
 /** Decommission a node: revoke it and its node/mesh tokens so it must re-enroll. */
@@ -126,7 +133,7 @@ export async function handleApiNodeReconfigure(request: Request, deps: RouterDep
   const body = await readJson<NodeConfigBody>(request)
   const result = await reconfigureNode(deps, node, body, actor, requestId, now)
   if (result instanceof Response) return result
-  return json({ ok: true, node: toApiNode(result, await desiredRuntimeVersions(deps.store)) }, 200, requestId)
+  return json({ ok: true, node: await apiNodeWithReadiness(deps, result, now) }, 200, requestId)
 }
 
 export async function handleApiNodeDecommission(deps: RouterDeps, url: URL, requestId: string, now: number, actor: string): Promise<Response> {
@@ -156,5 +163,5 @@ export async function apiSetNodeDeactivated(deps: RouterDeps, nodeId: string, de
   await deps.store.upsertNode(updated)
   if (deactivated) await removeNodeMeshTokens(deps.store, deps.env, nodeId, now)
   await deps.store.appendAudit({ id: requestId, type: deactivated ? 'node_deactivated' : 'node_activated', at: now, actor: actor, target: nodeId, detail: {} })
-  return json({ ok: true, node: toApiNode(updated, await desiredRuntimeVersions(deps.store)) }, 200, requestId)
+  return json({ ok: true, node: await apiNodeWithReadiness(deps, updated, now) }, 200, requestId)
 }

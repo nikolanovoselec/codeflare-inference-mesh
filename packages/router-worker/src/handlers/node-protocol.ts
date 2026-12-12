@@ -70,8 +70,12 @@ export async function handleNodeHeartbeat(request: Request, deps: RouterDeps, re
   const presented = bearerToken(request)
   const tokenOk = node.nodeTokenVerifier ? await verifyPlainOrHashed(node.nodeTokenVerifier, presented) : Boolean(await authenticateTokenByNode(request, deps.store, 'node', body.nodeId, now))
   if (!tokenOk) return json({ error: 'unauthorized' }, 401, requestId)
+  // Legacy heartbeats may omit metrics. Never renew a Strata readiness report
+  // from a previous heartbeat (including when reporting a runtime change).
+  const { metrics: priorMetrics, ...prior } = node
+  const metrics = body.metrics ?? (body.runtime === 'strata' || node.runtime === 'strata' ? undefined : priorMetrics)
   const next = {
-    ...node,
+    ...prior,
     displayName: node.displayName || body.displayName,
     meshIp: body.meshIp,
     inferencePort: body.inferencePort,
@@ -85,7 +89,7 @@ export async function handleNodeHeartbeat(request: Request, deps: RouterDeps, re
     runtime: body.runtime,
     ...(body.runtimeModel !== undefined ? { runtimeModel: body.runtimeModel } : {}),
     ...(body.agentVersion !== undefined ? { agentVersion: body.agentVersion } : {}),
-    ...(body.metrics !== undefined ? { metrics: body.metrics } : {}),
+    ...(metrics !== undefined ? { metrics } : {}),
     // Retire the Force Reload directive once the node echoes back the nonce it applied. REQ-NODE-012.
     ...(body.reloadNonce !== undefined && body.reloadNonce !== '' && body.reloadNonce === node.reloadNonce ? { reloadNonce: '' } : {})
   }
@@ -213,6 +217,14 @@ function validNodeMetrics(metrics: unknown): boolean {
   if (value.apiReady !== undefined && typeof value.apiReady !== 'boolean') return false
   if (value.consoleReady !== undefined && typeof value.consoleReady !== 'boolean') return false
   if (value.readyModels !== undefined && (!Array.isArray(value.readyModels) || !value.readyModels.every((item) => typeof item === 'string'))) return false
+  for (const key of ['strataControlVersion', 'strataEngineVersion']) {
+    const version = value[key]
+    if (version !== undefined && (typeof version !== 'string' || version.length === 0 || version.length > 128)) return false
+  }
+  const context = value.strataContextWindow
+  if (context !== undefined && (typeof context !== 'number' || !Number.isSafeInteger(context) || context <= 0)) return false
+  if (value.strataDrafting !== undefined && !['off', 'mtp', 'dflash2'].some((mode) => mode === value.strataDrafting)) return false
+  if (value.strataVision !== undefined && !['off', 'cpu', 'gpu'].some((mode) => mode === value.strataVision)) return false
   for (const key of ['gpuMemoryUsedMiB', 'gpuMemoryTotalMiB', 'activeRequests', 'tokensPerSecond', 'promptTokensPerSecond', 'generationTokensPerSecond', 'peerCount', 'stageCount', 'meshMaxVramGb', 'ctxSize', 'parallel', 'cacheReuse', 'slotCount', 'activeSlots', 'cachedTokensLast']) {
     const raw = value[key]
     // parallel -1 is the profile editor's own Auto slot-planning sentinel (REQ-RUN-013); a node

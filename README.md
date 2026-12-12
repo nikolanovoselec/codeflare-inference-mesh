@@ -14,7 +14,7 @@
 
 **Turn the idle machines you already own into a private, cache-aware inference fabric for open LLMs.**
 
-Codeflare Inference Mesh is the self-hosted inference layer of the **[Codeflare](https://codeflare.ch)** family ([GitHub](https://github.com/nikolanovoselec/codeflare)), the agentic engine. It pools the idle GPUs and CPUs already sitting in your fleet into one private fabric and serves open models on it through three runtimes: [mesh-llm](https://github.com/Mesh-LLM/mesh-llm) for multi-machine split models, direct [llama.cpp](https://github.com/ggml-org/llama.cpp) for cache-local single-node GGUF serving, and direct [vLLM](https://github.com/vllm-project/vllm) for CUDA-native single-node serving of Hugging Face safetensors models. It is the inference engine behind your agentic coding and operations agents, autonomous execution agents, internal chatbots, and anything else in the organization that needs low-latency private inference without shipping prompts to a hosted model by default.
+Codeflare Inference Mesh is the self-hosted inference layer of the **[Codeflare](https://codeflare.ch)** family ([GitHub](https://github.com/nikolanovoselec/codeflare)), the agentic engine. It pools the idle GPUs and CPUs already sitting in your fleet into one private fabric and serves open models on it through four runtimes: [mesh-llm](https://github.com/Mesh-LLM/mesh-llm) for multi-machine split models, direct [llama.cpp](https://github.com/ggml-org/llama.cpp) for cache-local single-node GGUF serving, direct [vLLM](https://github.com/vllm-project/vllm) for CUDA-native single-node serving of Hugging Face safetensors models, and native [Strata](https://github.com/Niko1221/Strata) for supported single-node models on Linux with NVIDIA CUDA. It is the inference engine behind your agentic coding and operations agents, autonomous execution agents, internal chatbots, and anything else in the organization that needs low-latency private inference without shipping prompts to a hosted model by default.
 
 <p align="center">
   <img src="assets/operator-console-overview.png" alt="Codeflare Inference Mesh operator console showing available machines, known VRAM, last speed test, custom domain status, and node health." width="100%">
@@ -37,7 +37,7 @@ flowchart LR
         gateway["AI Gateway<br/>one stable alias"]
         router["Worker router<br/>profiles · scheduler"]
         d1["D1<br/>durable state"]
-        affinity["SessionAffinityDO<br/>llama.cpp pins"]
+        affinity["SessionAffinityDO<br/>direct session pins"]
         nostr["Nostr relay(s)<br/>rendezvous metadata only"]
     end
     subgraph mesh["Cloudflare Mesh / WARP (private data plane)"]
@@ -46,6 +46,7 @@ flowchart LR
         meshllm["mesh-llm<br/>split runtime"]
         llama["llama.cpp<br/>direct runtime"]
         vllm["vLLM<br/>direct runtime"]
+        strata["Strata<br/>native direct runtime"]
     end
     provider["External provider<br/>OpenAI · Anthropic · ..."]
 
@@ -56,6 +57,7 @@ flowchart LR
     nodeA --> meshllm
     nodeA --> llama
     nodeA --> vllm
+    nodeA --> strata
     nodeA <-->|iroh QUIC, direct over WARP| nodeB
     nodeB --> meshllm
     nodeA -.->|rendezvous metadata| nostr
@@ -66,7 +68,7 @@ flowchart LR
 - Clients call one private model alias called `codeflare-mesh`, and the Gateway route stays fixed as nodes come and go.
 - The Worker is the only public inference surface. It takes Gateway traffic, resolves the active profile from D1, and forwards over Workers VPC to private Mesh IPs on Cloudflare WARP.
 - Model profiles choose the runtime. `meshllm` profiles use stateless entry-node selection because mesh-llm owns dispatch inside the runtime mesh.
-- Direct profiles (`llamacpp` and `vllm`) use session affinity so follow-up requests for the same coding session return to the same node and keep prefix cache hot.
+- Direct profiles (`llamacpp`, `vllm`, and `strata`) use session affinity so follow-up requests for the same coding session return to the same node and keep prefix cache hot.
 - Each node runs one Go agent. It installs and supervises the selected, checksum-verified runtimes, reports GPU/runtime/mesh health on every heartbeat, and proxies only the OpenAI-compatible inference path to the local runtime.
 - Nodes serving a mesh-llm profile form a private runtime mesh. The router elects a seed and hands out encrypted join material through authenticated heartbeats; mesh secrets are encrypted at rest and rotate on one click.
 
@@ -78,9 +80,11 @@ flowchart LR
 
 **Direct vLLM mode** is for Hugging Face safetensors models on Linux nodes with NVIDIA CUDA GPUs. The node agent bootstraps a pinned vLLM virtual environment through a checksum-verified [uv](https://github.com/astral-sh/uv), then serves the configured repository on a loopback-only OpenAI-compatible server with profile-owned context window, concurrent-sequence, GPU-memory-utilization, dtype, and quantization settings. Scheduling is capability-gated: the router dispatches vLLM profiles only to nodes reporting Linux with CUDA available, and the same direct-session affinity as llama.cpp keeps a session on its warm node.
 
-Every profile also carries OpenAI-style sampling defaults. Unless the caller sets its own values, the router injects a thinking-mode or instruct-mode preset — temperature, top-p, top-k, min-p, presence penalty, and repetition penalty — into each request across all three runtimes, and operators can override any parameter per model from the console drawer or the admin API.
+**Direct Strata mode** lets the node agent install verified native Control and CUDA engine packages, prepare the chosen model, and serve it on loopback. The existing model form and API expose the same format-specific settings, including a VRAM reserve and long-context defaults for supported Qwen4 GGUF builds. See [Strata profiles](documentation/lanes/configuration.md#native-strata-profiles) for supported hosts and configuration.
 
-Layered models always use mesh-llm. Non-layered custom models can run through mesh-llm, direct llama.cpp (GGUF), or direct vLLM (safetensors on CUDA nodes), so operators can choose between split-capable mesh behavior and single-node serving per model.
+Every profile also carries OpenAI-style sampling defaults. Unless the caller sets its own values, the router injects a thinking-mode or instruct-mode preset — temperature, top-p, top-k, min-p, presence penalty, and repetition penalty — into each request across all runtimes, and operators can override any parameter per model from the console drawer or the admin API.
+
+Layered models always use mesh-llm. Non-layered custom models can run through mesh-llm, direct llama.cpp (GGUF), direct vLLM (safetensors on CUDA nodes), or native Strata (supported catalog builds and custom Qwen4 GGUF), so operators can choose between split-capable mesh behavior and single-node serving per model.
 
 <p align="center">
   <img src="assets/operator-console-models.png" alt="Codeflare Inference Mesh model list showing split MeshLLM and direct llama.cpp runtime profiles with deploy and manage controls." width="100%">
@@ -102,7 +106,7 @@ The fabric serves open models, not a fixed menu. mesh-llm profiles can run regul
 
 1. Fork this repository and add the required deploy secrets in GitHub Actions.
 2. Run the Deploy workflow, `integration` first, then `production`.
-3. Enroll your nodes in Cloudflare One / WARP. The agent pulls the runtime each profile needs — `mesh-llm` for mesh, `llama-server` for direct llama.cpp, a pinned vLLM environment for direct vLLM — with no separate server to stand up.
+3. Enroll your nodes in Cloudflare One / WARP. The agent pulls the runtime each profile needs — `mesh-llm` for mesh, `llama-server` for direct llama.cpp, a pinned vLLM environment for direct vLLM, or pinned native Strata packages — with no separate server to stand up.
 4. Open the deployed origin and follow the setup wizard through custom domain, Access, Gateway, and your first node.
 
 The steps below link to the private operations reference for exact secrets, token scopes, and bindings, then cover the public node runbook.

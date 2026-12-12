@@ -21,11 +21,11 @@ export interface TokenRecord {
 
 // The single source of runtime-kind truth: validators, dispatch, and the
 // versions registry all derive from these two consts.
-export const RUNTIME_KINDS = ['meshllm', 'llamacpp', 'vllm'] as const
+export const RUNTIME_KINDS = ['meshllm', 'llamacpp', 'vllm', 'strata'] as const
 export type RuntimeKind = (typeof RUNTIME_KINDS)[number]
 /** Runtimes dispatched per-node with session affinity, not via mesh entry selection. */
-export const DIRECT_RUNTIMES: ReadonlySet<RuntimeKind> = new Set(['llamacpp', 'vllm'])
-export type ModelSourceMode = 'meshllm-ref' | 'llamacpp-hf' | 'vllm-hf'
+export const DIRECT_RUNTIMES: ReadonlySet<RuntimeKind> = new Set(['llamacpp', 'vllm', 'strata'])
+export type ModelSourceMode = 'meshllm-ref' | 'llamacpp-hf' | 'vllm-hf' | 'strata-native'
 
 export interface MeshLLMProfileSettings {
   readonly modelRef: string
@@ -127,6 +127,35 @@ export interface VllmProfileSettings {
  * left unset resolves from the mode preset, and the data plane injects the
  * effective values into forwarded chat completions the caller left unset.
  */
+export interface StrataProfileSettings {
+  readonly modelRef: string
+  readonly bindPort: number
+  readonly contextWindow?: number
+  readonly parallel?: number
+  readonly kv?: 'int8' | 'q4_0' | 'k8v4' | 'fp16' | 'fp8'
+  readonly kvStreaming?: boolean
+  readonly kvResident?: number
+  readonly vramReserveMib?: number
+  readonly expertCache?: 'auto' | number
+  readonly pleIO?: 'ram' | 'mmap'
+  readonly prefill?: number
+  readonly conversationCacheMib?: number
+  readonly conversationCacheMinFreeMib?: number
+  readonly drafting?: 'auto' | 'off' | 'mtp' | 'dflash2'
+  readonly vision?: 'auto' | 'off' | 'cpu' | 'gpu'
+  readonly effort?: 'off' | 'low' | 'high' | 'xhigh'
+  readonly maxQueue?: number
+  readonly queueTimeoutSeconds?: number
+  readonly visionTokens?: number
+  readonly gpu?: number
+  readonly loop?: boolean
+  readonly revision?: string
+  readonly shard1?: string
+  readonly shard2?: string
+  readonly projector?: string
+  readonly mtpFile?: string
+}
+
 export interface SamplingSettings {
   readonly mode?: 'thinking' | 'instruct'
   readonly temperature?: number
@@ -147,6 +176,7 @@ export interface ModelProfile {
   readonly runtime: RuntimeKind
   readonly meshllm?: MeshLLMProfileSettings
   readonly llamacpp?: LlamaCppProfileSettings
+  readonly strata?: StrataProfileSettings
   readonly vllm?: VllmProfileSettings
   readonly sampling?: SamplingSettings
   readonly version: number
@@ -238,6 +268,11 @@ export interface NodeMetrics {
   readonly meshllmVersion?: string
   readonly llamacppVersion?: string
   readonly vllmVersion?: string
+  readonly strataControlVersion?: string
+  readonly strataEngineVersion?: string
+  readonly strataContextWindow?: number
+  readonly strataDrafting?: 'off' | 'mtp' | 'dflash2'
+  readonly strataVision?: 'off' | 'cpu' | 'gpu'
   /**
    * Observed host capabilities (REQ-NODE-016 / REQ-OBS-014): present only when
    * the agent actually probed them. The vLLM scheduler gate fails closed on

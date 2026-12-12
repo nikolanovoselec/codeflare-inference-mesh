@@ -54,6 +54,11 @@ func (s *serviceLoop) finishProfileRestart(ctx context.Context, cfg agent.Config
 		provisionMeshPeerFirewall(ctx, s.cmdRunner, s.goos, s.warpIface, profile)
 	}
 	manager := s.currentManager()
+ if hasProfile && profile.Runtime=="strata" && manager==nil {
+  started,installError,err:=startRuntimeForProfile(ctx,cfg,profile,nil)
+  if err==nil {s.publishStrataManager(started,profile,installError)}
+  return
+ }
 	if hasProfile && manager != nil && effectiveRuntimeKind(manager.Runtime()) != effectiveRuntimeKind(profile.Runtime) {
 		if err := waitForDrain(ctx, s.activeRequests, manager, s.drainTimeout); err != nil && ctx.Err() != nil {
 			manager.SetFailure(err)
@@ -62,7 +67,7 @@ func (s *serviceLoop) finishProfileRestart(ctx context.Context, cfg agent.Config
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		stopErr := manager.Stop(stopCtx)
 		stopCancel()
-		if errors.Is(stopErr, agent.ErrStopInProgress) {
+		if errors.Is(stopErr, agent.ErrStopInProgress) || (stopErr!=nil && (manager.Runtime()=="strata" || profile.Runtime=="strata")) {
 			// Do not start a replacement over a process another Stop is still
 			// terminating (same bind port and GPU); fail the switch and let a
 			// later heartbeat retry once the shutdown completes.
@@ -77,6 +82,10 @@ func (s *serviceLoop) finishProfileRestart(ctx context.Context, cfg agent.Config
 		}
 		// Publish the replacement manager so dashboard status, runtime controls, the
 		// proxy target, and shutdown all follow the switch. REQ-OBS-008.
+  if started.Runtime()=="strata" {
+   s.publishStrataManager(started,profile,installError)
+   return
+  }
 		s.setManager(started, installError)
 		if started.State() == "ready" {
 			s.loadState.Set(profile)
@@ -253,4 +262,52 @@ func restartMeshRuntime(ctx context.Context, cfg agent.Config, profile agent.Mod
 	// Fail closed: a manager satisfying neither restart seam must surface as a
 	// failed restart, never as a silent success the reconciler marks ready.
 	return "", fmt.Errorf("no restart path for runtime kind %q", manager.Runtime())
+}
+
+
+// reconcileStrata covers desired-state convergence for the native runtime
+// without changing legacy empty-list, retry or bootstrap behavior.
+func (s *serviceLoop) reconcileStrata(ctx context.Context, cfg agent.Config, reactivated,reload bool) bool {
+ manager:=s.currentManager()
+ profile,selected:=agent.SelectedProfile(cfg)
+ if manager==nil && (!selected || profile.Runtime!="strata"){return false}
+ if manager!=nil && manager.Runtime()!="strata" {return false} // existing dispatcher owns the initial switch
+ if !selected {
+  if manager==nil {return false}
+  if manager.State()=="stopped" {return true}
+  // Clear ingress before draining, even when a pending restart owns Stop.
+  manager.SetState("stopping")
+  s.loadState.Clear()
+  if !beginRestart(&s.restartMu,&s.restartPending){return true}
+  go func(){
+   defer finishRestart(&s.restartMu,&s.restartPending)
+   _ = waitForDrain(ctx,s.activeRequests,manager,s.drainTimeout)
+   stopCtx,cancel:=context.WithTimeout(context.Background(),10*time.Second);defer cancel()
+   if err:=manager.Stop(stopCtx);err!=nil {manager.SetFailure(err);return}
+  }()
+  return true
+ }
+ needsRestart:=manager==nil || reactivated || reload
+ if manager!=nil {
+  state:=manager.State()
+  desired:=profileKey(profile)
+  needsRestart=needsRestart || profile.Runtime!="strata" || desired!=s.loadState.TargetKey() || state=="failed" || state=="dependency-missing" || state=="stopping" || state=="deactivated"
+  if direct,ok:=manager.(*agent.StrataManager);ok && !direct.MatchesProfile(profile){needsRestart=true}
+ }
+ if needsRestart && beginRestart(&s.restartMu,&s.restartPending) {
+  if manager!=nil { manager.SetState("starting") }
+  s.loadState.SetStarting(profile)
+  go s.finishProfileRestart(ctx,cfg,"starting")
+ }
+ return true
+}
+
+func (s *serviceLoop) publishStrataManager(manager agent.RuntimeManager, profile agent.ModelProfile,installError string) {
+ current,ok:=agent.SelectedProfile(s.currentConfig())
+ if s.strataDeactivated.Load() || !ok || profileKey(profile)!=profileKey(current) {
+  ctx,cancel:=context.WithTimeout(context.Background(),10*time.Second);defer cancel()
+  _ = manager.Stop(ctx)
+  return
+ }
+ s.setManager(manager,installError)
 }

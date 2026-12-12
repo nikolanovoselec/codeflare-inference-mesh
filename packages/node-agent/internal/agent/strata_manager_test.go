@@ -1,0 +1,377 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func strataProfileFixture(t *testing.T, model string, settings string) ModelProfile {
+	t.Helper()
+	var profile ModelProfile
+	if err := json.Unmarshal([]byte(fmt.Sprintf(`{"id":"strata-profile","version":3,"runtime":"strata","upstreamModel":%q,"active":true,"sourceMode":"strata-native","strata":%s}`, model, settings)), &profile); err != nil {
+		t.Fatal(err)
+	}
+	return profile
+}
+
+func TestREQRUN027StrataWithdrawalDoesNotChangeLegacyEmptyAssignment(t *testing.T) {
+	profile := ModelProfile{ID: "legacy-profile", Runtime: "llamacpp", Active: true, UpstreamModel: "legacy-model"}
+	cfg := Config{Profiles: []ModelProfile{profile}, ActiveProfileIDs: []string{profile.ID}, RuntimeModel: profile.UpstreamModel}
+	next, _, restart, err := ApplyDesiredProfiles(cfg, []ModelProfile{}, filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, ok := SelectedProfile(next)
+	if !ok || selected.ID != profile.ID || restart {
+		t.Fatalf("empty assignment removed or restarted existing non-Strata profile: selected=%q restart=%t", selected.ID, restart)
+	}
+}
+
+func TestREQRUN027StrataProfileRetainsExplicitFalseZeroAndOff(t *testing.T) {
+	const model = "example/qwen4-test:IQ4_XS"
+	profile := strataProfileFixture(t, model, `{"modelRef":"example/qwen4-test:IQ4_XS","kvStreaming":false,"vramReserveMib":0,"drafting":"off","vision":"off"}`)
+	wire, err := json.Marshal(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded struct {
+		Strata map[string]any `json:"strata"`
+	}
+	if err := json.Unmarshal(wire, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]any{"modelRef": model, "kvStreaming": false, "vramReserveMib": float64(0), "drafting": "off", "vision": "off"} {
+		if got := decoded.Strata[key]; got != want {
+			t.Errorf("persisted strata.%s = %v, want %v", key, got, want)
+		}
+	}
+	if _, present := decoded.Strata["kvResident"]; present {
+		t.Error("an absent optional setting must not become an explicit value on persistence")
+	}
+}
+
+type strataPreparedFixture struct {
+	Exe        string   `json:"exe"`
+	Args       []string `json:"args"`
+	Cwd        string   `json:"cwd"`
+	Tokenizer  string   `json:"tokenizer"`
+	ModelName  string   `json:"model_name"`
+	Arch       string   `json:"arch"`
+	Drafting   string   `json:"drafting"`
+	DraftModel string   `json:"draft_model,omitempty"`
+	DraftTap   string   `json:"draft_tap,omitempty"`
+}
+
+type strataFixtureProcess struct {
+	*fakeMeshProcess
+}
+
+func (p strataFixtureProcess) PID() int { return os.Getpid() }
+
+func strataArg(args []string, name string) string {
+	// Use the last value (normally only one), as an upstream CLI parser does.
+	value := ""
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == name {
+			value = args[i+1]
+		}
+	}
+	return value
+}
+
+func writeStrataFixtureJSON(path string, value any) error {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, encoded, 0o600)
+}
+
+func TestREQRUN027StrataLaunchRendersFormatSpecificSettingsAndUsesOfflineLoopback(t *testing.T) {
+	for _, tc := range []struct {
+		name, model, exe, settings string
+		preparedArgs               []string
+		want                       map[string]string
+		unwanted                   []string
+	}{
+		{
+			name: "Qwen4 native pack", model: "qwen4-35b-a3b:Balanced", exe: "component:strata-q4-lite/strata-q4-lite",
+			settings:     `"contextWindow":32768,"parallel":1,"vramReserveMib":4096,"prefill":1024,"drafting":"off","vision":"off"`,
+			preparedArgs: []string{"--model", "Qwen4-35B-A3B-Balanced.strata", "--ple-gguf", "ple.gguf", "--max-ctx", "8192"},
+			want:         map[string]string{"--max-ctx": "32768", "--vram-reserve": "4096", "--chunk": "1024"},
+			unwanted:     []string{"--vram-reserve-mib", "--prefill", "--kv-resident", "--ple-io", "--expert-cache", "--conversation-cache-mib"},
+		},
+		{
+			name: "Qwen4 split GGUF", model: "example/qwen4-test:IQ4_XS", exe: "component:strata-q4-lite",
+			settings:     `"contextWindow":327680,"parallel":1,"vramReserveMib":0,"prefill":1024,"kv":"int8","kvStreaming":true,"kvResident":32768,"pleIO":"ram","drafting":"off","vision":"off","revision":"7c0fc16c05d8a7049e91b067cba651e623181a6d","shard1":"shard1.gguf","shard2":"shard2.gguf"`,
+			preparedArgs: []string{"--native", "shard1.gguf", "--native-dense-gguf", "shard1.gguf", "--ple-gguf", "shard2.gguf", "--max-context", "8192", "--vram-reserve-mib", "512"},
+			want:         map[string]string{"--native": "shard1.gguf", "--ple-gguf": "shard2.gguf", "--max-context": "327680", "--vram-reserve-mib": "0", "--prefill": "1024", "--kv-resident": "32768", "--ple-io": "ram", "--kv": "int8"},
+			unwanted:     []string{"--vram-reserve", "--chunk"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			profile := strataProfileFixture(t, tc.model, fmt.Sprintf(`{"modelRef":%q,"bindPort":4419,%s}`, tc.model, tc.settings))
+			launches := make(chan strataLaunch, 1)
+			manager := managerWithStrataFixture(t, profile, tc.exe, tc.preparedArgs, false, launches)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if err := manager.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			launch := waitForStrataLaunch(t, ctx, launches)
+			if len(launch.argv) == 0 || launch.argv[0] != "serve" || strataArg(launch.argv, "--host") != "127.0.0.1" || strataArg(launch.argv, "--port") != "4419" || !slices.Contains(launch.argv, "--offline") || strataArg(launch.argv, "--ready-file") == "" {
+				t.Fatalf("not a foreground offline loopback launch with a ready record: %q", launch.argv)
+			}
+			configBytes, err := os.ReadFile(strataArg(launch.argv, "--profile"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var config strataPreparedFixture
+			if err := json.Unmarshal(configBytes, &config); err != nil {
+				t.Fatal(err)
+			}
+			if config.ModelName != tc.model || config.Exe != tc.exe || config.Drafting != "off" {
+				t.Errorf("private profile changed requested identity, engine or drafting: %+v", config)
+			}
+			for opt, want := range tc.want {
+				got := strataArg(config.Args, opt)
+				if opt == "--native" || opt == "--ple-gguf" {
+					got = filepath.Base(got)
+				}
+				if got != want {
+					t.Errorf("prepared %s = %q, want %q (argv %q)", opt, got, want, config.Args)
+				}
+			}
+			for _, opt := range tc.unwanted {
+				if slices.Contains(config.Args, opt) {
+					t.Errorf("prepared argv contains wrong-format option %s: %q", opt, config.Args)
+				}
+			}
+		})
+	}
+}
+
+type strataLaunch struct {
+	argv []string
+	proc strataFixtureProcess
+}
+
+func managerWithStrataFixture(t *testing.T, profile ModelProfile, exe string, args []string, withPreparedDrafter bool, launches chan<- strataLaunch) RuntimeManager {
+	t.Helper()
+	dataDir := t.TempDir()
+	prepared := filepath.Join(dataDir, "prepared.json")
+	cfg := strataPreparedFixture{Exe: exe, Args: slices.Clone(args), Cwd: dataDir, Tokenizer: filepath.Join(dataDir, "tokenizer"), ModelName: "catalog-default", Arch: "qwen4exp_q4_lite", Drafting: "off"}
+	if err := os.Mkdir(cfg.Tokenizer, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i, arg := range cfg.Args {
+		if filepath.Ext(arg) == ".gguf" || filepath.Ext(arg) == ".strata" {
+			cfg.Args[i] = filepath.Join(dataDir, arg)
+			if err := os.WriteFile(cfg.Args[i], []byte("prepared artifact fixture"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if withPreparedDrafter {
+		cfg.Drafting = "dflash2"
+		cfg.DraftModel = filepath.Join(dataDir, "qwen4-35b-a3b-dflash2.q4_0.pack")
+		cfg.DraftTap = "block-input"
+		if err := os.WriteFile(cfg.DraftModel, []byte("prepared drafter fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeStrataFixtureJSON(prepared, cfg); err != nil {
+		t.Fatal(err)
+	}
+	control := filepath.Join(dataDir, "bin", "strata")
+	if err := os.Mkdir(filepath.Dir(control), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(control, []byte("not executed; fake Control launcher"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manager := newStrataManager(profile, prepared, control, dataDir, func(ctx context.Context, binary string, argv, _ []string, _ io.Writer) (meshProcess, error) {
+		if binary != control {
+			return nil, fmt.Errorf("started %q instead of the managed Control binary %q", binary, control)
+		}
+		proc := strataFixtureProcess{newFakeMeshProcess(nil)}
+		proc.exitOnSignal = true
+		select {
+		case launches <- strataLaunch{slices.Clone(argv), proc}:
+			return proc, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = manager.Stop(ctx)
+	})
+	return manager
+}
+
+func waitForStrataLaunch(t *testing.T, ctx context.Context, launches <-chan strataLaunch) strataLaunch {
+	t.Helper()
+	select {
+	case launch := <-launches:
+		return launch
+	case <-ctx.Done():
+		t.Fatalf("no Control process launched: %v", ctx.Err())
+		return strataLaunch{}
+	}
+}
+
+type strataLiveFixture struct {
+	model, modelState, drafting string
+ instanceID string
+	modelContext, statusContext int
+	loaded, vision              bool
+}
+
+func (f strataLiveFixture) serve(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	switch r.URL.Path {
+	case "/v1/models":
+		modalities := `"text"`
+		if f.vision {
+			modalities += `,"image"`
+		}
+		fmt.Fprintf(w, `{"object":"list","data":[{"id":%q,"status":{"value":%q},"max_model_len":%d,"architecture":{"input_modalities":[%s]}}]}`, f.model, f.modelState, f.modelContext, modalities)
+	case "/v1/status":
+		fmt.Fprintf(w, `{"service":"strata","model":%q,"loaded":%t,"context":{"max_positions":%d},"activity":{"in_flight":2},"vision":{"enabled":%t,"available":%t,"error":null}}`, f.model, f.loaded, f.statusContext, f.vision, f.vision)
+	case "/v1/telemetry":
+  fmt.Fprintf(w, `{"instance":{"id":%q,"state":"ready"}}`, f.instanceID)
+ case "/metrics":
+		fmt.Fprintf(w, `{"engine":{"model":%q,"drafting":%q,"max_context":%d}}`, f.model, f.drafting, f.modelContext)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func startStrataLiveFixture(t *testing.T) (RuntimeManager, *atomic.Pointer[strataLiveFixture], <-chan strataLaunch, int, string) {
+	t.Helper()
+	const model = "qwen4-35b-a3b:UD-IQ4_XS"
+	var live atomic.Pointer[strataLiveFixture]
+	live.Store(&strataLiveFixture{model: model, modelState: "loaded", drafting: "dflash2", instanceID: "10bf71f2392a46cc95e5f87d068a0a2e", modelContext: 327680, statusContext: 327680, loaded: true})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { live.Load().serve(w, r) }))
+	t.Cleanup(server.Close)
+	port := server.Listener.Addr().(*net.TCPAddr).Port
+	profile := strataProfileFixture(t, model, fmt.Sprintf(`{"modelRef":%q,"bindPort":%d,"contextWindow":327680,"drafting":"dflash2","vision":"off"}`, model, port))
+	profile.ContextWindow = 327680
+	launches := make(chan strataLaunch, 2)
+	manager := managerWithStrataFixture(t, profile, "component:strata-q4-lite", []string{"--native", "shard1.gguf", "--native-dense-gguf", "shard1.gguf", "--ple-gguf", "shard2.gguf", "--max-context", "327680"}, true, launches)
+	return manager, &live, launches, port, model
+}
+
+func publishStrataReadyFixture(t *testing.T, launch strataLaunch, port int, model string) {
+	t.Helper()
+	record := map[string]any{
+		"schema_version": 1, "instance_id": "10bf71f2392a46cc95e5f87d068a0a2e",
+		"pid": launch.proc.PID(), "api_url": "http://127.0.0.1:" + strconv.Itoa(port),
+		"bound_host": "127.0.0.1", "bound_port": port, "model_id": model,
+		"model_state": "ready", "api_state": "ready", "created_at": float64(time.Now().UnixNano()) / 1e9,
+	}
+	if err := writeStrataFixtureJSON(strataArg(launch.argv, "--ready-file"), record); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func awaitStrata(t *testing.T, ctx context.Context, why string, check func() bool) {
+	t.Helper()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for !check() {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("%s: %v", why, ctx.Err())
+		case <-tick.C:
+		}
+	}
+}
+
+func TestREQRUN027StrataWithdrawsReadinessWhenLiveEvidenceDisagrees(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*strataLiveFixture)
+	}{
+		{"different instance", func(f *strataLiveFixture) { f.instanceID = "previous-instance" }},
+  {"wrong model", func(f *strataLiveFixture) { f.model = "previous-model" }},
+		{"model listed but unloaded", func(f *strataLiveFixture) { f.modelState, f.loaded = "unloaded", false }},
+		{"undersized context in models", func(f *strataLiveFixture) { f.modelContext = 8192 }},
+		{"undersized context in status", func(f *strataLiveFixture) { f.statusContext = 8192 }},
+		{"explicit drafter fell back", func(f *strataLiveFixture) { f.drafting = "mtp" }},
+		{"vision active despite explicit off", func(f *strataLiveFixture) { f.vision = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager, live, launches, port, model := startStrataLiveFixture(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			if err := manager.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			publishStrataReadyFixture(t, waitForStrataLaunch(t, ctx, launches), port, model)
+			awaitStrata(t, ctx, "matching live runtime never became ready", func() bool {
+				return manager.State() == "ready" && manager.APIReady() && slices.Equal(manager.ReadyModels(), []string{model}) && manager.TargetURL() != ""
+			})
+			changed := *live.Load()
+			tc.change(&changed)
+			live.Store(&changed) // The old ready record still claims success.
+			awaitStrata(t, ctx, "stale ready record still exposes a mismatched runtime", func() bool {
+				return manager.State() != "ready" && !manager.APIReady() && len(manager.ReadyModels()) == 0 && manager.TargetURL() == ""
+			})
+		})
+	}
+}
+
+func TestREQRUN027StrataManagerClearsTargetOnExitAndCanRestart(t *testing.T) {
+	manager, _, launches, port, model := startStrataLiveFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if err := manager.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	first := waitForStrataLaunch(t, ctx, launches)
+	publishStrataReadyFixture(t, first, port, model)
+	awaitStrata(t, ctx, "first launch not ready", func() bool { return manager.TargetURL() != "" && manager.APIReady() })
+	if got := manager.Inflight(ctx); got != 2 {
+		t.Errorf("runtime in-flight = %d, want the two requests reported by live status", got)
+	}
+	first.proc.exitNow(errors.New("unexpected Control exit"))
+	awaitStrata(t, ctx, "exited runtime still serves a target", func() bool {
+		return manager.State() == "failed" && !manager.APIReady() && len(manager.ReadyModels()) == 0 && manager.TargetURL() == ""
+	})
+	if manager.LastError() == "" {
+		t.Error("unexpected process exit must be diagnosable")
+	}
+	if err := manager.Restart(ctx); err != nil {
+		t.Fatal(err)
+	}
+	second := waitForStrataLaunch(t, ctx, launches)
+	publishStrataReadyFixture(t, second, port, model)
+	awaitStrata(t, ctx, "restart never restored the target", func() bool { return manager.TargetURL() != "" && manager.APIReady() })
+	if err := manager.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-second.proc.exitCh:
+		if manager.TargetURL() != "" || manager.APIReady() || len(manager.ReadyModels()) != 0 {
+			t.Fatal("stopped process still publishes a ready runtime")
+		}
+	default:
+		t.Fatal("Stop returned while the runtime process was still alive")
+	}
+}

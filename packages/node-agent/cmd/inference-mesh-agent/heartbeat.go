@@ -41,7 +41,7 @@ func (s *serviceLoop) collect(ctx context.Context, current agent.Config) (agent.
 	}
 	cudaAvailable := probe()
 	metrics.Platform = capabilityGoos
-	metrics.CudaAvailable = &cudaAvailable
+	if metrics.CudaAvailable == nil { metrics.CudaAvailable = &cudaAvailable }
 	if manager != nil {
 		if coordinator, ok := manager.(agent.MeshCoordinator); ok {
 			status, consoleReady := coordinator.PollStatus(ctx)
@@ -115,7 +115,9 @@ func (s *serviceLoop) handleResponse(ctx context.Context, response agent.Heartbe
 	// A deactivated node is tainted: it keeps heartbeating and self-updating but runs no model.
 	// Tear down a running runtime (idempotent) and hold it down until the taint clears. REQ-NODE-011.
 	if response.Deactivated {
+  s.strataDeactivated.Store(true)
 		if manager := s.currentManager(); !s.deactivated && manager != nil {
+   if manager.Runtime()=="strata" { manager.SetState("stopping");s.loadState.Clear() }
 			_ = waitForDrain(ctx, s.activeRequests, manager, s.drainTimeout)
 			stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			_ = manager.Stop(stopCtx)
@@ -128,6 +130,7 @@ func (s *serviceLoop) handleResponse(ctx context.Context, response agent.Heartbe
 	}
 	reactivated := s.deactivated
 	s.deactivated = false
+ s.strataDeactivated.Store(false)
 	// A Force Reload directive is one-shot: apply a new nonce once, echo it back on the next
 	// heartbeat (via collect) so the router retires it, and never re-fire the same nonce nor
 	// re-fire a stale one after an agent restart. REQ-NODE-012.
@@ -145,6 +148,10 @@ func (s *serviceLoop) handleResponse(ctx context.Context, response agent.Heartbe
 		*s.cfg = next
 	}
 	s.stateMu.Unlock()
+ if err==nil && versionErr==nil && s.reconcileStrata(ctx,next,reactivated,reloadRequested) {
+  s.maybeSelfUpdate(ctx,response.DesiredAgentVersion)
+  return
+ }
 	if manager := s.currentManager(); manager != nil {
 		coordinator, isMesh := manager.(agent.MeshCoordinator)
 		if isMesh {

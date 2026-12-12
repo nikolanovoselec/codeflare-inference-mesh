@@ -44,7 +44,24 @@ func runtimeMetrics(manager agent.RuntimeManager, loadState *runtimeLoadState, c
 	if state == "dependency-missing" && installError != "" {
 		lastError = installError
 	}
-	profile, loaded := loadState.Snapshot()
+	if strata, ok := manager.(*agent.StrataManager); ok {
+  metrics := strata.Metrics()
+  metrics.ActiveRequests = active
+  selected, ok := agent.SelectedProfile(cfg)
+  if !ok || !strata.MatchesProfile(selected) {
+   metrics.LoadedProfileID = ""
+   metrics.LoadedProfileVersion = 0
+   metrics.LoadedModel = ""
+   metrics.ReadyModels = nil
+   metrics.APIReady = false
+   metrics.StrataContextWindow = 0
+   metrics.StrataVision, metrics.StrataDrafting = "", ""
+   if metrics.RuntimeState=="ready" {metrics.RuntimeState="stopping"}
+  }
+  return metrics
+ }
+ profile, loaded := loadState.Snapshot()
+ if runtimeKind=="strata" && state!="ready" { loaded=false }
 	if !loaded && state == "ready" && profile.ID != "" {
 		loadState.Set(profile)
 		loaded = true

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+ "sync/atomic"
 	"time"
 
 	"github.com/nikolanovoselec/codeflare-inference-mesh/packages/node-agent/internal/agent"
@@ -45,6 +46,7 @@ type agentUpdater interface {
 // metrics assembly, the heartbeat exchange, desired-profile and mesh
 // bootstrap reconciliation, and the router-driven self-update.
 type serviceLoop struct {
+ strataDeactivated atomic.Bool
 	configPath string
 	stateMu    *sync.RWMutex
 	cfg        *agent.Config
@@ -144,7 +146,8 @@ func (s *serviceLoop) setManager(manager agent.RuntimeManager, installError stri
 func (s *serviceLoop) dashboardStatus(version string) agent.DashboardStatus {
 	current := s.currentConfig()
 	manager, installError := s.managerSnapshot()
-	metrics := s.telemetry.Snapshot(runtimeMetrics(manager, s.loadState, current, s.activeRequests.Value(), installError))
+	metrics := runtimeMetrics(manager, s.loadState, current, s.activeRequests.Value(), installError)
+ if metrics.RuntimeKind != "strata" { metrics=s.telemetry.Snapshot(metrics) }
 	return agent.DashboardStatus{Config: current, Metrics: metrics, RuntimeState: metrics.RuntimeState, Version: version, LastHeartbeatError: s.currentHeartbeatError()}
 }
 
@@ -154,6 +157,7 @@ type currentRuntimeController struct{ loop *serviceLoop }
 
 func (c *currentRuntimeController) Start(ctx context.Context) error {
 	if m := c.loop.currentManager(); m != nil {
+  if !c.loop.strataControlAllowed(m) {return nil}
 		return m.Start(ctx)
 	}
 	return nil
@@ -168,6 +172,7 @@ func (c *currentRuntimeController) Stop(ctx context.Context) error {
 
 func (c *currentRuntimeController) Restart(ctx context.Context) error {
 	if m := c.loop.currentManager(); m != nil {
+  if !c.loop.strataControlAllowed(m) {return nil}
 		return m.Restart(ctx)
 	}
 	return nil
@@ -218,4 +223,18 @@ func (s *serviceLoop) currentHeartbeatError() string {
 // host GPU tool. Tests inject a fake runner instead.
 func execCommandRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
 	return exec.CommandContext(ctx, name, args...).Output()
+}
+
+func (s *serviceLoop) runtimeTarget() string {
+ manager := s.currentManager()
+ if manager == nil { return "" }
+ if !s.strataControlAllowed(manager) {return ""}
+ return manager.TargetURL()
+}
+
+func (s *serviceLoop) strataControlAllowed(manager agent.RuntimeManager) bool {
+ direct, ok:=manager.(*agent.StrataManager)
+ if !ok {return true}
+ profile,selected:=agent.SelectedProfile(s.currentConfig())
+ return !s.strataDeactivated.Load() && selected && direct.MatchesProfile(profile)
 }

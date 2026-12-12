@@ -288,3 +288,223 @@ describe('control-plane API: model catalogue and configuration', () => {
   })
 
 })
+
+describe.each(['API', 'console'] as const)('Strata model mutations through the %s', (surface) => {
+  const modelRef = 'qwen4-35b-a3b:UD-IQ4_XS'
+  const defaults = {
+    modelRef, contextWindow: 327680, parallel: 1, kv: 'int8', kvStreaming: true,
+    kvResident: 32768, vramReserveMib: 3072, expertCache: 'auto', pleIO: 'ram',
+    prefill: 1024, conversationCacheMib: 4096, conversationCacheMinFreeMib: 12288, drafting: 'auto'
+  }
+  async function setup() {
+    const { router } = routerFixture()
+    const { token } = await mintKey(router)
+    const post = (path: string, body: unknown, credential: string) => router(new Request(`https://router.test${path}`, {
+      method: 'POST', headers: { ...bearer(credential), 'content-type': 'application/json' }, body: JSON.stringify(body)
+    }))
+    const mutate = (apiPath: string, adminPath: string, body: unknown) => surface === 'API'
+      ? post(apiPath, body, token)
+      : post(adminPath, body, 'admin-secret')
+    const add = (body: Record<string, unknown> = {}) => mutate('/api/v1/models', '/admin/profiles/add', {
+      runtime: 'strata', mode: 'single', modelRef, name: 'Strata Qwen4', ...body
+    })
+    const config = (id: string, body: Record<string, unknown>) =>
+      mutate(`/api/v1/models/${id}`, '/admin/profiles/config', { profileId: id, ...body })
+    const list = async () => {
+      const response = await router(new Request('https://router.test/api/v1/models', { headers: bearer(token) }))
+      expect(response.status).toBe(200)
+      return (await response.json() as { models: Array<{ id: string; runtime: string; callableNames: string[]; strata?: { bindPort: number } }> }).models
+    }
+    const create = async (body?: Record<string, unknown>) => {
+      const response = await add(body)
+      expect(response.status).toBe(201)
+      return (await response.json() as { model: { id: string } }).model
+    }
+    return { add, config, list, create, mutate }
+  }
+
+  it('REQ-RUN-026: creates an inactive single-machine profile and returns the resolved Qwen4 GGUF defaults', async () => {
+    const { create, list } = await setup()
+    const model = await create()
+    expect(model).toMatchObject({
+      runtime: 'strata', displayName: 'Strata Qwen4', modelRef, split: false, active: false, rolloutPercent: 0,
+      meshId: 'default', contextWindow: 327680, callableNames: expect.arrayContaining(['codeflare-mesh']),
+      strata: { ...defaults, bindPort: expect.any(Number) }
+    })
+    const models = await list()
+    expect(models.find((entry) => entry.id === model.id)).toEqual(model)
+    expect(models.find((entry) => entry.runtime === 'meshllm')).not.toHaveProperty('strata')
+  })
+
+  it('REQ-RUN-026: applies explicit settings on create and resolves the remaining defaults', async () => {
+    const { create } = await setup()
+    const strata = { vramReserveMib: 0, drafting: 'dflash2', vision: 'cpu' }
+    expect(await create({ strata })).toMatchObject({ active: false, strata: { ...defaults, ...strata } })
+  })
+
+  it('REQ-RUN-026: preserves explicit false, zero and off across an omitted edit and restores the same defaults on reset', async () => {
+    const { create, config, list } = await setup()
+    const { id } = await create()
+    const overrides = { kvStreaming: false, vramReserveMib: 0, expertCache: 0, drafting: 'off', vision: 'off', effort: 'off' }
+    const edit = await config(id, { strata: overrides })
+    expect(edit.status).toBe(200)
+    expect(await edit.json()).toMatchObject({ model: { strata: { ...overrides, kvResident: 32768 } } })
+    expect((await config(id, { name: 'Renamed Strata', callName: 'strata-coder' })).status).toBe(200)
+    expect((await list()).find((entry) => entry.id === id)).toMatchObject({
+      displayName: 'Renamed Strata', callableNames: expect.arrayContaining(['strata-coder', 'codeflare-mesh']), strata: overrides
+    })
+    const reset = await config(id, { strata: { kvStreaming: null, vramReserveMib: null, expertCache: null, drafting: null } })
+    expect(reset.status).toBe(200)
+    expect(await reset.json()).toMatchObject({ model: { strata: { ...defaults, vision: 'off', effort: 'off' } } })
+    expect((await list()).find((entry) => entry.id === id)).toMatchObject({ strata: defaults })
+  })
+
+  it('REQ-RUN-026: round-trips the custom artifact names and supported advanced settings without changing model identity', async () => {
+    const { create, config, list } = await setup()
+    const customRef = 'owner/Qwen4-35B-A3B-GGUF:IQ4_XS'
+    const model = await create({ modelRef: customRef })
+    const settings = {
+      revision: 'v1.3', shard1: 'IQ4_XS/model-00001-of-00002.gguf', shard2: 'IQ4_XS/model-00002-of-00002.gguf',
+      projector: 'mmproj-F16.gguf', mtpFile: 'mtp.gguf', vision: 'cpu', drafting: 'mtp', effort: 'high',
+      contextWindow: 131072, prefill: 512
+    }
+    const edit = await config(model.id, { strata: settings, sampling: { temperature: 0, topP: 0.9 } })
+    expect(edit.status).toBe(200)
+    expect((await list()).find((entry) => entry.id === model.id)).toMatchObject({
+      modelRef: customRef, contextWindow: 131072, strata: { modelRef: customRef, ...settings }, sampling: { temperature: 0, topP: 0.9 }
+    })
+  })
+
+  it.each([
+    ['split mode', { mode: 'split' }, 'split_requires_meshllm'],
+    ['a bare catalog reference', { modelRef: 'qwen4-35b-a3b' }, 'invalid_model_ref'],
+    ['an unknown catalog build', { modelRef: 'qwen4-35b-a3b:unknown-build' }, 'invalid_model_ref'],
+    ['a URL', { modelRef: 'https://huggingface.co/owner/model:IQ4_XS' }, 'invalid_model_ref']
+  ] as const)('REQ-RUN-026: rejects %s without creating a profile', async (_label, body, error) => {
+    const { add, list } = await setup()
+    const rejected = await add(body)
+    expect(rejected.status).toBe(400)
+    expect(await rejected.json()).toMatchObject({ error })
+    expect((await list()).map((model) => model.runtime)).not.toContain('strata')
+  })
+
+  it.each([
+    ['GPU vision on GGUF', { vision: 'gpu' }],
+    ['a negative reserve', { vramReserveMib: -1 }],
+    ['raw expert cache arguments', { expertCache: '--device illegal' }],
+    ['an invalid reasoning effort', { effort: 'medium' }]
+  ] as const)('REQ-RUN-026: rejects %s without committing the edit', async (_label, strata) => {
+    const { create, config, list } = await setup()
+    const model = await create()
+    const rejected = await config(model.id, { name: 'Do not commit', strata })
+    expect(rejected.status).toBe(400)
+    expect(await rejected.json()).toMatchObject({ error: expect.any(String) })
+    expect((await list()).find((entry) => entry.id === model.id)).toEqual(model)
+  })
+
+  it('REQ-RUN-026: a native pack does not inherit or accept GGUF-only host settings', async () => {
+    const { create, config, list } = await setup()
+    const model = await create({ modelRef: 'qwen4-35b-a3b:Compact' })
+    const original = (await list()).find((entry) => entry.id === model.id)
+    expect(original).toMatchObject({ modelRef: 'qwen4-35b-a3b:Compact', strata: { vramReserveMib: 3072 } })
+    expect(original?.strata).not.toMatchObject({ kvStreaming: true })
+    expect(original?.strata).not.toMatchObject({ pleIO: 'ram' })
+    expect(original?.strata).not.toMatchObject({ conversationCacheMib: 4096 })
+    const rejected = await config(model.id, { strata: { kvStreaming: true } })
+    expect(rejected.status).toBe(400)
+    expect((await list()).find((entry) => entry.id === model.id)).toEqual(original)
+  })
+
+  it('REQ-RUN-026: Qwen3.8 catalog profiles do not inherit Qwen4 long-context defaults', async () => {
+    const { create } = await setup()
+    const ref = 'qwen:IQ2_XS'
+    const model = await create({ modelRef: ref })
+    expect(model).toMatchObject({ runtime: 'strata', modelRef: ref, strata: { modelRef: ref } })
+    expect(model).not.toMatchObject({ contextWindow: 327680 })
+  })
+
+  it.each([
+    ['an absolute shard path', { shard1: '/tmp/local.gguf', shard2: 'second.gguf' }],
+    ['a projector outside the repository', { projector: '../mmproj.gguf' }],
+    ['a remote artifact URL', { mtpFile: 'https://example.test/mtp.gguf' }]
+  ] as const)('REQ-RUN-026: rejects %s on a custom reference', async (_label, strata) => {
+    const { create, config, list } = await setup()
+    const model = await create({ modelRef: 'owner/Qwen4-35B-A3B-GGUF:IQ4_XS' })
+    const rejected = await config(model.id, { strata })
+    expect(rejected.status).toBe(400)
+    expect((await list()).find((entry) => entry.id === model.id)).toEqual(model)
+  })
+
+  it('REQ-RUN-026: rejects repeat onboarding but clones settings to an inactive sibling on a fresh port', async () => {
+    const { add, create, config, list, mutate } = await setup()
+    const { id } = await create()
+    expect((await config(id, { strata: { vramReserveMib: 0, drafting: 'off' } })).status).toBe(200)
+    const source = (await list()).find((model) => model.id === id)!
+    const conflict = await add({ name: 'Do not replace' })
+    expect(conflict.status).toBe(409)
+    expect(await conflict.json()).toMatchObject({ error: 'duplicate_profile', profileId: id })
+    const result = await mutate(`/api/v1/models/${id}/duplicate`, '/admin/profiles/duplicate', { profileId: id })
+    expect(result.status).toBe(201)
+    const { model } = await result.json() as { model: { id: string; callableNames: string[]; strata: { bindPort: number } } }
+    expect(model).toMatchObject({ runtime: 'strata', modelRef, active: false, rolloutPercent: 0, meshId: 'default' })
+    expect(model.id).not.toBe(id)
+    expect(model.strata.bindPort).not.toBe(source.strata?.bindPort)
+    expect(model.strata).toEqual({ ...source.strata, bindPort: model.strata.bindPort })
+    expect(model.callableNames).toContain('codeflare-mesh')
+    expect(model.callableNames.filter((name) => name !== 'codeflare-mesh' && !source.callableNames.includes(name))).toHaveLength(1)
+    expect((await list()).find((entry) => entry.id === id)).toEqual(source)
+  })
+
+  it('REQ-RUN-026: accepts bounded native tuning and rejects ignored settings instead of saving them', async () => {
+    const { add, create, config, list } = await setup()
+    const settings = { contextWindow: 1048576, parallel: 16, gpu: 0, maxQueue: 8, queueTimeoutSeconds: 0.5, loop: false }
+    const native = await create({ modelRef: 'qwen4-35b-a3b:Compact', strata: settings })
+    expect(native).toMatchObject({ contextWindow: 1048576, strata: settings })
+    for (const patch of [{ contextWindow: 1048577 }, { parallel: 17 }, { loop: true }, { visionTokens: 300 }, { argv: ['--fail'] }, { bindPort: 1023 }, { bindPort: 9337 }]) {
+      expect((await config(native.id, { strata: patch })).status).toBe(400)
+    }
+    expect((await config(native.id, { strata: { parallel: 1, loop: true } })).status).toBe(200)
+    expect((await config(native.id, { strata: { loop: false } })).status).toBe(200)
+    expect((await list()).find((model) => model.id === native.id)).toMatchObject({ strata: { loop: false } })
+    expect((await add({ strata: { loop: true } })).status).toBe(400)
+    expect(await create({ modelRef: 'qwen4-35b-a3b:UD-Q4_K_XL', strata: { loop: true } })).toMatchObject({ strata: { loop: true } })
+    expect((await add({ modelRef: 'qwen:IQ2_XS', strata: { contextWindow: 262145 } })).status).toBe(400)
+    expect((await add({ modelRef: 'qwen:IQ2_XS', strata: { prefill: 512 } })).status).toBe(400)
+    expect(await create({ modelRef: 'qwen:IQ2_XS', strata: { contextWindow: 262144, vision: 'cpu', visionTokens: 300 } })).toMatchObject({ strata: { contextWindow: 262144, visionTokens: 300 } })
+  })
+
+  it('REQ-RUN-026: does not carry saved artifact paths and revision to a different source without explicit edits', async () => {
+    const { create, config, list } = await setup()
+    const artifacts = { revision: 'v1.3', shard1: 'first.gguf', shard2: 'second.gguf' }
+    const source = await create({ modelRef: 'owner/original:IQ4_XS', strata: artifacts })
+    expect((await config(source.id, { contextWindow: 131072 })).status).toBe(200)
+    const original = (await list()).find((model) => model.id === source.id)
+    expect(original).toMatchObject({ strata: { ...artifacts, contextWindow: 131072 } })
+    const replacement = 'owner/replacement:IQ4_XS'
+    expect((await config(source.id, { modelRef: replacement })).status).toBe(400)
+    expect((await list()).find((model) => model.id === source.id)).toEqual(original)
+    expect((await config(source.id, { modelRef: replacement, strata: { revision: 'v2', shard1: null, shard2: null } })).status).toBe(200)
+    const saved = (await list()).find((model) => model.id === source.id)
+    expect(saved).toMatchObject({ modelRef: replacement, strata: { modelRef: replacement, revision: 'v2', contextWindow: 131072 } })
+    expect(saved?.strata).not.toHaveProperty('shard1')
+    expect(saved?.strata).not.toHaveProperty('shard2')
+  })
+
+  it('REQ-RUN-026: runtime conversion removes incompatible settings and leaves vLLM defaults unchanged', async () => {
+    const { create, config, list } = await setup()
+    const { id } = await create()
+    const edit = await config(id, { runtime: 'vllm', modelRef: 'Qwen/Qwen3.8-27B-FP8', contextWindow: 0 })
+    expect(edit.status).toBe(200)
+    const model = (await list()).find((entry) => entry.id === id)
+    expect(model).toMatchObject({
+      runtime: 'vllm', active: false, contextWindow: 0, modelRef: 'Qwen/Qwen3.8-27B-FP8',
+      vllm: { hfRepo: 'Qwen/Qwen3.8-27B-FP8', contextWindow: 0 }
+    })
+    expect(model).not.toHaveProperty('strata')
+    const back = await config(id, { runtime: 'strata', modelRef })
+    expect(back.status).toBe(200)
+    const converted = (await list()).find((entry) => entry.id === id)
+    expect(converted).toMatchObject({ runtime: 'strata', strata: defaults })
+    expect(converted).not.toHaveProperty('vllm')
+  })
+})
