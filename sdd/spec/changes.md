@@ -3,7 +3,7 @@
 ## 2026-12-12
 
 - Strata joins the standard node agent as a direct runtime. Manage a supported catalog or custom GGUF model from the existing console and API; the agent verifies native packages and prepares the selected model automatically. Existing Gateway routing stays unchanged. ([REQ-RUN-026](runtime-profiles.md#req-run-026-direct-strata-profiles), [REQ-RUN-027](runtime-profiles.md#req-run-027-managed-native-strata-lifecycle), [REQ-NODE-018](node-agent.md#req-node-018-strata-native-provisioning))
-- Force Reload waits if a restart is already in progress. Acknowledgement means the agent accepted the request, not that the model is ready. ([REQ-NODE-012](node-agent.md#req-node-012-on-demand-runtime-reload))
+- A newer Force Reload replaces the outstanding request. Delivery pauses for deactivated nodes and resumes on reactivation. Acknowledgement means the agent accepted the restart, not that the model is ready. ([REQ-ADM-032](setup-admin.md#req-adm-032-node-force-reload), [REQ-NODE-012](node-agent.md#req-node-012-on-demand-runtime-reload))
 
 ## 2026-11-16
 

@@ -1,7 +1,7 @@
 /**
  * Validation and normalisation for model-profile and node configuration.
  *
- * These resolvers turn untrusted request bodies into profile and node records,
+ * These resolvers turn untrusted request bodies into profile records and node settings,
  * or into an error the caller renders. They return plain results rather than
  * responses, so they carry no HTTP concern and the route handlers stay thin.
  * Lifted out of router.ts, where they were the single largest block.
@@ -10,7 +10,7 @@ import { listMeshes, meshAliasFor } from './meshes'
 import { buildCustomProfile, llamaCppQuantError, nextProfileBindPort, parseLlamaCppModelRef, profileMeshId, RESERVED_NODE_PORTS, slugify, STABLE_PUBLIC_MODEL } from './profiles'
 import { resolveStrataSettings } from './strata-profile'
 import { RUNTIME_KINDS } from './types'
-import type { LlamaCppProfileSettings, ModelProfile, NodeRecord, RuntimeKind, Store, StrataProfileSettings, VllmProfileSettings } from './types'
+import type { LlamaCppProfileSettings, ModelProfile, NodeOperatorPatch, RuntimeKind, Store, StrataProfileSettings, VllmProfileSettings } from './types'
 
 /** The slice of the router's dependencies these resolvers use. RouterDeps satisfies it. */
 export interface ProfileConfigDeps {
@@ -207,26 +207,16 @@ function normalizeNodeDisplayName(value: unknown): string | undefined | typeof I
   return trimmed.length > 0 && trimmed.length <= 80 ? trimmed : INVALID_NODE_NAME
 }
 
-// A node's VRAM override replaces the model's global maxVramGb for that node. `null` clears the
-// override (revert to the model default); a finite number >= 0 sets it (0 = uncapped on this node).
-function nodeWithVramOverride(node: NodeRecord, value: number | null | undefined): NodeRecord | typeof INVALID_MAX_VRAM {
-  if (value === undefined) return node
-  if (value === null) {
-    const { maxVramGbOverride, ...rest } = node
-    void maxVramGbOverride
-    return rest
+// A null override clears it (follow the model default); zero means uncapped.
+export function nodeConfigPatch(body: NodeConfigBody | undefined): NodeOperatorPatch | typeof INVALID_MAX_VRAM | typeof INVALID_NODE_NAME {
+  const maxVramGbOverride = body?.maxVramGbOverride
+  if (maxVramGbOverride !== null && resolveMaxVram(maxVramGbOverride) === INVALID_MAX_VRAM) return INVALID_MAX_VRAM
+  const displayName = normalizeNodeDisplayName(body?.displayName ?? body?.name)
+  if (displayName === INVALID_NODE_NAME) return displayName
+  return {
+    ...(displayName !== undefined ? { displayName } : {}),
+    ...(maxVramGbOverride !== undefined ? { maxVramGbOverride } : {})
   }
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return INVALID_MAX_VRAM
-  return { ...node, maxVramGbOverride: value }
-}
-
-export function nodeWithConfig(node: NodeRecord, body: NodeConfigBody | undefined): NodeRecord | typeof INVALID_MAX_VRAM | typeof INVALID_NODE_NAME {
-  let updated: NodeRecord | typeof INVALID_MAX_VRAM = nodeWithVramOverride(node, body?.maxVramGbOverride)
-  if (updated === INVALID_MAX_VRAM) return updated
-  const nextName = normalizeNodeDisplayName(body?.displayName ?? body?.name)
-  if (nextName === INVALID_NODE_NAME) return nextName
-  if (nextName !== undefined) updated = { ...updated, displayName: nextName }
-  return updated
 }
 
 // Apply a node's VRAM override to the profile set it will run, so the agent renders --max-vram

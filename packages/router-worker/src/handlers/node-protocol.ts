@@ -70,13 +70,9 @@ export async function handleNodeHeartbeat(request: Request, deps: RouterDeps, re
   const presented = bearerToken(request)
   const tokenOk = node.nodeTokenVerifier ? await verifyPlainOrHashed(node.nodeTokenVerifier, presented) : Boolean(await authenticateTokenByNode(request, deps.store, 'node', body.nodeId, now))
   if (!tokenOk) return json({ error: 'unauthorized' }, 401, requestId)
-  // Legacy heartbeats may omit metrics. Never renew a Strata readiness report
-  // from a previous heartbeat (including when reporting a runtime change).
-  const { metrics: priorMetrics, ...prior } = node
-  const metrics = body.metrics ?? (body.runtime === 'strata' || node.runtime === 'strata' ? undefined : priorMetrics)
-  const next = {
-    ...prior,
-    displayName: node.displayName || body.displayName,
+  const next = await deps.store.updateNodeHeartbeat({
+    id: body.nodeId,
+    displayName: body.displayName,
     meshIp: body.meshIp,
     inferencePort: body.inferencePort,
     localDashboardPort: body.localDashboardPort,
@@ -84,16 +80,14 @@ export async function handleNodeHeartbeat(request: Request, deps: RouterDeps, re
     publicModels: body.publicModels,
     activeProfileIds: body.activeProfileIds,
     capacity: body.capacity,
-    inFlight: node.inFlight,
     lastSeenAt: now,
     runtime: body.runtime,
     ...(body.runtimeModel !== undefined ? { runtimeModel: body.runtimeModel } : {}),
     ...(body.agentVersion !== undefined ? { agentVersion: body.agentVersion } : {}),
-    ...(metrics !== undefined ? { metrics } : {}),
-    // Retire the current Force Reload directive on an exact acceptance echo. REQ-NODE-012.
-    ...(body.reloadNonce !== undefined && body.reloadNonce !== '' && body.reloadNonce === node.reloadNonce ? { reloadNonce: '' } : {})
-  }
-  await deps.store.updateNodeHeartbeat(next)
+    ...(body.metrics !== undefined ? { metrics: body.metrics } : {}),
+    ...(body.reloadNonce !== undefined ? { reloadNonceEcho: body.reloadNonce } : {})
+  }, node.nodeTokenVerifier)
+  if (!next) return rejectedNodeWrite(deps.store, body.nodeId, requestId)
   // A deactivated node runs no mesh-llm, so its now-dead invite token must not be re-added to mesh
   // state; skip mesh-state application while it is tainted. REQ-ADM-030 / REQ-NODE-011.
   if (next.deactivated !== true && next.runtime === 'meshllm') {
@@ -160,9 +154,17 @@ export async function handleNodeUnregister(request: Request, deps: RouterDeps, r
   const presented = bearerToken(request)
   const tokenOk = node.nodeTokenVerifier ? await verifyPlainOrHashed(node.nodeTokenVerifier, presented) : Boolean(await authenticateTokenByNode(request, deps.store, 'node', body.nodeId, now))
   if (!tokenOk) return json({ error: 'unauthorized' }, 401, requestId)
-  await deps.store.upsertNode({ ...node, status: 'offline', inFlight: 0, lastSeenAt: now })
+  if (!await deps.store.unregisterNode(body.nodeId, now, node.nodeTokenVerifier)) return rejectedNodeWrite(deps.store, body.nodeId, requestId)
   await deps.store.appendAudit({ id: requestId, type: 'node_unregistered', at: now, actor: 'node', target: body.nodeId, detail: {} })
   return json({ ok: true }, 200, requestId)
+}
+
+// The row could disappear, be revoked, or be replaced after authentication.
+async function rejectedNodeWrite(store: Store, nodeId: string, requestId: string): Promise<Response> {
+  const node = await store.getNode(nodeId)
+  if (!node) return json({ error: 'unknown_node' }, 404, requestId)
+  if (node.status === 'revoked') return json({ error: 'node_revoked' }, 403, requestId)
+  return json({ error: 'unauthorized' }, 401, requestId)
 }
 
 async function getOrCreateUpstreamToken(deps: RouterDeps): Promise<string> {

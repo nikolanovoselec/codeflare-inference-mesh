@@ -417,6 +417,16 @@ export interface DirectSessionRecord {
   readonly failoverCount: number
 }
 
+export type NodeOperatorPatch = Partial<Pick<NodeRecord, 'displayName' | 'meshId' | 'deactivated' | 'reloadNonce'>> & {
+  readonly maxVramGbOverride?: number | null
+}
+
+export type NodeHeartbeatUpdate = Pick<NodeRecord,
+  'id' | 'displayName' | 'meshIp' | 'inferencePort' | 'localDashboardPort' | 'status' | 'publicModels' |
+  'activeProfileIds' | 'capacity' | 'lastSeenAt' | 'runtime' | 'runtimeModel' | 'agentVersion' | 'metrics'> & {
+  readonly reloadNonceEcho?: string
+}
+
 export interface Store {
   seedDefaultProfiles(profiles: readonly ModelProfile[]): Promise<void>
   getProfileByPublicModel(publicModel: string): Promise<ModelProfile | undefined>
@@ -431,7 +441,11 @@ export interface Store {
   listNodes(now: number): Promise<readonly NodeRecord[]>
   getNode(nodeId: string): Promise<NodeRecord | undefined>
   upsertNode(node: NodeRecord): Promise<void>
-  updateNodeHeartbeat(node: NodeRecord): Promise<void>
+  /** Patch existing non-revoked rows only; return the state committed by the write. */
+  patchNodeOperator(nodeId: string, patch: NodeOperatorPatch): Promise<NodeRecord | undefined>
+  /** Agent writes must still match the verifier observed during authentication. */
+  updateNodeHeartbeat(update: NodeHeartbeatUpdate, verifier: string | undefined): Promise<NodeRecord | undefined>
+  unregisterNode(nodeId: string, now: number, verifier: string | undefined): Promise<boolean>
   getDirectSession(affinityKey: string): Promise<DirectSessionRecord | undefined>
   putDirectSession(session: DirectSessionRecord): Promise<void>
   revokeNode(nodeId: string, now: number): Promise<void>

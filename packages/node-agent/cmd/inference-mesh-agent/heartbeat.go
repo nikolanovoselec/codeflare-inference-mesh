@@ -152,7 +152,9 @@ func (s *serviceLoop) handleResponse(ctx context.Context, response agent.Heartbe
 		*s.cfg = next
 		if versionsChanged {
 			// The persisted change may arrive while another restart owns the slot.
+			s.restartMu.Lock()
 			s.pendingRuntimeVersions |= changedRuntimeVersions(previousVersions, next.RuntimeVersions)
+			s.restartMu.Unlock()
 		}
 	}
 	next, _, profilesRestart, err := agent.ApplyDesiredProfiles(*s.cfg, response.DesiredProfiles, s.configPath)
@@ -181,7 +183,9 @@ func (s *serviceLoop) handleResponse(ctx context.Context, response agent.Heartbe
 		}
 		profile, selected := agent.SelectedProfile(next)
 		configOK := versionErr == nil && err == nil
+		s.restartMu.Lock()
 		versionRestart := selected && s.pendingRuntimeVersions&runtimeVersionTarget(profile.Runtime) != 0
+		s.restartMu.Unlock()
 		target, _ := s.loadState.Snapshot()
 		var restartState string
 		switch {
@@ -231,7 +235,7 @@ func (s *serviceLoop) handleResponse(ctx context.Context, response agent.Heartbe
 			if configOK && selected {
 				s.startHeartbeatRestart(ctx, next, profile, epoch, restartState)
 			} else {
-				go s.finishProfileRestart(ctx, next, epoch, restartState)
+				go s.finishProfileRestart(ctx, next, epoch, restartState, 0)
 			}
 		}
 	}

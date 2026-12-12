@@ -76,19 +76,32 @@ func runtimeVersionTarget(kind string) runtimeVersionChanges {
 }
 
 // startHeartbeatRestart takes an already-claimed restart slot and a selected
-// profile. Acceptance acknowledges the nonce and consumes only the target's
-// own pending binary selection, regardless of launch or readiness.
+// profile. Acceptance acknowledges the nonce and claims only the target's
+// pending binary selection. Stop contention can requeue that version work.
 func (s *serviceLoop) startHeartbeatRestart(ctx context.Context, cfg agent.Config, profile agent.ModelProfile, epoch uint64, restartState string) {
 	if s.pendingReloadNonce != "" {
 		s.lastReloadNonce = s.pendingReloadNonce
 		s.pendingReloadNonce = ""
 	}
-	s.pendingRuntimeVersions &^= runtimeVersionTarget(profile.Runtime)
-	go s.finishProfileRestart(ctx, cfg, epoch, restartState)
+	s.restartMu.Lock()
+	acceptedVersions := s.pendingRuntimeVersions & runtimeVersionTarget(profile.Runtime)
+	s.pendingRuntimeVersions &^= acceptedVersions
+	s.restartMu.Unlock()
+	go s.finishProfileRestart(ctx, cfg, epoch, restartState, acceptedVersions)
 }
 
-func (s *serviceLoop) finishProfileRestart(ctx context.Context, cfg agent.Config, epoch uint64, restartState string) {
-	defer finishRestart(&s.restartMu, &s.restartPending)
+func (s *serviceLoop) finishProfileRestart(ctx context.Context, cfg agent.Config, epoch uint64, restartState string, acceptedVersions runtimeVersionChanges) {
+	var stopContended bool
+	defer func() {
+		s.restartMu.Lock()
+		defer s.restartMu.Unlock()
+		if stopContended {
+			// Requeue the kind, not the captured config. A newer selection for
+			// this kind stays pending and the next restart takes the latest config.
+			s.pendingRuntimeVersions |= acceptedVersions
+		}
+		s.restartPending = false
+	}()
 	// Bound the restart so a Stop hung on a mesh-llm ignoring SIGTERM cannot block this
 	// goroutine and strand the restart-pending latch, which would suppress every future
 	// restart on this node until it is relaunched by hand. REQ-RUN-010.
@@ -113,7 +126,8 @@ func (s *serviceLoop) finishProfileRestart(ctx context.Context, cfg agent.Config
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		stopErr := manager.Stop(stopCtx)
 		stopCancel()
-		if errors.Is(stopErr, agent.ErrStopInProgress) || (stopErr != nil && manager.Runtime() == "strata") {
+		stopContended = errors.Is(stopErr, agent.ErrStopInProgress)
+		if stopContended || (stopErr != nil && manager.Runtime() == "strata") {
 			// Do not start a replacement over a process another Stop is still
 			// terminating (same bind port and GPU); fail the switch and let a
 			// later heartbeat retry once the shutdown completes.
@@ -137,6 +151,7 @@ func (s *serviceLoop) finishProfileRestart(ctx context.Context, cfg agent.Config
 	installError, err := restartRuntimeForSelectedProfile(ctx, cfg, manager, s.activeRequests, s.drainTimeout, restartState)
 	s.setManager(manager, installError)
 	if err != nil {
+		stopContended = errors.Is(err, agent.ErrStopInProgress)
 		manager.SetFailure(err)
 		return
 	}

@@ -1,6 +1,6 @@
 import { DEFAULT_MESH_ID, meshAliasFor } from './meshes'
 import { normalizeModelProfile, STABLE_PUBLIC_MODEL } from './profiles'
-import type { AuditEvent, CredentialKind, DirectSessionRecord, ModelProfile, NodeRecord, Store, TokenRecord } from './types'
+import type { AuditEvent, CredentialKind, DirectSessionRecord, ModelProfile, NodeHeartbeatUpdate, NodeOperatorPatch, NodeRecord, Store, TokenRecord } from './types'
 
 // The host gate reads these two config keys on every request; cache them
 // per D1 binding with a short TTL so the hot path avoids two D1 round-trips.
@@ -190,10 +190,42 @@ export class D1Store implements Store {
       .run()
   }
 
-  async updateNodeHeartbeat(node: NodeRecord): Promise<void> {
-    await this.db.prepare('UPDATE nodes SET node_json = ?, status = ?, mesh_ip = ?, inference_port = ?, capacity = ?, last_seen_at = ?, updated_at = ? WHERE id = ?')
-      .bind(JSON.stringify(node), node.status, node.meshIp, node.inferencePort, node.capacity, node.lastSeenAt, this.now(), node.id)
-      .run()
+  async patchNodeOperator(nodeId: string, patch: NodeOperatorPatch): Promise<NodeRecord | undefined> {
+    const row = await this.db.prepare(`UPDATE nodes SET node_json = json_patch(node_json, ?), updated_at = ?
+      WHERE id = ? AND status <> 'revoked' RETURNING node_json, in_flight`)
+      .bind(JSON.stringify(patch), this.now(), nodeId).first<NodeRow>()
+    return row ? nodeFromRow(row) : undefined
+  }
+
+  async updateNodeHeartbeat(update: NodeHeartbeatUpdate, verifier: string | undefined): Promise<NodeRecord | undefined> {
+    const { id, displayName, metrics, reloadNonceEcho, ...fields } = update
+    const metricsJson = metrics === undefined ? null : JSON.stringify(metrics)
+    // Use the row at commit time, not the snapshot read for auth. Metrics replace
+    // the whole report; only legacy-to-legacy heartbeats can omit and retain it.
+    const row = await this.db.prepare(`UPDATE nodes SET node_json = json_patch(
+        CASE WHEN ? IS NOT NULL THEN json_set(node_json, '$.metrics', json(?))
+          WHEN ? = 'strata' OR json_extract(node_json, '$.runtime') = 'strata' THEN json_remove(node_json, '$.metrics')
+          ELSE node_json END,
+        json_patch(?, json_object(
+          'displayName', coalesce(nullif(json_extract(node_json, '$.displayName'), ''), ?),
+          'reloadNonce', CASE WHEN json_extract(node_json, '$.reloadNonce') = ? THEN '' ELSE NULL END
+        ))
+      ), status = ?, mesh_ip = ?, inference_port = ?, capacity = ?, last_seen_at = ?, updated_at = ?
+      WHERE id = ? AND status <> 'revoked' AND json_extract(node_json, '$.nodeTokenVerifier') IS ?
+      RETURNING node_json, in_flight`)
+      .bind(metricsJson, metricsJson, update.runtime, JSON.stringify(fields), displayName, reloadNonceEcho || null,
+        update.status, update.meshIp, update.inferencePort, update.capacity, update.lastSeenAt, this.now(), id, verifier ?? null)
+      .first<NodeRow>()
+    return row ? nodeFromRow(row) : undefined
+  }
+
+  async unregisterNode(nodeId: string, now: number, verifier: string | undefined): Promise<boolean> {
+    const result = await this.db.prepare(`UPDATE nodes SET
+        node_json = json_set(node_json, '$.status', 'offline', '$.inFlight', 0, '$.lastSeenAt', ?),
+        status = 'offline', in_flight = 0, last_seen_at = ?, updated_at = ?
+      WHERE id = ? AND status <> 'revoked' AND json_extract(node_json, '$.nodeTokenVerifier') IS ?`)
+      .bind(now, now, this.now(), nodeId, verifier ?? null).run()
+    return result.meta.changes === 1
   }
 
   async getDirectSession(affinityKey: string): Promise<DirectSessionRecord | undefined> {
@@ -210,12 +242,10 @@ export class D1Store implements Store {
   }
 
   async revokeNode(nodeId: string, now: number): Promise<void> {
-    const node = await this.getNode(nodeId)
-    if (!node) return
-    const { nodeTokenVerifier, upstreamTokenVerifier, ...nodeWithoutCredentials } = node
-    void nodeTokenVerifier
-    void upstreamTokenVerifier
-    await this.upsertNode({ ...nodeWithoutCredentials, status: 'revoked', failurePenaltyUntil: now + 31536000000 })
+    await this.db.prepare(`UPDATE nodes SET node_json = json_remove(
+        json_set(node_json, '$.status', 'revoked', '$.failurePenaltyUntil', ?), '$.nodeTokenVerifier', '$.upstreamTokenVerifier'),
+      status = 'revoked', updated_at = ? WHERE id = ?`)
+      .bind(now + 31536000000, this.now(), nodeId).run()
   }
 
   async deleteNode(nodeId: string): Promise<void> {

@@ -141,6 +141,196 @@ func TestREQNODE014ReleaseRepositoryOverride(t *testing.T) {
 	}
 }
 
+func TestREQNODE014ManagedMeshLLMSameTagSwitchAndReset(t *testing.T) {
+	const fork = "example/mesh-llm"
+	const assetName = "mesh-llm-" + MeshLLMPinnedVersion + "-x86_64-unknown-linux-gnu.tar.gz"
+	const upstreamURL = "https://github.com/Mesh-LLM/mesh-llm/releases/download/" + MeshLLMPinnedVersion + "/" + assetName
+	const forkURL = "https://github.com/" + fork + "/releases/download/" + MeshLLMPinnedVersion + "/" + assetName
+	upstreamBody, forkBody := "official build", "fork build"
+	upstreamArchive := buildFakeMeshLLMTarGz(t, []fakeArchiveEntry{{name: "mesh-llm", body: []byte(upstreamBody), mode: 0o755}})
+	forkArchive := buildFakeMeshLLMTarGz(t, []fakeArchiveEntry{{name: "mesh-llm", body: []byte(forkBody), mode: 0o755}})
+	dir := t.TempDir()
+
+	provision := func(t *testing.T, repo, onPath, wantBody string, offline bool) string {
+		t.Helper()
+		paths := map[string]string{}
+		if onPath != "" {
+			paths["mesh-llm"] = onPath
+		}
+		opts := []MeshLLMInstallOption{
+			WithMeshLLMPlatform("linux", "amd64"), WithMeshLLMRepository(repo), WithMeshLLMLookPath(lookPathWith(paths)),
+			// Both executables report exactly the same pinned version.
+			WithMeshLLMVersionQuery(func(string) (string, error) { return pinnedVersionOutput(), nil }),
+			WithMeshLLMDownload(func(assetURL string) ([]byte, error) {
+				if !offline {
+					switch {
+					case repo == "" && assetURL == upstreamURL:
+						return upstreamArchive, nil
+					case repo == fork && assetURL == forkURL:
+						return forkArchive, nil
+					case repo == fork && assetURL == forkURL+".sha256":
+						return []byte(meshLLMSHA256Hex(forkArchive)), nil
+					}
+				}
+				t.Errorf("unexpected download for %q: %s", repo, assetURL)
+				return nil, errors.New("asset unavailable")
+			}),
+		}
+		if repo != fork {
+			opts = append(opts, WithMeshLLMAssetOverride(MeshLLMAsset{AssetName: assetName, SHA256: meshLLMSHA256Hex(upstreamArchive)}))
+		}
+		path, version, err := ProvisionMeshLLM(dir, "cpu", false, "", opts...)
+		if err != nil || version != MeshLLMPinnedVersion {
+			t.Fatalf("provision %q returned (%q, %q, %v)", repo, path, version, err)
+		}
+		assertMeshLLMBytes(t, path, wantBody)
+		return path
+	}
+
+	upstream := provision(t, "", "", upstreamBody, false)
+	var forkPath string
+	if !t.Run("same tag takes effect when switching upstream to fork", func(t *testing.T) {
+		forkPath = provision(t, fork, upstream, forkBody, false)
+	}) {
+		return
+	}
+	t.Run("reuses the verified fork offline", func(t *testing.T) {
+		provision(t, fork, "", forkBody, true)
+	})
+	t.Run("reset to upstream ignores the old fork on PATH and reuses upstream offline", func(t *testing.T) {
+		provision(t, "", forkPath, upstreamBody, true)
+	})
+	t.Run("explicit upstream and empty source select the same release", func(t *testing.T) {
+		provision(t, defaultMeshLLMRepository, "", upstreamBody, true)
+	})
+}
+
+func TestREQNODE014ManagedMeshLLMRefusesUnprovenBytes(t *testing.T) {
+	const verified = "verified build"
+	const unproven = "unproven build with identical version output"
+	archive := buildFakeMeshLLMTarGz(t, []fakeArchiveEntry{{name: "mesh-llm", body: []byte(verified), mode: 0o755}})
+	asset := MeshLLMAsset{AssetName: "mesh-llm.tar.gz", SHA256: meshLLMSHA256Hex(archive)}
+	for _, tc := range []struct {
+		name       string
+		legacy     bool
+		newRelease bool
+	}{
+		{name: "legacy matching binary on PATH", legacy: true},
+		{name: "verified install with changed bytes"},
+		{name: "different release with matching version output", newRelease: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			var onPath string
+			var offline bool
+			wantVersion := MeshLLMPinnedVersion
+			provision := func(allowUnpinned bool) (string, string, error) {
+				paths := map[string]string{}
+				if onPath != "" {
+					paths["mesh-llm"] = onPath
+				}
+				return ProvisionMeshLLM(dir, "cpu", allowUnpinned, wantVersion,
+					WithMeshLLMPlatform("linux", "amd64"), WithMeshLLMLookPath(lookPathWith(paths)), WithMeshLLMAssetOverride(asset),
+					WithMeshLLMVersionQuery(func(string) (string, error) { return wantVersion, nil }),
+					WithMeshLLMDownload(func(string) ([]byte, error) {
+						if offline {
+							return nil, errors.New("release offline")
+						}
+						return archive, nil
+					}))
+			}
+
+			original := verified
+			var prior string
+			if tc.legacy {
+				prior = filepath.Join(dir, "bin", "mesh-llm")
+				if err := os.MkdirAll(filepath.Dir(prior), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				onPath = prior
+			} else {
+				var err error
+				prior, _, err = provision(false)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.newRelease {
+				wantVersion = "v0.73.0"
+			} else {
+				original = unproven
+				if err := os.WriteFile(prior, []byte(original), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			offline = true
+			path, version, err := provision(onPath != "")
+			if !errors.Is(err, ErrRuntimeDependencyMissing) || path != "" || version != "" {
+				t.Errorf("unproven binary accepted offline: (%q, %q, %v)", path, version, err)
+			}
+			assertMeshLLMBytes(t, prior, original)
+			offline = false
+			path, version, err = provision(onPath != "")
+			if err != nil || version != wantVersion {
+				t.Fatalf("verified install returned (%q, %q, %v)", path, version, err)
+			}
+			assertMeshLLMBytes(t, path, verified)
+			if tc.legacy {
+				assertMeshLLMBytes(t, prior, original)
+			}
+		})
+	}
+}
+
+func TestREQNODE014MeshLLMForkRequiresExplicitHostOverride(t *testing.T) {
+	const host = "/usr/local/bin/mesh-llm"
+	const fork = "example/mesh-llm"
+	const version = "v0.73.0"
+	archive := buildFakeMeshLLMTarGz(t, []fakeArchiveEntry{{name: "mesh-llm", body: []byte("fork build"), mode: 0o755}})
+	for _, allowUnpinned := range []bool{false, true} {
+		name := "matching PATH version does not prove fork source"
+		if allowUnpinned {
+			name = "explicit host override remains available without claiming a verified release"
+		}
+		t.Run(name, func(t *testing.T) {
+			path, installedVersion, err := ProvisionMeshLLM(t.TempDir(), "cpu", allowUnpinned, version,
+				WithMeshLLMPlatform("linux", "amd64"), WithMeshLLMRepository(fork),
+				WithMeshLLMAssetOverride(MeshLLMAsset{AssetName: "mesh-llm.tar.gz", SHA256: meshLLMSHA256Hex(archive)}),
+				WithMeshLLMLookPath(lookPathWith(map[string]string{"mesh-llm": host})),
+				WithMeshLLMVersionQuery(func(string) (string, error) { return version, nil }),
+				WithMeshLLMDownload(func(assetURL string) ([]byte, error) {
+					if allowUnpinned || assetURL != "https://github.com/"+fork+"/releases/download/"+version+"/mesh-llm.tar.gz" {
+						t.Errorf("unexpected managed release request: %s", assetURL)
+						return nil, errors.New("asset unavailable")
+					}
+					return archive, nil
+				}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if allowUnpinned {
+				if path != host || installedVersion != "" {
+					t.Errorf("host override returned (%q, %q), want (%q, empty version)", path, installedVersion, host)
+				}
+				return
+			}
+			if path == host || installedVersion != version {
+				t.Fatalf("fork install returned (%q, %q), want managed binary at %s", path, installedVersion, version)
+			}
+			assertMeshLLMBytes(t, path, "fork build")
+		})
+	}
+}
+
+func assertMeshLLMBytes(t *testing.T, path, want string) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != want {
+		t.Fatalf("read binary %q = (%q, %v), want %q", path, got, err, want)
+	}
+}
+
 func TestREQNODE006PinnedVersionAndChecksumMapEmbedded(t *testing.T) {
 	t.Run("REQ-NODE-006 resolves pinned MeshLLM release assets", func(t *testing.T) {
 		asset, err := MeshLLMAssetFor("linux", "amd64", "cpu")
@@ -303,9 +493,8 @@ func TestREQNODE006DownloadVerifyAtomicInstall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("install failed: %v", err)
 	}
-	want := filepath.Join(dataDir, "bin", "mesh-llm")
-	if installed != want {
-		t.Fatalf("installed at %q, want %q", installed, want)
+	if filepath.Base(installed) != "mesh-llm" {
+		t.Fatalf("unexpected MeshLLM executable name: %q", installed)
 	}
 	info, err := os.Stat(installed)
 	if err != nil {
@@ -324,20 +513,12 @@ func TestREQNODE006DownloadVerifyAtomicInstall(t *testing.T) {
 	if !bytes.Equal(content, binaryBody) {
 		t.Fatalf("installed binary content differs from archive entry")
 	}
-	entries, err := os.ReadDir(filepath.Join(dataDir, "bin"))
-	if err != nil {
-		t.Fatalf("read bin dir: %v", err)
-	}
-	if len(entries) != 1 || entries[0].Name() != "mesh-llm" {
-		t.Fatalf("expected only the atomic final binary in bin dir, found %d entries", len(entries))
-	}
-
 	again, err := EnsureMeshLLM(dataDir, "", false,
 		WithMeshLLMPlatform("linux", "amd64"),
 		WithMeshLLMAssetOverride(asset),
 		WithMeshLLMLookPath(lookPathWith(nil)),
 		WithMeshLLMVersionQuery(func(binaryPath string) (string, error) {
-			if binaryPath != want {
+			if binaryPath != installed {
 				return "", errors.New("unexpected binary queried: " + binaryPath)
 			}
 			return pinnedVersionOutput(), nil
@@ -346,8 +527,8 @@ func TestREQNODE006DownloadVerifyAtomicInstall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second ensure failed: %v", err)
 	}
-	if again != want {
-		t.Fatalf("second ensure returned %q, want %q", again, want)
+	if again != installed {
+		t.Fatalf("second ensure returned %q, want %q", again, installed)
 	}
 	if downloads != 1 {
 		t.Fatalf("expected pin-matching installed binary to be reused without redownload, downloads = %d", downloads)
@@ -368,9 +549,8 @@ func TestREQNODE006DownloadVerifyAtomicInstall(t *testing.T) {
 		if err != nil {
 			t.Fatalf("zip install failed: %v", err)
 		}
-		wantExe := filepath.Join(zipDataDir, "bin", "mesh-llm.exe")
-		if zipInstalled != wantExe {
-			t.Fatalf("zip installed at %q, want %q", zipInstalled, wantExe)
+		if filepath.Base(zipInstalled) != "mesh-llm.exe" {
+			t.Fatalf("unexpected Windows executable name: %q", zipInstalled)
 		}
 		exeContent, err := os.ReadFile(zipInstalled)
 		if err != nil {
@@ -445,9 +625,7 @@ func TestREQNODE006PathBinaryAcceptedOnlyOnPinMatch(t *testing.T) {
 		if err != nil {
 			t.Fatalf("expected pinned install after rejection: %v", err)
 		}
-		if want := filepath.Join(dataDir, "bin", "mesh-llm"); got != want {
-			t.Fatalf("got %q, want pinned install at %q", got, want)
-		}
+		assertMeshLLMBytes(t, got, "fresh pinned binary")
 		if *downloads != 1 {
 			t.Fatalf("expected one pinned download after rejection, got %d", *downloads)
 		}
@@ -518,9 +696,7 @@ func TestREQNODE006PathBinaryAcceptedOnlyOnPinMatch(t *testing.T) {
 		if err != nil {
 			t.Fatalf("expected pinned install: %v", err)
 		}
-		if want := filepath.Join(dataDir, "bin", "mesh-llm"); got != want {
-			t.Fatalf("got %q, want %q", got, want)
-		}
+		assertMeshLLMBytes(t, got, "fresh pinned binary")
 		if *downloads != 1 {
 			t.Fatalf("expected one download, got %d", *downloads)
 		}
@@ -618,6 +794,7 @@ func TestREQNODE006NeverInstallsUpstreamServiceUnits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("install failed: %v", err)
 	}
+	assertMeshLLMBytes(t, installed, string(binaryBody))
 	walkErr := filepath.WalkDir(dataDir, func(filePath string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -627,9 +804,6 @@ func TestREQNODE006NeverInstallsUpstreamServiceUnits(t *testing.T) {
 		}
 		if strings.HasSuffix(entry.Name(), ".service") || strings.HasSuffix(entry.Name(), ".plist") {
 			t.Errorf("upstream service unit installed at %s", filePath)
-		}
-		if filePath != installed {
-			t.Errorf("unexpected file installed at %s (only the binary may be written)", filePath)
 		}
 		return nil
 	})

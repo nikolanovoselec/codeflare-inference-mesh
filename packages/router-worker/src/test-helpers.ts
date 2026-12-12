@@ -1,6 +1,6 @@
 import { normalizeModelProfile } from './profiles'
 import { DEFAULT_PROFILES_SEEDED_KEY, OPERATIONAL_EVENT_CHURN_TYPES, overlappingProfileClaims, seedDefaultActivation, singleActiveActivation } from './store'
-import type { AuditEvent, CredentialKind, DirectSessionRecord, ModelProfile, NodeRecord, Store, TokenRecord } from './types'
+import type { AuditEvent, CredentialKind, DirectSessionRecord, ModelProfile, NodeHeartbeatUpdate, NodeOperatorPatch, NodeRecord, Store, TokenRecord } from './types'
 
 export class MemoryStore implements Store {
   private readonly profiles = new Map<string, { readonly profile: ModelProfile; readonly incarnation: string }>()
@@ -103,12 +103,35 @@ export class MemoryStore implements Store {
     this.directSessions.set(session.affinityKey, session)
   }
 
-  async updateNodeHeartbeat(node: NodeRecord): Promise<void> {
-    const existing = this.nodes.get(node.id)
-    // deactivated is operator state the node never reports, so it survives heartbeats (like inFlight).
-    // Set the key only when defined so it never lands as an explicit undefined (exactOptionalPropertyTypes).
-    const deactivated = existing?.deactivated ?? node.deactivated
-    this.nodes.set(node.id, { ...node, inFlight: existing?.inFlight ?? node.inFlight, ...(deactivated !== undefined ? { deactivated } : {}) })
+  async patchNodeOperator(nodeId: string, patch: NodeOperatorPatch): Promise<NodeRecord | undefined> {
+    const existing = this.nodes.get(nodeId)
+    if (!existing || existing.status === 'revoked') return undefined
+    const { maxVramGbOverride: priorOverride, ...prior } = existing
+    const { maxVramGbOverride = priorOverride, ...fields } = patch
+    const next = { ...prior, ...fields,
+      ...(maxVramGbOverride !== null && maxVramGbOverride !== undefined ? { maxVramGbOverride } : {}) }
+    this.nodes.set(nodeId, next)
+    return next
+  }
+
+  async updateNodeHeartbeat(update: NodeHeartbeatUpdate, verifier: string | undefined): Promise<NodeRecord | undefined> {
+    const { id, displayName, metrics, reloadNonceEcho, ...fields } = update
+    const existing = this.nodes.get(id)
+    if (!existing || existing.status === 'revoked' || existing.nodeTokenVerifier !== verifier) return undefined
+    const { metrics: priorMetrics, ...prior } = existing
+    const report = metrics ?? (update.runtime === 'strata' || existing.runtime === 'strata' ? undefined : priorMetrics)
+    const next = { ...prior, ...fields, displayName: existing.displayName || displayName,
+      ...(report !== undefined ? { metrics: report } : {}),
+      ...(reloadNonceEcho && reloadNonceEcho === existing.reloadNonce ? { reloadNonce: '' } : {}) }
+    this.nodes.set(id, next)
+    return next
+  }
+
+  async unregisterNode(nodeId: string, now: number, verifier: string | undefined): Promise<boolean> {
+    const existing = this.nodes.get(nodeId)
+    if (!existing || existing.status === 'revoked' || existing.nodeTokenVerifier !== verifier) return false
+    this.nodes.set(nodeId, { ...existing, status: 'offline', inFlight: 0, lastSeenAt: now })
+    return true
   }
 
   async revokeNode(nodeId: string, now: number): Promise<void> {

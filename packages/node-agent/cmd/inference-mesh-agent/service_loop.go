@@ -76,10 +76,12 @@ type serviceLoop struct {
 	// cudaAvailable capability field; nil means the real probe. REQ-NODE-016.
 	cudaProbe func() bool
 
-	restartMu      sync.Mutex
-	restartPending bool
-	updateMu       sync.Mutex
-	updateError    string
+	restartMu              sync.Mutex
+	restartPending         bool
+	pendingRuntimeVersions runtimeVersionChanges // guarded by restartMu
+
+	updateMu    sync.Mutex
+	updateError string
 
 	// A failing heartbeat is the node's lifeline going dark: it is recorded for the
 	// local dashboard and logged to errLog on every change, never swallowed. errLog
@@ -88,12 +90,11 @@ type serviceLoop struct {
 	lastHeartbeatError string
 	errLog             io.Writer
 
-	// Heartbeat-owned restart directives survive a busy slot until an eligible
-	// restart accepts the latest config and pending reload nonce.
-	pendingReloadNonce     string
-	pendingRuntimeVersions runtimeVersionChanges
-	lastReloadNonce        string
-	lastMetrics            agent.NodeMetrics
+	// Heartbeat-owned Force Reload survives a busy slot until an eligible
+	// restart accepts it.
+	pendingReloadNonce string
+	lastReloadNonce    string
+	lastMetrics        agent.NodeMetrics
 
 	meshWaitSelfHealKey   string
 	meshWaitSelfHealTicks int

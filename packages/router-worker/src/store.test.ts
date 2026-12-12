@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { describe, expect, it } from 'vitest'
+import { hashToken } from './auth'
 import { buildCustomProfile, buildDuplicateProfile, DEFAULT_MODEL_PROFILES, nodeMeshId, profileMeshId } from './profiles'
-import { bearer, mintKey, routerFixture } from './router-test-support'
+import { bearer, heartbeatBody, MESH_STATE_KEY_B64, mintKey, routerFixture } from './router-test-support'
 import { StoreScheduler } from './scheduler'
 import { D1Store, singleActiveActivation } from './store'
 import { MemoryStore, nodeFixture } from './test-helpers'
@@ -15,20 +16,28 @@ class FakeD1Database {
   readonly config = new Map<string, Row>()
   readonly tokens = new Map<string, Row>()
   readonly sql = new DatabaseSync(':memory:')
-  readonly nodes = new Map<string, Row>()
   audit: readonly Row[] = []
   beforeProfileWrite?: () => Promise<void>
+  beforeNodeWrite?: () => Promise<void>
 
   constructor() {
     this.sql.exec(readFileSync(new URL('../migrations/0001_initial.sql', import.meta.url), 'utf8'))
   }
 
   pauseNextProfileWrite() {
+    return this.pauseNextWrite('beforeProfileWrite')
+  }
+
+  pauseNextNodeWrite() {
+    return this.pauseNextWrite('beforeNodeWrite')
+  }
+
+  private pauseNextWrite(slot: 'beforeProfileWrite' | 'beforeNodeWrite') {
     let entered!: () => void
     let release!: () => void
     const pending = new Promise<void>((resolve) => { entered = resolve })
     const resumed = new Promise<void>((resolve) => { release = resolve })
-    this.beforeProfileWrite = () => { entered(); return resumed }
+    this[slot] = () => { entered(); return resumed }
     return { pending, release }
   }
 
@@ -76,19 +85,12 @@ class FakeD1Statement {
       return ok()
     }
     if (q.includes('model_profiles')) {
-      await this.waitForProfileWrite()
+      await this.waitForWrite('beforeProfileWrite')
       return ok(Number(this.db.sql.prepare(q).run(...values as SQLInputValue[]).changes))
     }
-    if (q.startsWith('INSERT OR REPLACE INTO nodes')) {
-      this.db.nodes.set(text(values[0]), { node_json: text(values[1]), status: text(values[2]), mesh_ip: text(values[3]), inference_port: number(values[4]), in_flight: number(values[5]), capacity: number(values[6]), last_seen_at: number(values[7]), updated_at: number(values[8]) })
-      return ok()
-    }
-    if (q.startsWith('UPDATE nodes SET')) {
-      const id = text(values[7])
-      const existing = this.db.nodes.get(id)
-      const inFlight = number(existing?.in_flight ?? 0)
-      this.db.nodes.set(id, { node_json: text(values[0]), status: text(values[1]), mesh_ip: text(values[2]), inference_port: number(values[3]), capacity: number(values[4]), last_seen_at: number(values[5]), updated_at: number(values[6]), in_flight: inFlight })
-      return ok()
+    if (/^(INSERT OR REPLACE INTO|UPDATE|DELETE FROM) nodes\b/.test(q)) {
+      await this.waitForWrite('beforeNodeWrite')
+      return ok(Number(this.db.sql.prepare(q).run(...values as SQLInputValue[]).changes))
     }
     if (q.startsWith('INSERT INTO audit_events')) {
       this.db.audit = [...this.db.audit, { id: text(values[0]), event_json: text(values[1]), type: text(values[2]), at: number(values[3]), actor: text(values[4]), target: nullableText(values[5]) }]
@@ -105,15 +107,19 @@ class FakeD1Statement {
 
   async all<T = unknown>(): Promise<D1Result<T>> {
     if (this.query.includes('model_profiles')) {
-      if (!this.query.startsWith('SELECT')) await this.waitForProfileWrite()
+      if (!this.query.startsWith('SELECT')) await this.waitForWrite('beforeProfileWrite')
+      return { ...ok(), results: this.db.sql.prepare(this.query).all(...this.values as SQLInputValue[]) as T[] } as D1Result<T>
+    }
+    if (/\b(FROM|UPDATE) nodes\b/.test(this.query)) {
+      if (!this.query.startsWith('SELECT')) await this.waitForWrite('beforeNodeWrite')
       return { ...ok(), results: this.db.sql.prepare(this.query).all(...this.values as SQLInputValue[]) as T[] } as D1Result<T>
     }
     return { ...ok(), results: this.selectRows() as T[] } as D1Result<T>
   }
 
-  private async waitForProfileWrite(): Promise<void> {
-    const wait = this.db.beforeProfileWrite
-    delete this.db.beforeProfileWrite
+  private async waitForWrite(slot: 'beforeProfileWrite' | 'beforeNodeWrite'): Promise<void> {
+    const wait = this.db[slot]
+    delete this.db[slot]
     await wait?.()
   }
 
@@ -133,12 +139,6 @@ class FakeD1Statement {
     }
     if (q === 'SELECT id, kind, verifier, active, node_id, created_at, expires_at FROM tokens ORDER BY created_at DESC') {
       return [...this.db.tokens.values()].sort(desc('created_at'))
-    }
-    if (q === 'SELECT node_json, in_flight FROM nodes ORDER BY id') {
-      return [...this.db.nodes.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([, row]) => pick(row, ['node_json', 'in_flight']))
-    }
-    if (q === 'SELECT node_json, in_flight FROM nodes WHERE id = ?') {
-      return maybe(this.db.nodes.get(text(values[0])), ['node_json', 'in_flight'])
     }
     if (q === 'SELECT event_json FROM audit_events ORDER BY at DESC LIMIT ?') {
       return [...this.db.audit].sort(desc('at')).slice(0, number(values[0])).map((row) => pick(row, ['event_json']))
@@ -220,6 +220,174 @@ describe('D1 store behavioral contracts', () => {
     expect(await reader.listAudit(1)).toEqual([audit])
     expect(selection.node?.id).toBe('node-a')
     expect(selection.profile?.upstreamModel).toBe(profile.upstreamModel)
+  })
+
+  describe('D1 node directive ownership', () => {
+    async function setup() {
+      const db = new FakeD1Database()
+      let clock = 1_700_000_000_000
+      const now = () => clock
+      const store = new D1Store(db as unknown as D1Database, now)
+      const { router } = routerFixture({ store, now, requestId: () => crypto.randomUUID(), env: { MESH_STATE_KEY: MESH_STATE_KEY_B64 } })
+      await store.upsertNode(nodeFixture({ status: 'online', inFlight: 3, nodeTokenVerifier: await hashToken('node-secret') }))
+      const operator = (action: string, body?: unknown) => router(new Request(`https://router.test/admin/nodes/node-a/${action}`, {
+        method: 'POST', headers: { ...bearer('admin-secret'), 'content-type': 'application/json' },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {})
+      }))
+      const heartbeat = (fields: Record<string, unknown> = {}) => router(new Request('https://router.test/node/heartbeat', {
+        method: 'POST', headers: { ...bearer('node-secret'), 'content-type': 'application/json' }, body: heartbeatBody(fields)
+      }))
+      const unregister = () => router(new Request('https://router.test/node/unregister', {
+        method: 'POST', headers: { ...bearer('node-secret'), 'content-type': 'application/json' }, body: JSON.stringify({ nodeId: 'node-a' })
+      }))
+      const nonceFrom = async (result: Response | Promise<Response>) => {
+        const response = await result
+        expect(response.status).toBe(200)
+        const { reloadNonce } = await response.json() as { reloadNonce: string }
+        expect(reloadNonce).toBeTruthy()
+        return reloadNonce
+      }
+      const advanceClock = () => { clock++ }
+      const meshTokenCount = async () => {
+        const response = await router(new Request('https://router.test/admin/status', { headers: bearer('admin-secret') }))
+        expect(response.status).toBe(200)
+        const { meshHealth } = await response.json() as { meshHealth: { profileId: string; tokenCount: number }[] }
+        return meshHealth.find((entry) => entry.profileId === 'mesh-smoke-qwen25-1.5b')?.tokenCount
+      }
+      // Let the competing operation complete at the database write boundary, not after a timer.
+      async function overlap(write: () => Promise<Response>, competing: () => Promise<unknown>) {
+        const boundary = db.pauseNextNodeWrite()
+        const pending = write()
+        await Promise.race([boundary.pending, pending.then((response) => {
+          throw new Error(`Request finished before reaching the write boundary: ${response.status}`)
+        })])
+        try {
+          await competing()
+        } finally {
+          boundary.release()
+        }
+        return pending
+      }
+      return { store, operator, heartbeat, unregister, nonceFrom, advanceClock, overlap, meshTokenCount }
+    }
+
+    it('REQ-ADM-032 REQ-NODE-012 delivers a concurrent replacement instead of retiring it on an older echo', async () => {
+      const { store, operator, heartbeat, nonceFrom, advanceClock, overlap } = await setup()
+      const older = await nonceFrom(operator('reload'))
+      expect(await nonceFrom(heartbeat())).toBe(older)
+      advanceClock()
+      let replacement = ''
+      const response = await overlap(() => heartbeat({ reloadNonce: older }), async () => {
+        replacement = await nonceFrom(operator('reload'))
+      })
+      expect(replacement).not.toBe(older)
+      expect(await nonceFrom(response)).toBe(replacement)
+      expect((await store.getNode('node-a'))?.reloadNonce).toBe(replacement)
+      expect(await (await heartbeat({ reloadNonce: replacement })).json()).not.toHaveProperty('reloadNonce')
+      expect((await store.getNode('node-a'))?.reloadNonce).toBe('')
+    })
+
+    it('REQ-ADM-030 REQ-ADM-032 an overlapping deactivation suppresses delivery and does not restore mesh membership', async () => {
+      const { store, operator, heartbeat, nonceFrom, overlap, meshTokenCount } = await setup()
+      const nonce = await nonceFrom(operator('reload'))
+      const mesh = { meshId: 'mesh-1', meshToken: 'invite-token-value-a' }
+      expect(await nonceFrom(heartbeat(mesh))).toBe(nonce)
+      expect(await meshTokenCount()).toBe(1)
+      const response = await overlap(() => heartbeat(mesh), async () => {
+        expect((await operator('deactivate')).status).toBe(200)
+      })
+      expect(response.status).toBe(200)
+      const body = await response.json()
+      expect(body).toMatchObject({ deactivated: true, desiredProfiles: [] })
+      expect(body).not.toHaveProperty('reloadNonce')
+      expect(body).not.toHaveProperty('meshBootstrap')
+      expect(await store.getNode('node-a')).toMatchObject({ deactivated: true, reloadNonce: nonce, inFlight: 3 })
+      expect(await meshTokenCount()).toBe(0)
+    })
+
+    it('REQ-ADM-032 pauses reload delivery, then resumes with the replacement after activation', async () => {
+      const { operator, heartbeat, nonceFrom, advanceClock } = await setup()
+      const older = await nonceFrom(operator('reload'))
+      expect((await operator('deactivate')).status).toBe(200)
+      advanceClock()
+      const replacement = await nonceFrom(operator('reload'))
+      expect(replacement).not.toBe(older)
+      const paused = await (await heartbeat({ reloadNonce: older })).json()
+      expect(paused).toMatchObject({ deactivated: true, desiredProfiles: [] })
+      expect(paused).not.toHaveProperty('reloadNonce')
+      expect((await operator('activate')).status).toBe(200)
+      expect(await nonceFrom(heartbeat({ reloadNonce: older }))).toBe(replacement)
+      expect(await (await heartbeat({ reloadNonce: replacement })).json()).not.toHaveProperty('reloadNonce')
+    })
+
+    it('REQ-ADM-032 distinguishes two reload requests at the same clock tick', async () => {
+      const { operator, heartbeat, nonceFrom } = await setup()
+      const older = await nonceFrom(operator('reload'))
+      const replacement = await nonceFrom(operator('reload'))
+      expect(replacement).not.toBe(older)
+      expect(await nonceFrom(heartbeat({ reloadNonce: older }))).toBe(replacement)
+    })
+
+    it.each(['reload', 'deactivate', 'config'])('REQ-ADM-030 REQ-ADM-032 an overlapping operator %s preserves heartbeat fields and nonce retirement', async (action) => {
+      const { store, operator, heartbeat, nonceFrom, advanceClock, overlap } = await setup()
+      const older = await nonceFrom(operator('reload'))
+      advanceClock()
+      const response = await overlap(() => operator(action, action === 'config' ? { displayName: 'Renamed' } : undefined), async () => {
+        expect((await heartbeat({ reloadNonce: older, runtime: 'strata', runtimeModel: 'reported', capacity: 7 })).status).toBe(200)
+      })
+      expect(response.status).toBe(200)
+      const body = await response.json() as { reloadNonce?: string }
+      expect(await store.getNode('node-a')).toMatchObject({ runtime: 'strata', runtimeModel: 'reported', capacity: 7, inFlight: 3,
+        reloadNonce: action === 'reload' ? body.reloadNonce : '' })
+    })
+
+    it('REQ-ADM-030 REQ-ADM-032 unregister keeps operator changes committed while it was waiting', async () => {
+      const { store, operator, unregister, nonceFrom, overlap } = await setup()
+      let replacement = ''
+      const response = await overlap(unregister, async () => {
+        replacement = await nonceFrom(operator('reload'))
+        expect((await operator('deactivate')).status).toBe(200)
+      })
+      expect(response.status).toBe(200)
+      expect(await store.getNode('node-a')).toMatchObject({ status: 'offline', inFlight: 0, deactivated: true, reloadNonce: replacement })
+    })
+
+    it.each([
+      ['heartbeat', 'revoked', 403, 'node_revoked'], ['heartbeat', 'deleted', 404, 'unknown_node'],
+      ['unregister', 'revoked', 403, 'node_revoked'], ['unregister', 'deleted', 404, 'unknown_node']
+    ] as const)('REQ-SEC-002 rejects an overlapping %s when its node is %s', async (route, change, status, error) => {
+      const { store, heartbeat, unregister, overlap } = await setup()
+      const write = route === 'heartbeat' ? () => heartbeat({ meshId: 'mesh-1', meshToken: 'invite-token-value-a' }) : unregister
+      const response = await overlap(write, () => change === 'revoked' ? store.revokeNode('node-a', 1_700_000_000_000) : store.deleteNode('node-a'))
+      expect(response.status).toBe(status)
+      expect(await response.json()).toMatchObject({ error })
+      const current = await store.getNode('node-a')
+      if (change === 'revoked') expect(current).toMatchObject({ status: 'revoked' })
+      else expect(current).toBeUndefined()
+    })
+
+    it('REQ-NODE-002 preserves legacy metrics omission but does not reuse an omitted Strata report', async () => {
+      const { store, heartbeat, overlap } = await setup()
+      const metrics = { runtimeState: 'ready', activeRequests: 1, apiReady: true }
+      expect((await heartbeat({ metrics })).status).toBe(200)
+      expect((await heartbeat({ metrics: undefined })).status).toBe(200)
+      expect((await store.getNode('node-a'))?.metrics).toEqual(metrics)
+      // The delayed legacy heartbeat originally reads a legacy row, but when it
+      // commits it is transitioning away from Strata and must drop its readiness.
+      const response = await overlap(() => heartbeat({ metrics: undefined }), async () => {
+        expect((await heartbeat({ runtime: 'strata', metrics: { ...metrics, runtimeKind: 'strata' } })).status).toBe(200)
+      })
+      expect(response.status).toBe(200)
+      expect(await store.getNode('node-a')).toMatchObject({ runtime: 'meshllm' })
+      expect((await store.getNode('node-a'))?.metrics).toBeUndefined()
+    })
+
+    it.each(['reload', 'deactivate'] as const)('REQ-ADM-030 REQ-ADM-032 an overlapping operator %s cannot recreate a deleted node', async (action) => {
+      const { store, operator, overlap } = await setup()
+      const response = await overlap(() => operator(action), () => store.deleteNode('node-a'))
+      expect(response.status).toBe(404)
+      expect(await store.getNode('node-a')).toBeUndefined()
+    })
   })
 
   it('REQ-RUN-026 conditionally stores a profile without overwriting a competing generation or recreating a deleted row', async () => {
