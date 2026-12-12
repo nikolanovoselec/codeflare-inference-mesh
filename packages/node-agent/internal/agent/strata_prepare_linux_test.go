@@ -3,12 +3,83 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestREQNODE018StrataUsesModelStorageOutsideSystemState(t *testing.T) {
+	state := "/var/lib/inference-mesh/strata"
+	root := strataProvisionRoot(state)
+	if parent := filepath.Dir(root); parent != "/srv/inference-mesh-strata" || filepath.Base(root) == "." {
+		t.Fatalf("system service model root must be private storage beneath /srv/inference-mesh-strata, got %q", root)
+	}
+	if other := strataProvisionRoot("/var/lib/other-agent/strata"); other == root {
+		t.Fatal("different agents share a model storage root")
+	}
+	for _, state := range []string{"/mnt/models/strata", "/var/library/strata", "/run/media/user/drive/strata"} {
+		if got := strataProvisionRoot(state); got != state {
+			t.Errorf("compatible model root %q was relocated to %q", state, got)
+		}
+	}
+}
+
+func TestREQNODE018StrataRejectsUnsafeServiceStorage(t *testing.T) {
+	parent := t.TempDir()
+	private := filepath.Join(parent, "private")
+	if err := ensurePrivateStrataDirectory(private); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePrivateStrataDirectory(private); err != nil {
+		t.Fatalf("cannot reuse private storage: %v", err)
+	}
+	alias := filepath.Join(parent, "alias")
+	if err := os.Symlink(private, alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePrivateStrataDirectory(alias); err == nil {
+		t.Fatal("accepted a symlink as the service storage directory")
+	}
+	if err := os.Chmod(private, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePrivateStrataDirectory(private); err == nil {
+		t.Fatal("accepted service storage writable by other users")
+	}
+}
+
+func TestREQNODE018StrataReusesVerifiedServiceArchivesAfterRelocation(t *testing.T) {
+	ctx := context.Background()
+	state, root := t.TempDir(), t.TempDir()
+	const trusted = "abc"
+	pin := strataPackage{name: "control.tar.gz", size: int64(len(trusted)), sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}
+	old := filepath.Join(state, "downloads", pin.sha256, pin.name)
+	if err := os.MkdirAll(filepath.Dir(old), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(old, []byte(trusted), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	download := func(context.Context, string) (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader(trusted)), nil
+	}
+	if got, err := pin.archive(ctx, root, state, download); err != nil || got != old {
+		t.Fatalf("verified cached archive was not reused: path=%q err=%v", got, err)
+	}
+	if err := os.WriteFile(old, []byte("bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := pin.archive(ctx, root, state, download); err != nil || got != filepath.Join(root, "downloads", pin.sha256, pin.name) {
+		t.Fatalf("corrupt legacy archive should not be used: path=%q err=%v", got, err)
+	}
+	if got, err := os.ReadFile(old); err != nil || string(got) != "bad" {
+		t.Fatalf("legacy archive was modified: %q, err=%v", got, err)
+	}
+}
 
 func strataPreparedMTPFixture(t *testing.T) (ModelProfile, string, string, string) {
 	t.Helper()
@@ -220,7 +291,15 @@ func TestREQNODE018StrataSetupRequiresPreparedMTPRuntime(t *testing.T) {
 				t.Fatal(err)
 			}
 			const setup = `#!/bin/sh
-case "$1" in */setup.py) printf '%s\n' "$STRATA_TEST_DONE";; *) exit 2;; esac
+case "$1" in */setup.py) shift;; *) exit 2;; esac
+while [ "$#" -gt 1 ]; do
+  if [ "$1" = --data-dir ] && [ "$2" = "$STRATA_TEST_DATA" ]; then
+    printf '%s\n' "$STRATA_TEST_DONE"
+    exit 0
+  fi
+  shift
+done
+exit 3
 `
 			if err := os.WriteFile(python, []byte(setup), 0o700); err != nil {
 				t.Fatal(err)
@@ -231,7 +310,9 @@ case "$1" in */setup.py) printf '%s\n' "$STRATA_TEST_DONE";; *) exit 2;; esac
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			defer cancel()
-			out, err := prepareStrataModel(ctx, profile, model, control, filepath.Join(control, "bin", "strata"), root, root, root, []string{"STRATA_TEST_DONE=" + string(done)}, nil)
+			data := filepath.Dir(filepath.Dir(dense))
+			out, err := prepareStrataModel(ctx, profile, model, control, filepath.Join(control, "bin", "strata"), root, data, root,
+				[]string{"STRATA_TEST_DONE=" + string(done), "STRATA_TEST_DATA=" + data}, nil)
 			if tc.missing {
 				if err == nil || len(out) != 0 {
 					t.Fatalf("incomplete MTP runtime yielded a usable prepared profile: %s, err=%v", out, err)

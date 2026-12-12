@@ -94,8 +94,15 @@ func fetchStrataWithTransport(ctx context.Context, rawURL string, transport http
  return resp.Body,nil
 }
 
-func (p strataPackage) archive(ctx context.Context,root string,download strataDownload)(string,error){
- local:=filepath.Join(root,"downloads",p.sha256,p.name)
+func (p strataPackage) archive(ctx context.Context,root,state string,download strataDownload)(string,error){
+ relative:=filepath.Join("downloads",p.sha256,p.name)
+ if root!=state {
+  // Reuse the service's old package bytes only after re-verification. Model
+  // data and prepared launch state stay exclusively under the new root.
+  old:=filepath.Join(state,relative)
+  if matchesStrataDigest(ctx,old,p.size,p.sha256){return old,nil}
+ }
+ local:=filepath.Join(root,relative)
  err:=ensureStrataArchive(ctx,local,p.size,p.sha256,func(ctx context.Context)(io.ReadCloser,error){return download(ctx,strataReleases+p.release+"/"+p.name)})
  if err!=nil{return "",fmt.Errorf("Strata package %s: %w",p.name,err)};return local,nil
 }

@@ -220,6 +220,8 @@ Choose **Strata release** under **Settings → Runtime binaries**, then click **
 
 The standard node agent prepares and serves Strata natively on supported Linux x86-64/NVIDIA CUDA hosts with driver 580.65 or newer. Listing a bundle verifies its metadata, not a particular host. The selected engine can require a newer driver or different GPU capabilities. The agent verifies the packages and stores them locally; it does not install a GPU driver or require Docker. Strata binds only to loopback; clients continue to use the existing authenticated Gateway and node proxy. ([REQ-NODE-018](../../sdd/spec/node-agent.md#req-node-018-strata-native-provisioning)) ([REQ-RUN-027](../../sdd/spec/runtime-profiles.md#req-run-027-managed-native-strata-lifecycle))
 
+Strata normally uses `<dataDir>/strata`. For Linux service state under `/var/lib`, it prepares and serves models from a private directory under `/srv/inference-mesh-strata` instead. Keep that filesystem writable by the service with space for the model and native packages. Verified package archives in the old cache can be reused; existing files are not moved, and the node’s listener and config path do not change.
+
 ## GitHub secrets
 
 The GitHub Actions secret inventory is maintained in the private operations repository:
