@@ -99,7 +99,9 @@ Production releases use stable semantic tags such as `v0.1.0`. Integration relea
 
 ## Agent self-update
 
-Node binaries need no manual redeploy after first install. Operators select a release tag from the Admin UI agent-version dropdown. A successful heartbeat response includes the desired version when it resolves. A node whose running version differs — newer or older — downloads the tagged platform archive and `checksums.txt`, verifies the archive’s SHA-256 before extraction, and checks a separate digest as it writes the binary to staging. It applies the staged update by atomic swap and exits so the service manager restarts it (systemd `Restart=always`, launchd `KeepAlive`, Windows `sc.exe` failure actions). A failure at any step reports the node's last error and leaves the current version running; the node retries only when the desired version changes or after one hour. ([REQ-ADM-008](../../sdd/spec/setup-admin.md)) ([REQ-NODE-005](../../sdd/spec/node-agent.md)) ([REQ-NODE-009](../../sdd/spec/node-agent.md))
+Node binaries need no manual redeploy after first install. Operators select a release tag from the Admin UI agent-version dropdown. A successful heartbeat response includes the desired version when it resolves. A node whose running version differs — newer or older — downloads the tagged platform archive and `checksums.txt`, verifies the archive’s SHA-256 before extraction, and checks a separate digest as it writes the binary to staging. It applies the staged update by atomic swap and exits so the service manager restarts it (systemd `Restart=always`, launchd `KeepAlive`, Windows `sc.exe` failure actions). ([REQ-ADM-008](../../sdd/spec/setup-admin.md)) ([REQ-NODE-005](../../sdd/spec/node-agent.md)) ([REQ-NODE-009](../../sdd/spec/node-agent.md))
+
+An update failure leaves the current version running. The agent records the update error and reports it in heartbeat `metrics.lastError` when no runtime error takes precedence. It retries only when the desired version changes or after one hour. ([REQ-NODE-009](../../sdd/spec/node-agent.md#req-node-009-update-application-and-retry))
 
 ## Rollback
 
