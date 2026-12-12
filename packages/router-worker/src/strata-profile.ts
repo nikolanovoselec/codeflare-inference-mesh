@@ -158,7 +158,7 @@ export function resolveStrataSettings(input: {
   return { settings: next as unknown as StrataProfileSettings }
 }
 
-const HUB_COMMIT = /^[a-f0-9]{40}$/
+const HUB_COMMIT = /^[a-f0-9]{40}$/i
 
 // Pin only at the existing mutation boundary; heartbeat and failover just
 // distribute the saved profile. An unrelated edit never moves its weights.
@@ -196,5 +196,5 @@ export async function pinStrataRevision(profile: ModelProfile, previous?: ModelP
       commit = sha
     } catch { return undefined }
   }
-  return { ...profile, strata: { ...settings, resolvedRevision: commit } }
+  return { ...profile, strata: { ...settings, resolvedRevision: commit.toLowerCase() } }
 }

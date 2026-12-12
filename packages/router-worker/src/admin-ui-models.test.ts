@@ -226,7 +226,14 @@ describe('Strata in the existing Models console', () => {
     })
     const { token } = await mintKey(router)
     const html = adminUiHtml('https://router.test', { view: 'dashboard', phase: 'complete', customDomain: 'router.test', recovery: false })
-    const harness = adminUiHarness(html, (path, init) => router(new Request(new URL(path, 'https://router.test'), init)), { sessionToken: 'admin-secret', hostname: 'router.test' })
+    let failure: { error: string; requestId: string } | undefined
+    const harness = adminUiHarness(html, async (path, init) => {
+      const response = await router(new Request(new URL(path, 'https://router.test'), init))
+      if (path === '/admin/profiles/add' && response.status === 502) {
+        failure = await response.clone().json() as { error: string; requestId: string }
+      }
+      return response
+    }, { sessionToken: 'admin-secret', hostname: 'router.test' })
     harness.run()
     await harness.flush(10)
 
@@ -242,18 +249,37 @@ describe('Strata in the existing Models console', () => {
     ref.value = modelRef
     await harness.change(ref)
     expect.soft(harness.byId('model-add-revision-field').hidden).toBe(false)
+    const revisionInput = harness.byId('model-add-revision')
+    const output = harness.byId('model-add-output')
     await harness.clickAction('model-add')
-    expect.soft(harness.byId('model-add-output').textContent).toMatch(/Hugging Face.*commit SHA.*request/i)
+    expect.soft(failure).toMatchObject({ error: 'strata_revision_unavailable', requestId: expect.stringMatching(/\S/) })
+    expect.soft(output.textContent).toMatch(/Hugging Face.*commit SHA/i)
+    expect.soft(output.textContent).toContain(`(request ${failure?.requestId})`)
 
-    harness.byId('model-add-revision').value = revision
+    revisionInput.value = 'ReleaseCandidate'
+    await harness.clickAction('model-add')
+    expect.soft(revisionInput.value).toBe('ReleaseCandidate')
+
+    revisionInput.value = revision
+    ref.value = 'example/Other-Qwen4-GGUF:IQ4_XS'
+    await harness.change(ref)
+    expect.soft(revisionInput.value).toBe('')
+    await harness.clickAction('model-add')
+    expect.soft(output.textContent).toMatch(/Hugging Face.*commit SHA/i)
+
+    ref.value = modelRef
+    await harness.change(ref)
+    revisionInput.value = revision.toUpperCase()
+    await harness.change(ref)
     await harness.clickAction('model-add')
     expect.soft(harness.byId('model-add-output').textContent).toBe('Model added.')
     const listed = await router(new Request('https://router.test/api/v1/models', { headers: bearer(token) }))
     expect(listed.status).toBe(200)
     const { models } = await listed.json() as { models: Array<{ modelRef: string }> }
     expect(models.find((model) => model.modelRef === modelRef)).toMatchObject({
-      runtime: 'strata', active: false, strata: { revision, resolvedRevision: revision }
+      runtime: 'strata', active: false, strata: { revision: revision.toUpperCase(), resolvedRevision: revision }
     })
+    expect(models.some((model) => model.modelRef === 'example/Other-Qwen4-GGUF:IQ4_XS')).toBe(false)
   })
 
   it('REQ-RUN-026: adds and edits Strata through the existing console with defaults and resets visible in the API', async () => {

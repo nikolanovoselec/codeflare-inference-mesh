@@ -443,6 +443,7 @@ export const CLIENT_ACTIONS = `\
       const payload = { modelRef: ref, mode: mode, runtime: runtime };
       if (name) payload.name = name;
       if (runtime === 'strata' && ref.includes('/')) {
+        applyModelAddContext();
         const revision = readInput('model-add-revision');
         if (revision) payload.strata = { revision };
       }

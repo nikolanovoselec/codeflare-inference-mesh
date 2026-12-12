@@ -355,8 +355,9 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
       expect((await config(model.id, { strata: { revision } })).status).toBe(200)
       expect((await list()).find((entry) => entry.id === model.id)).toMatchObject({ strata: { resolvedRevision: 'a'.repeat(40) } })
     }
-    expect((await config(model.id, { strata: { revision: 'v1.3' } })).status).toBe(200)
-    expect((await list()).find((entry) => entry.id === model.id)).toMatchObject({ strata: { revision: 'v1.3', resolvedRevision: 'b'.repeat(40) } })
+    expect((await config(model.id, { strata: { revision: 'Release/V1.3' } })).status).toBe(200)
+    expect(hubRequests.at(-1)).toBe('https://huggingface.co/api/models/owner/Qwen4-35B-A3B-GGUF/revision/Release%2FV1.3')
+    expect((await list()).find((entry) => entry.id === model.id)).toMatchObject({ strata: { revision: 'Release/V1.3', resolvedRevision: 'b'.repeat(40) } })
   })
 
   it('REQ-RUN-026: a delayed custom add cannot replace the first committed profile', async () => {
