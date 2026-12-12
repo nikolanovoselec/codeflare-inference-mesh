@@ -113,10 +113,15 @@ class FakeD1Statement {
 
   async beforeBatch(): Promise<void> {
     if (this.query.startsWith('UPDATE nodes')) await this.waitForWrite('beforeNodeWrite')
+    if (this.query.startsWith('INSERT INTO router_config') && String(this.values[0]).startsWith('mesh_state:')) {
+      await this.waitForWrite('beforeMeshWrite')
+    }
   }
 
   execute<T>(): D1Result<T> {
-    return { ...ok(), results: this.db.sql.prepare(this.query).all(...this.values as SQLInputValue[]) as T[] } as D1Result<T>
+    const results = this.db.sql.prepare(this.query).all(...this.values as SQLInputValue[]) as T[]
+    const changes = this.query.startsWith('SELECT') ? 0 : Number(this.db.sql.prepare('SELECT changes() AS count').get()?.count)
+    return { ...ok(changes), results } as D1Result<T>
   }
 
   async first<T = unknown>(): Promise<T | null> {
@@ -524,6 +529,78 @@ describe('D1 store behavioral contracts', () => {
       expect(events.filter(({ type }) => type === 'mesh_state_cleared')).toHaveLength(mode === 'expires seed' ? 1 : 0)
     })
 
+    it('REQ-OBS-006 election prunes a departed seed without auditing a reset when an invite survives', async () => {
+      const { store, heartbeat } = await setup()
+      const profile = DEFAULT_MODEL_PROFILES[0]!
+      await store.setProfile(profile)
+      await store.upsertNode(nodeFixture({ id: 'node-b' }))
+      const survivor = { nodeId: 'node-b', token: 'surviving-invite', updatedAt: at }
+      const state = { rotation: 7, meshId: 'runtime-mesh', seedNodeId: 'departed-seed', seedElectedAt: at,
+        tokens: [survivor, { nodeId: 'departed-seed', token: 'departed-invite', updatedAt: at }] }
+      await writeMesh(store, state)
+      expect(await electSeedIfAbsent(store, meshEnv, profile.id, 'node-a', at)).toEqual({ rotation: 7, seedNodeId: null })
+      expect(await readMesh(store)).toEqual({ ...state, seedNodeId: null, seedElectedAt: null, tokens: [survivor] })
+      expect(await (await heartbeat({ meshId: undefined, meshToken: undefined })).json()).toMatchObject({
+        meshBootstrap: { action: 'join', rotation: 7, meshId: 'runtime-mesh', joinTokens: [survivor.token] }
+      })
+      const events = await store.listAudit(20)
+      expect(events.filter(({ type }) => type === 'mesh_token_removed')).toEqual([
+        expect.objectContaining({ target: 'departed-seed', detail: { profileId: profile.id, nodeId: 'departed-seed', meshId: 'runtime-mesh', rotation: 7 } })
+      ])
+      expect(events.filter(({ type }) => type === 'mesh_state_cleared')).toEqual([])
+    })
+
+    const electionCases = [['elects seed', 'node-a', 'node-a'], ['sweeps only', 'missing-node', null]] as const
+
+    it.each(electionCases)('REQ-OBS-006 rolls back the election prune and its audit on insert failure (%s)', async (_mode, candidate, seedNodeId) => {
+      const { db, store } = await setup()
+      const profile = DEFAULT_MODEL_PROFILES[0]!
+      await store.setProfile(profile)
+      await store.upsertNode(nodeFixture({ id: 'node-b' }))
+      const state = { rotation: 7, meshId: 'expired-mesh', seedNodeId: 'node-b', seedElectedAt: at - 61_000,
+        tokens: [{ nodeId: 'departed-peer', token: 'departed-invite', updatedAt: at }] }
+      await writeMesh(store, state)
+      const before = await store.getConfig<EncryptedEnvelope>(meshConfigKey)
+      db.sql.exec(`CREATE TRIGGER reject_mesh_clear BEFORE INSERT ON audit_events WHEN NEW.type = 'mesh_state_cleared'
+        BEGIN SELECT RAISE(ABORT, 'injected mesh clear audit failure'); END`)
+      const elect = () => electSeedIfAbsent(store, meshEnv, profile.id, candidate, at)
+      await expect(elect()).rejects.toThrow('injected mesh clear audit failure')
+      expect(await store.getConfig<EncryptedEnvelope>(meshConfigKey)).toEqual(before)
+      const pruneAudits = async () => (await store.listAudit(20))
+        .filter(({ type }) => type === 'mesh_token_removed' || type === 'mesh_state_cleared')
+      expect(await pruneAudits()).toEqual([])
+      db.sql.exec('DROP TRIGGER reject_mesh_clear')
+      expect(await elect()).toEqual({ seedNodeId, rotation: 7 })
+      expect(await readMesh(store)).toMatchObject({ seedNodeId, rotation: 7, meshId: null, tokens: [] })
+      await elect()
+      const audits = await pruneAudits()
+      expect(audits).toHaveLength(2)
+      expect(audits).toEqual(expect.arrayContaining([
+        expect.objectContaining({ type: 'mesh_token_removed', target: 'departed-peer' }),
+        expect.objectContaining({ type: 'mesh_state_cleared', target: profile.id })
+      ]))
+    })
+
+    it.each(electionCases)('REQ-OBS-006 a lost election comparison emits no prune audit (%s)', async (_mode, candidate) => {
+      const { db, store } = await setup()
+      const profile = DEFAULT_MODEL_PROFILES[0]!
+      await store.setProfile(profile)
+      await writeMesh(store, { rotation: 7, meshId: 'old-mesh', seedNodeId: 'departed-seed', seedElectedAt: at,
+        tokens: [{ nodeId: 'departed-peer', token: 'departed-invite', updatedAt: at }] })
+      const winner = { rotation: 8, meshId: null, seedNodeId: null, seedElectedAt: null, tokens: [] }
+      const boundary = db.pauseNextMeshWrite()
+      const pending = electSeedIfAbsent(store, meshEnv, profile.id, candidate, at)
+      await Promise.race([boundary.pending, pending.then(() => { throw new Error('Election completed before attempting the write') })])
+      try {
+        await writeMesh(store, winner)
+      } finally {
+        boundary.release()
+      }
+      await pending
+      expect(await readMesh(store)).toEqual(winner)
+      expect(await store.listAudit(20)).toEqual([])
+    })
+
     it('REQ-SEC-006 a revoked legacy credential cannot publish at the encrypted write boundary', async () => {
       const { store, heartbeat, overlap, meshTokenCount } = await setup()
       await store.upsertNode(nodeFixture())
@@ -537,20 +614,34 @@ describe('D1 store behavioral contracts', () => {
       expect(await meshTokenCount()).toBe(0)
     })
 
-    it('REQ-SEC-006 final legacy authorization requires the exact authenticated credential', async () => {
-      const { db, store, heartbeat } = await setup()
+    it.each(['replaced', 'expired'] as const)('REQ-NODE-002 REQ-ADM-032 a legacy credential cannot change the heartbeat report or acknowledge reload once %s', async (retirement) => {
+      const { db, store, heartbeat, operator, nonceFrom, advanceClock } = await setup()
       await store.upsertNode(nodeFixture())
-      const credential = await createTokenRecord('node', 'node-secret', 1, 'node-a')
+      const nonce = await nonceFrom(operator('reload'))
+      const before = await store.getNode('node-a')
+      const credential = await createTokenRecord('node', 'node-secret', at, 'node-a', at + 2)
       await store.putToken(credential)
+      advanceClock()
       db.afterTokenRead = async () => {
         delete db.afterTokenRead
-        await store.revokeToken('node', credential.id, at)
-        await store.putToken(await createTokenRecord('node', 'node-secret', 2, 'node-a'))
+        if (retirement === 'replaced') {
+          await store.revokeToken('node', credential.id, at + 1)
+          await store.putToken(await createTokenRecord('node', 'node-secret', at + 1, 'node-a'))
+        } else {
+          advanceClock()
+        }
       }
-      const result = await heartbeat({ runtime: 'strata' })
+      const report = { runtime: 'strata', meshIp: '100.64.1.11', status: 'draining', capacity: 4,
+        metrics: { runtimeState: 'starting', activeRequests: 1, apiReady: false }, reloadNonce: nonce }
+      const result = await heartbeat(report)
       expect(result.status).toBe(401)
       expect(await result.json()).toEqual({ error: 'unauthorized' })
-      expect((await heartbeat({ runtime: 'strata' })).status).toBe(200)
+      expect(await store.getNode('node-a')).toEqual(before)
+      if (retirement === 'expired') await store.putToken(await createTokenRecord('node', 'node-secret', at + 2, 'node-a'))
+      expect((await heartbeat(report)).status).toBe(200)
+      expect(await store.getNode('node-a')).toMatchObject({ runtime: 'strata', meshIp: report.meshIp,
+        status: report.status, capacity: report.capacity, metrics: report.metrics, reloadNonce: '',
+        lastSeenAt: at + (retirement === 'expired' ? 2 : 1) })
     })
 
     it.each(['assignment', 'console deactivation', 'API deactivation'] as const)('REQ-ADM-023 REQ-ADM-030 commits %s audit before failed cleanup and retries the exact departure', async (action) => {
@@ -576,6 +667,31 @@ describe('D1 store behavioral contracts', () => {
       expect(audit).toEqual([expect.objectContaining({ at, target: 'node-a', detail: action === 'assignment' ? { from: 'default', to: 'development' } : {} })])
       expect((await restarted.listAudit(20)).filter((event) => event.type === type)).toEqual(audit)
       if (action !== 'assignment') expect((await operator('activate')).status).toBe(200)
+    })
+
+    it.each(['assignment', 'deactivation'] as const)('REQ-ADM-023 REQ-ADM-030 retries %s cleanup after the mesh key returns', async (action) => {
+      const { db, store } = await setup()
+      await addDevelopment(store)
+      await installLegacyMesh(store)
+      const before = await readMesh(store)
+      const { router: withoutKey } = routerFixture({ store, now: () => at, requestId: () => crypto.randomUUID() })
+      const path = action === 'assignment' ? 'config' : 'deactivate'
+      const apply = (router: typeof withoutKey) => router(new Request(`https://router.test/admin/nodes/node-a/${path}`, {
+        method: 'POST', headers: { ...bearer('admin-secret'), 'content-type': 'application/json' },
+        ...(action === 'assignment' ? { body: JSON.stringify({ meshId: 'development' }) } : {})
+      }))
+      const first = await apply(withoutKey)
+      expect(first.status).toBe(200)
+      expect(await first.json()).toMatchObject(action === 'assignment' ? { ok: true, meshId: 'development' } : { ok: true, deactivated: true })
+      expect(await readMesh(store)).toEqual(before)
+      const type = action === 'assignment' ? 'node_mesh_assigned' : 'node_deactivated'
+      const audit = (await store.listAudit(20)).filter((event) => event.type === type)
+      expect(audit).toEqual([expect.objectContaining({ at, target: 'node-a' })])
+      const restarted = new D1Store(db as unknown as D1Database, () => at + 1)
+      const retry = routerFixture({ store: restarted, now: () => at + 1, requestId: () => crypto.randomUUID(), env: meshEnv }).router
+      expect((await apply(retry)).status).toBe(200)
+      expect(await readMesh(restarted)).toMatchObject({ seedNodeId: null, meshId: null, tokens: [] })
+      expect((await restarted.listAudit(20)).filter((event) => event.type === type)).toEqual(audit)
     })
 
     it('REQ-ADM-030 REQ-NODE-011 a late heartbeat cannot overwrite another node’s invite withdrawal', async () => {

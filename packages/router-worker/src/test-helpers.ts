@@ -14,6 +14,8 @@ export class MemoryStore implements Store {
   private readonly meshDepartures = new Map<string, Map<string, PendingMeshDeparture>>()
   readonly directSessions = new Map<string, DirectSessionRecord>()
 
+  constructor(private readonly now: () => number = Date.now) {}
+
   async seedDefaultProfiles(profiles: readonly ModelProfile[]): Promise<void> {
     if (this.config.get(DEFAULT_PROFILES_SEEDED_KEY)) return
     const existingProfiles = [...this.profiles.values()].map(({ profile }) => profile)
@@ -153,10 +155,11 @@ export class MemoryStore implements Store {
     }
   }
 
-  async updateNodeHeartbeat(update: NodeHeartbeatUpdate, verifier: string | undefined): Promise<NodeRecord | undefined> {
+  async updateNodeHeartbeat(update: NodeHeartbeatUpdate, verifier: string | undefined, legacy?: LegacyNodeCredential): Promise<NodeRecord | undefined> {
     const { id, displayName, metrics, reloadNonceEcho, ...fields } = update
     const existing = this.nodes.get(id)
-    if (!existing || existing.status === 'revoked' || existing.nodeTokenVerifier !== verifier) return undefined
+    if (!existing || existing.status === 'revoked' || existing.nodeTokenVerifier !== verifier ||
+      (legacy && !this.legacyCredentialCurrent(legacy, id, this.now()))) return undefined
     const { metrics: priorMetrics, ...prior } = existing
     const report = metrics ?? (update.runtime === 'strata' || existing.runtime === 'strata' ? undefined : priorMetrics)
     const next = { ...prior, ...fields, displayName: existing.displayName || displayName,
@@ -207,7 +210,7 @@ export class MemoryStore implements Store {
     return kind ? this.tokens.filter((token) => token.kind === kind) : [...this.tokens]
   }
 
-  async putMeshStateIfCurrent(profileId: string, value: EncryptedEnvelope, expected: EncryptedEnvelope | undefined, reporter?: MeshStateReporter): Promise<boolean> {
+  async putMeshStateIfCurrent(profileId: string, value: EncryptedEnvelope, expected: EncryptedEnvelope | undefined, reporter?: MeshStateReporter, pruneAudit: readonly AuditEvent[] = []): Promise<boolean> {
     const key = `mesh_state:${profileId}`
     if (JSON.stringify(this.config.get(key)) !== JSON.stringify(expected)) return false
     if (reporter) {
@@ -217,6 +220,7 @@ export class MemoryStore implements Store {
         node.lastSeenAt !== reporter.lastSeenAt || node.nodeTokenVerifier !== reporter.nodeTokenVerifier ||
         node[membershipGeneration] !== reporter[membershipGeneration] || nodeMeshId(node) !== reporter.meshId || !node.activeProfileIds.includes(profileId)) return false
     }
+    this.audit.push(...pruneAudit)
     this.config.set(key, value)
     return true
   }

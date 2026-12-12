@@ -125,6 +125,8 @@ Admin status carries one mesh health entry per MeshLLM profile so operators can 
 
 Audit history records setup completion, provider route provisioning, setup-token creation and claim, admin recovery reset, node unregister, node revoke, and profile switch actions. A failed Gateway sync appends its own `gateway_sync_failed` event carrying the raw Cloudflare rejection reason, distinct from the generic `router_error` catch-all. Mesh lifecycle and rollout actions append `mesh_state_stored`, `mesh_token_rotated`, `mesh_token_removed`, `mesh_state_cleared`, `profile_activated`, and `agent_version_selected` events. Mesh registry and membership changes append `mesh_created` (name and alias), `mesh_deleted` (the orphaned gateway `routeName`), `node_mesh_assigned`, and `model_mesh_assigned` (both with `{from, to}` group ids) events; duplicating a model appends `model_duplicated` targeting the copy with `{from}` naming the source. Audit payloads carry node and mesh identifiers and redact token material and credential values. ([REQ-OBS-006](../../sdd/spec/observability.md)) ([REQ-ADM-019](../../sdd/spec/setup-admin.md#req-adm-019-console-error-affordances)) ([REQ-SEC-002](../../sdd/spec/security.md))
 
+In election audit, `mesh_token_removed` identifies a removed invite. `mesh_state_cleared` records an actual mesh reset, not the loss of a seed designation while eligible peer invites remain. ([REQ-OBS-006](../../sdd/spec/observability.md#req-obs-006-audit-history))
+
 ## Failure states
 
 | Failure | Expected state change | REQs |

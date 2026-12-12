@@ -376,11 +376,11 @@ POST /admin/nodes/{nodeId}/config
 
 **Implements:** [REQ-ADM-023](../../sdd/spec/setup-admin.md#req-adm-023-per-node-settings), [REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership)
 
-**Notes:** A mesh change drops the node's invite tokens from its old mesh's profiles and appends a `node_mesh_assigned` audit event with `{ "from": string, "to": string }`; the node picks up its new mesh's profiles on its next heartbeat. ([REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership))
+**Notes:** A mesh change records `node_mesh_assigned` with `{ "from": string, "to": string }` and withdraws the departed membership. The node receives its new mesh’s profiles on its next heartbeat. See [retrying departure cleanup](api-reference.md#retrying-departure-cleanup). ([REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership))
 
 ### POST /admin/nodes/:nodeId/deactivate
 
-Deactivates a node from the node detail drawer: it stays enrolled and keeps heartbeating, but its runtime invite is withdrawn and it is excluded from inference selection. Reversible with `activate`; unlike `revoke` it takes no destructive confirm because it is fully reversible.
+Deactivates a node from the node detail drawer: it stays enrolled and keeps heartbeating, but its membership is withdrawn and it is excluded from inference selection. Reversible with `activate`; unlike `revoke` it takes no destructive confirm because it is fully reversible.
 
 ```http
 POST /admin/nodes/{nodeId}/deactivate
@@ -403,6 +403,8 @@ POST /admin/nodes/{nodeId}/deactivate
 | `404` | No node with that id exists, or the node is revoked. | `{ "error": "unknown_node", "requestId": string }` |
 
 **Implements:** [REQ-ADM-030](../../sdd/spec/setup-admin.md#req-adm-030-node-deactivation-and-activation), [REQ-NODE-011](../../sdd/spec/node-agent.md#req-node-011-deactivated-nodes-run-no-model)
+
+**Notes:** A cleanup failure does not roll back deactivation. See [retrying departure cleanup](api-reference.md#retrying-departure-cleanup).
 
 ### POST /admin/nodes/:nodeId/activate
 

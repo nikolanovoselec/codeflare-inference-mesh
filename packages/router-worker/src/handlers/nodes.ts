@@ -159,7 +159,7 @@ async function changeNodeDeactivation(deps: RouterDeps, nodeId: string, deactiva
 // membership. CAS and the departed generation make competing retries harmless.
 async function finishMeshDepartures(deps: RouterDeps, nodeId: string, now: number): Promise<void> {
   for (const departure of await deps.store.listMeshDepartures(nodeId)) {
-    await removeNodeMeshTokens(deps.store, deps.env, nodeId, now, departure)
+    if (!await removeNodeMeshTokens(deps.store, deps.env, nodeId, now, departure)) return
     await deps.store.completeMeshDeparture(nodeId, departure.id)
   }
 }

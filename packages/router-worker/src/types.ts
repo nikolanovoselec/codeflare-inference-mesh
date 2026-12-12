@@ -482,8 +482,8 @@ export interface Store {
   completeMeshDeparture(nodeId: string, id: string): Promise<void>
   /** One snapshot for final directive authorization; no secrets are decrypted here. */
   readNodeDirectives(nodeId: string, now: number, legacy?: LegacyNodeCredential, bootstrap?: MeshBootstrapFence): Promise<NodeDirectiveSnapshot>
-  /** Agent writes must still match the verifier observed during authentication. */
-  updateNodeHeartbeat(update: NodeHeartbeatUpdate, verifier: string | undefined): Promise<NodeRecord | undefined>
+  /** Check the node verifier and any exact legacy credential used at authentication. */
+  updateNodeHeartbeat(update: NodeHeartbeatUpdate, verifier: string | undefined, legacy?: LegacyNodeCredential): Promise<NodeRecord | undefined>
   unregisterNode(nodeId: string, now: number, verifier: string | undefined): Promise<boolean>
   getDirectSession(affinityKey: string): Promise<DirectSessionRecord | undefined>
   putDirectSession(session: DirectSessionRecord): Promise<void>
@@ -493,8 +493,8 @@ export interface Store {
   putToken(token: TokenRecord): Promise<void>
   revokeToken(kind: CredentialKind, id: string, now: number): Promise<void>
   listTokens(kind?: CredentialKind): Promise<readonly TokenRecord[]>
-  /** Compare the encrypted snapshot and, for node-driven writes, check live eligibility at commit. */
-  putMeshStateIfCurrent(profileId: string, value: EncryptedEnvelope, expected: EncryptedEnvelope | undefined, reporter?: MeshStateReporter): Promise<boolean>
+  /** Compare the snapshot and any reporter's eligibility, committing prune audits only with the winning write. */
+  putMeshStateIfCurrent(profileId: string, value: EncryptedEnvelope, expected: EncryptedEnvelope | undefined, reporter?: MeshStateReporter, pruneAudit?: readonly AuditEvent[]): Promise<boolean>
   putConfig(key: string, value: unknown): Promise<void>
   getConfig<T>(key: string): Promise<T | undefined>
   appendAudit(event: AuditEvent): Promise<void>

@@ -96,7 +96,7 @@ export async function handleNodeHeartbeat(request: Request, deps: RouterDeps, re
     ...(body.agentVersion !== undefined ? { agentVersion: body.agentVersion } : {}),
     ...(body.metrics !== undefined ? { metrics: body.metrics } : {}),
     ...(body.reloadNonce !== undefined ? { reloadNonceEcho: body.reloadNonce } : {})
-  }, node.nodeTokenVerifier)
+  }, node.nodeTokenVerifier, legacyCredential)
   if (!next) return rejectedNodeWrite(deps.store, body.nodeId, requestId)
   // The heartbeat may still update the lease and telemetry if an operator moved
   // the node during authentication. It must not publish that pre-transition report.

@@ -307,9 +307,10 @@ export class D1Store implements Store {
     }
   }
 
-  async updateNodeHeartbeat(update: NodeHeartbeatUpdate, verifier: string | undefined): Promise<NodeRecord | undefined> {
+  async updateNodeHeartbeat(update: NodeHeartbeatUpdate, verifier: string | undefined, legacy?: LegacyNodeCredential): Promise<NodeRecord | undefined> {
     const { id, displayName, metrics, reloadNonceEcho, ...fields } = update
     const metricsJson = metrics === undefined ? null : JSON.stringify(metrics)
+    const now = this.now()
     // Use the row at commit time, not the snapshot read for auth. Metrics replace
     // the whole report; only legacy-to-legacy heartbeats can omit and retain it.
     const row = await this.db.prepare(`UPDATE nodes SET node_json = json_patch(
@@ -322,9 +323,11 @@ export class D1Store implements Store {
         ))
       ), status = ?, mesh_ip = ?, inference_port = ?, capacity = ?, last_seen_at = ?, updated_at = ?
       WHERE id = ? AND status <> 'revoked' AND json_extract(node_json, '$.nodeTokenVerifier') IS ?
+        ${legacy ? `AND ${LEGACY_NODE_CREDENTIAL_CURRENT}` : ''}
       RETURNING node_json, in_flight`)
       .bind(metricsJson, metricsJson, update.runtime, JSON.stringify(fields), displayName, reloadNonceEcho || null,
-        update.status, update.meshIp, update.inferencePort, update.capacity, update.lastSeenAt, this.now(), id, verifier ?? null)
+        update.status, update.meshIp, update.inferencePort, update.capacity, update.lastSeenAt, now, id, verifier ?? null,
+        ...(legacy ? legacyCredentialBindings(legacy, id, now) : []))
       .first<NodeRow>()
     return row ? nodeFromRow(row) : undefined
   }
@@ -386,7 +389,7 @@ export class D1Store implements Store {
     return (rows.results ?? []).map(tokenFromRow)
   }
 
-  async putMeshStateIfCurrent(profileId: string, value: EncryptedEnvelope, expected: EncryptedEnvelope | undefined, reporter?: MeshStateReporter): Promise<boolean> {
+  async putMeshStateIfCurrent(profileId: string, value: EncryptedEnvelope, expected: EncryptedEnvelope | undefined, reporter?: MeshStateReporter, pruneAudit: readonly AuditEvent[] = []): Promise<boolean> {
     const key = `mesh_state:${profileId}`
     const now = this.now()
     const eligibility = reporter ? `AND EXISTS (SELECT 1 FROM nodes
@@ -400,14 +403,21 @@ export class D1Store implements Store {
         ${reporter.legacyCredential ? `AND ${LEGACY_NODE_CREDENTIAL_CURRENT}` : ''})` : ''
     // Encryption can yield between reading and writing. Compare its original envelope and
     // the reporting node in the same statement that publishes the replacement.
-    const result = await this.db.prepare(`INSERT INTO router_config (key, value_json, updated_at)
+    const write = this.db.prepare(`INSERT INTO router_config (key, value_json, updated_at)
       SELECT ?, ?, ? WHERE (SELECT value_json FROM router_config WHERE key = ?) IS ? ${eligibility}
       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`)
       .bind(key, JSON.stringify(value), now, key, expected === undefined ? null : JSON.stringify(expected),
         ...(reporter ? [reporter.id, reporter.lastSeenAt, reporter.nodeTokenVerifier ?? null, reporter[membershipGeneration] ?? null, reporter.meshId, profileId] : []),
         ...(reporter?.legacyCredential ? legacyCredentialBindings(reporter.legacyCredential, reporter.id, now) : []))
-      .run()
-    return result.meta.changes === 1
+    if (!pruneAudit.length) return (await write.run()).meta.changes === 1
+    // changes() refers to the immediately preceding CAS in the same D1 batch.
+    // Insert all prune records together so any failure rolls back the state too.
+    const audit = this.db.prepare(`INSERT INTO audit_events (id, event_json, type, at, actor, target)
+      SELECT json_extract(value, '$.id'), value, json_extract(value, '$.type'),
+        json_extract(value, '$.at'), json_extract(value, '$.actor'), json_extract(value, '$.target')
+      FROM json_each(?) WHERE changes() = 1`).bind(JSON.stringify(pruneAudit))
+    const [result] = await this.db.batch([write, audit])
+    return result?.meta.changes === 1
   }
 
   async putConfig(key: string, value: unknown): Promise<void> {

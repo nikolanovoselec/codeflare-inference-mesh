@@ -168,7 +168,7 @@ A `reloadNonce` echo acknowledges acceptance, not runtime readiness. Responses t
 
 #### `meshBootstrap` envelope
 
-Computed per node as `{ "action": "create" | "join" | "wait", "rotation": number, "meshId"?: string, "joinTokens"?: string[] }`:
+When a bootstrap decision is still current and authorized at response time, the router returns `{ "action": "create" | "join" | "wait", "rotation": number, "meshId"?: string, "joinTokens"?: string[] }`. A stale or unauthorized decision is omitted, not converted to `wait`:
 
 - The elected seed receives `create`. An eligible node’s sole self-token does not block election when there is no live seed.
 - An authorized non-seed heartbeat receives `join` only when there is an eligible peer invite. It never receives its own invite as a join target.
@@ -662,7 +662,7 @@ POST /api/v1/nodes/{id}/reconfigure
 
 **Origin check:** n/a (automation-key bearer path; Access-backed mutation guard does not apply).
 
-**Request body:** `{ "displayName"?: string, "maxVramGbOverride"?: number | null, "meshId"?: string }` — a non-blank `displayName` renames the node; a number `≥ 0` caps this node (0 = uncapped on this node); `null` clears the override so the node follows the model's global budget; `meshId` must name an existing mesh and moves the node to that machine group. A mesh change drops the node's invite tokens from its old mesh's profiles and appends a `node_mesh_assigned` audit event with `{ "from": string, "to": string }`.
+**Request body:** `{ "displayName"?: string, "maxVramGbOverride"?: number | null, "meshId"?: string }` — a non-blank `displayName` renames the node; a number `≥ 0` caps this node (0 = uncapped on this node); `null` clears the override so the node follows the model's global budget; `meshId` must name an existing mesh and moves the node to that machine group. A mesh change records `node_mesh_assigned` with `{ "from": string, "to": string }` and withdraws the departed membership. See [retrying departure cleanup](#retrying-departure-cleanup).
 
 **Response**
 
@@ -677,7 +677,7 @@ POST /api/v1/nodes/{id}/reconfigure
 
 ### POST /api/v1/nodes/{id}/deactivate
 
-Deactivates a node: it stays enrolled and keeps heartbeating, but its runtime invite is withdrawn and it is excluded from inference selection. Reversible with `activate`. Requires an automation key.
+Deactivates a node: it stays enrolled and keeps heartbeating, but its membership is withdrawn and it is excluded from inference selection. Reversible with `activate`. Requires an automation key.
 
 ```http
 POST /api/v1/nodes/{id}/deactivate
@@ -698,6 +698,10 @@ POST /api/v1/nodes/{id}/deactivate
 | `404` | No node with that id exists, or the node is revoked. | `unknown_node` error body. |
 
 **Implements:** [REQ-ADM-030](../../sdd/spec/setup-admin.md#req-adm-030-node-deactivation-and-activation), [REQ-NODE-011](../../sdd/spec/node-agent.md#req-node-011-deactivated-nodes-run-no-model)
+
+#### Retrying departure cleanup
+
+Reassignment and deactivation commit the change and its audit before cleaning up stored invites. A cleanup error does not roll back either. If the mesh encryption key is unavailable, the request can succeed while cleanup remains pending. After resolving the issue, repeat the same authorized request if you still intend the requested state. A retry in that state resumes cleanup without repeating the transition or removing newer invites or seeds. ([REQ-ADM-023](../../sdd/spec/setup-admin.md#req-adm-023-per-node-settings), [REQ-ADM-030](../../sdd/spec/setup-admin.md#req-adm-030-node-deactivation-and-activation))
 
 ### POST /api/v1/nodes/{id}/activate
 
