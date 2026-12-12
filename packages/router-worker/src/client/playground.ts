@@ -204,6 +204,22 @@ export const CLIENT_PLAYGROUND = `\
       row.setAttribute('data-serving', String(serving));
       detail.textContent = 'Alias: ' + (callName(profile) || '—') + ' · ' + serving + ' machine' + (serving === 1 ? '' : 's') + ' serving' + (ready && ready.failed ? ' · ' + ready.failed + ' failed' : '');
       body.append(nameRow, detail);
+      if (profile.active && profile.runtime === 'strata') {
+        const failed = allStatusNodes().find((node) => {
+          const metrics = node.metrics || {};
+          return node.status === 'online' && !node.deactivated && node.runtime === 'strata'
+            && (node.meshId || 'default') === (profile.meshId || 'default')
+            && Array.isArray(node.activeProfileIds) && node.activeProfileIds.includes(profile.id)
+            && (metrics.runtimeState === 'failed' || metrics.runtimeState === 'dependency-missing')
+            && typeof metrics.lastError === 'string' && metrics.lastError.trim() !== '';
+        });
+        if (failed) {
+          const blocker = document.createElement('div');
+          blocker.className = 'mesh-card-note';
+          blocker.textContent = nodeDisplayName(failed) + ': ' + failed.metrics.lastError;
+          body.appendChild(blocker);
+        }
+      }
       row.appendChild(body);
       const toggle = document.createElement('button');
       toggle.type = 'button';

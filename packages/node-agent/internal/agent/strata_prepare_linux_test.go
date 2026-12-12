@@ -384,6 +384,37 @@ func TestREQNODE018StrataPreparedCacheRejectsChangedInputBindings(t *testing.T) 
 	}
 }
 
+func TestREQNODE018StrataSetupFailureReportsActionableDetail(t *testing.T) {
+	const ref = "qwen4-35b-a3b:UD-IQ4_XS"
+	profile := strataProfileFixture(t, ref, `{"modelRef":"qwen4-35b-a3b:UD-IQ4_XS"}`)
+	model, err := validateStrataProfile(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	python := filepath.Join(root, "python", "bin", "python3.12")
+	if err := os.MkdirAll(filepath.Dir(python), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, output, want string }{
+		{"structured setup failure", `printf '%s\n' '{"event":"error","message":"The model cache is full"}'`, "The model cache is full"},
+		{"no structured error", `printf '%s\n' 'local-only setup output' >&2`, "Check the node agent service log"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(python, []byte("#!/bin/sh\n"+tc.output+"\nexit 7\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			out, err := prepareStrataModel(ctx, profile, model, root, filepath.Join(root, "strata"), root, root, root, nil, nil)
+			if len(out) != 0 || err == nil || !strings.Contains(err.Error(), "exit status 7") ||
+				!strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "local-only setup output") {
+				t.Fatalf("expected setup failure guidance without raw stderr; config=%q err=%v", out, err)
+			}
+		})
+	}
+}
+
 func TestREQNODE018StrataSetupRequiresPreparedMTPRuntime(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

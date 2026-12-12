@@ -52,7 +52,10 @@ func provisionStrataAt(ctx context.Context,state,service string,serviceParentUID
  result.root=root
 
  var plan strataHubPlan
- if m.repo!="" {plan,err=loadStrataHubPlan(ctx,root,m,p);if err!=nil{return result,err}}
+ if m.repo!="" {
+  plan,err=loadStrataHubPlan(ctx,root,m,p)
+  if err!=nil{return result,fmt.Errorf("Strata model selection: %w",err)}
+ }
  // Preserve existing prepared caches for the exact built-in engine bytes.
  // Other engines are keyed by digest, not by a possibly reused version label.
  engineIdentity:=enginePin.sha256
@@ -73,14 +76,14 @@ func provisionStrataAt(ctx context.Context,state,service string,serviceParentUID
  files:=map[string]string{}
  for _,role:=range []string{"shard1","shard2","projector","mtpFile"} {
   if f,ok:=plan.Files[role];ok {
-   local,e:=fetchStrataHubFile(ctx,root,m.repo,plan.Revision,f);if e!=nil{return result,e}
+   local,e:=fetchStrataHubFile(ctx,root,m.repo,plan.Revision,f);if e!=nil{return result,fmt.Errorf("Strata model download: %w",e)}
    files[role]=local
   }
  }
  reuse, err := reuseStrataPreparation(ctx, p, prepared, root, data)
  if err != nil {return result, err}
  if reuse {result.prepared=prepared;return result,nil}
- sourceCfg,err:=prepareStrataModel(ctx,p,m,controlDir,result.control,root,data,install,result.env,files);if err!=nil{return result,err}
+ sourceCfg,err:=prepareStrataModel(ctx,p,m,controlDir,result.control,root,data,install,result.env,files);if err!=nil{return result,fmt.Errorf("Strata model setup: %w",err)}
  var cfg map[string]any
  if err:=json.Unmarshal(sourceCfg,&cfg);err!=nil{return result,err}
  rendered,err:=renderStrataConfig(p,cfg,root)
@@ -204,7 +207,10 @@ func prepareStrataModel(ctx context.Context,p ModelProfile,m strataModel,control
   if event.Event=="done" && event.ExitCode!=nil && *event.ExitCode==0{config=event.RunConfig}
  }
  scanErr:=scanner.Err();_ = r.Close()
- if err:=<-run;err!=nil{return nil,fmt.Errorf("Strata setup for %s: %w (%s)",m.build,err,diagnostic)}
+ if err:=<-run;err!=nil{
+  if diagnostic==""{return nil,fmt.Errorf("build %s: %w. Check the node agent service log for setup output",m.build,err)}
+  return nil,fmt.Errorf("build %s: %w (%s)",m.build,err,diagnostic)
+ }
  if scanErr!=nil{return nil,scanErr}
  config,err:=ownedStrataPath(config,install);if err!=nil{return nil,fmt.Errorf("Strata setup did not return an owned run config: %w",err)}
  cfg,err:=readStrataConfig(config);if err!=nil{return nil,err}

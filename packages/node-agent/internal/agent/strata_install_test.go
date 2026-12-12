@@ -102,11 +102,12 @@ func TestREQNODE018StrataResolvesImmutableHubArtifacts(t *testing.T) {
 	noSize.Size = 0
 
 	for _, tc := range []struct {
-		name     string
-		sha      string
-		siblings []sibling
-		override string
-		want     map[string]sibling
+		name           string
+		sha            string
+		siblings       []sibling
+		override       string
+		want           map[string]sibling
+		wantErrorParts []string
 	}{
 		{
 			name: "selects the exact quant pair among competing weights", sha: commit,
@@ -131,6 +132,16 @@ func TestREQNODE018StrataResolvesImmutableHubArtifacts(t *testing.T) {
 			siblings: []sibling{correct[0], correct[1], otherProjector},
 			override: fmt.Sprintf(`,"projector":%q`, projector.Name),
 		},
+		{
+			name: "names the conflicting projectors and how to unblock CPU vision", sha: commit,
+			siblings: []sibling{correct[0], correct[1], otherProjector, projector}, override: `,"vision":"cpu"`,
+			wantErrorParts: []string{"CPU vision", "multiple projectors", "Vision projector GGUF", projector.Name, otherProjector.Name, "Vision reader to Off"},
+		},
+		{
+			name: "explains a missing projector required for CPU vision", sha: commit,
+			siblings: []sibling{correct[0], correct[1]}, override: `,"vision":"cpu"`,
+			wantErrorParts: []string{"CPU vision", "no projector", "Vision projector GGUF", "Vision reader to Off"},
+		},
 		{name: "rejects a selected shard without a publisher hash", sha: commit, siblings: []sibling{correct[0], noHash}},
 		{name: "rejects a selected shard without a publisher size", sha: commit, siblings: []sibling{correct[0], noSize}},
 		{name: "rejects metadata without a commit SHA", siblings: correct},
@@ -153,6 +164,11 @@ func TestREQNODE018StrataResolvesImmutableHubArtifacts(t *testing.T) {
 			if tc.want == nil {
 				if err == nil || len(got.Files) != 0 {
 					t.Fatalf("unsafe metadata produced a usable download plan: %+v, err=%v", got, err)
+				}
+				for _, part := range tc.wantErrorParts {
+					if !strings.Contains(err.Error(), part) {
+						t.Errorf("expected operator guidance %q in %q", part, err)
+					}
 				}
 				return
 			}

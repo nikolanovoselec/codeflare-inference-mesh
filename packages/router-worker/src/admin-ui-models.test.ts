@@ -294,6 +294,50 @@ describe('Strata in the existing Models console', () => {
     expect(models.some((model) => model.modelRef === 'example/Other-Qwen4-GGUF:IQ4_XS')).toBe(false)
   })
 
+  it('REQ-OBS-012 shows an assigned machine’s Strata deployment error beside the model', async () => {
+    const model = {
+      id: 'unbound', upstreamModel: 'example/Unbound-GGUF:IQ4_XS', publicAliases: ['unbound'],
+      runtime: 'strata', active: true
+    }
+    const error = 'Strata model selection: multiple vision projectors. Set Vision projector GGUF to the exact path.'
+    const failed = (id: string, lastError: string, overrides: Record<string, unknown> = {}) => ({
+      id, status: 'online', runtime: 'strata', activeProfileIds: [model.id],
+      metrics: { runtimeKind: 'strata', runtimeState: 'failed', activeRequests: 0, lastError }, ...overrides
+    })
+    const harness = await dashboardHarness({ status: statusFixture({
+      profiles: [model, { ...model, id: 'copy', active: false }],
+      nodes: [
+        failed('another-mesh', 'Error from another mesh', { meshId: 'other' }),
+        failed('offline', 'Old offline error', { status: 'offline' }),
+        failed('paused', 'Old paused error', { deactivated: true }),
+        failed('other-profile', 'Error from another profile', { activeProfileIds: ['copy'] }),
+        failed('battlestation', error, { displayName: 'Battlestation' })
+      ],
+      profileReadiness: [{ profileId: model.id, version: 1, ready: 0, downloading: 0, failed: 1 }]
+    }) })
+    const row = (id: string) => harness.byId('profile-list').children.find((node) => node.dataset.profileRow === id)!
+    const modelText = descendants(row(model.id)).map((node) => node.textContent)
+    expect(modelText).toContain('Battlestation: ' + error)
+    expect(modelText.join(' ')).not.toMatch(/another mesh|offline error|paused error|another profile/)
+    expect(descendants(row('copy')).some((node) => node.textContent.includes('another profile'))).toBe(false)
+  })
+
+  it('explains how to choose a projector or disable vision for a custom Strata model', async () => {
+    const modelRef = 'example/Qwen4-35B-A3B-GGUF:IQ4_XS'
+    const harness = await dashboardHarness({ status: statusFixture({ profiles: [{
+      id: 'custom-strata', upstreamModel: modelRef, runtime: 'strata', active: false, publicAliases: [],
+      strata: { modelRef, vision: 'cpu' }
+    }] }) })
+    await harness.clickAction('model-detail', { profileId: 'custom-strata' })
+    const fields = descendants(harness.byId(ADMIN_UI_DRAWER.bodyId))
+    const projector = fields.find((node) => node.tagName === 'label' && node.textContent === 'Vision projector GGUF')
+    const input = projector?.children.find((node) => node.tagName === 'input')
+    expect(input?.value).toBe('')
+    expect(projector?.children.map((node) => node.textContent).join(' ')).toContain(
+      'CPU vision needs a projector. If the pinned revision has multiple projectors, enter the exact repository-relative path (e.g. mmproj-BF16.gguf), not a URL. For text only, set Vision reader to Off and clear this field.'
+    )
+  })
+
   it('REQ-RUN-026: adds and edits Strata through the existing console with defaults and resets visible in the API', async () => {
     const { router } = routerFixture({ releasesFetcher: githubReleasesFetcher([]) })
     const { token } = await mintKey(router)
@@ -368,16 +412,23 @@ describe('Strata in the existing Models console', () => {
       metrics: {
         runtimeKind: 'strata', runtimeState: 'ready', activeRequests: 0, apiReady: true,
         strataControlVersion: '0.1.78', strataEngineVersion: '0.1.77', strataContextWindow: 270336,
-        strataDrafting: 'dflash2', strataVision: 'cpu'
+        strataDrafting: 'dflash2', strataVision: 'cpu', lastError: 'agent update failed: checksum mismatch'
       }
     }] }) })
     await harness.clickAction('node-detail', { nodeId: 'strata-node' })
     expect(harness.byId(ADMIN_UI_DRAWER.titleId).textContent).toBe('Strata node')
-    const values = descendants(harness.byId(ADMIN_UI_DRAWER.bodyId)).filter((node) => node.tagName === 'code').map((node) => node.textContent)
+    const drawer = descendants(harness.byId(ADMIN_UI_DRAWER.bodyId))
+    const labels = drawer.filter((node) => node.tagName === 'strong').map((node) => node.textContent)
+    expect(labels).toContain('Effective context (tokens)')
+    for (const label of ['Direct context tokens', 'Direct slots', 'Prompt cache', 'Last cached tokens', 'llama.cpp error']) {
+      expect(labels).not.toContain(label)
+    }
+    const values = drawer.filter((node) => node.tagName === 'code').map((node) => node.textContent)
     expect(values.join('\n')).toMatch(/\b0\.1\.78\b/)
     expect(values.join('\n')).toMatch(/\b0\.1\.77\b/)
     expect(values.join('\n')).toMatch(/\b270[,. ]?336\b/)
     expect(values.join('\n')).toMatch(/\bdflash\s*2\b/i)
     expect(values.join('\n')).toMatch(/\bcpu\b/i)
+    expect(values).toContain('agent update failed: checksum mismatch')
   })
 })

@@ -38,7 +38,8 @@ export const CLIENT_DRAWERS = `\
     const bodyEl = openDrawer(nodeDisplayName(node));
     if (!bodyEl) return;
     const metrics = node.metrics || {};
-    const isDirectRuntime = node.runtime === 'llamacpp' || metrics.runtimeKind === 'llamacpp' || node.runtime === 'vllm' || metrics.runtimeKind === 'vllm' || node.runtime === 'strata' || metrics.runtimeKind === 'strata';
+    const isStrata = node.runtime === 'strata' || metrics.runtimeKind === 'strata';
+    const isDirectRuntime = isStrata || node.runtime === 'llamacpp' || metrics.runtimeKind === 'llamacpp' || node.runtime === 'vllm' || metrics.runtimeKind === 'vllm';
     const vram = nodeVramInfo(node);
     const vramValue = vram.totalMiB <= 0 ? 'not reported' : fmtVramTelemetry(node);
     bodyEl.appendChild(drawerField('status', 'Status', nodeStatusText(node)));
@@ -81,7 +82,7 @@ export const CLIENT_DRAWERS = `\
       errRow.setAttribute('data-tone', 'danger');
       bodyEl.appendChild(errRow);
     } else {
-      const degraded = degradedRuntimeError(node);
+      const degraded = degradedRuntimeError(node) || (isStrata && node.status === 'online' && !node.deactivated ? metrics.lastError : '');
       if (degraded) {
         const errRow = drawerField('runtime-detail', 'Recent runtime error', degraded);
         errRow.setAttribute('data-tone', 'warn');
@@ -133,7 +134,7 @@ export const CLIENT_DRAWERS = `\
       const backend = metrics.llamacppBackend ? ' · ' + metrics.llamacppBackend : '';
       bodyEl.appendChild(drawerField('llamacpp', 'llama.cpp', metrics.llamacppVersion + backend, metrics.llamacppVersion + backend));
     }
-    if (node.runtime === 'strata' || metrics.runtimeKind === 'strata') {
+    if (isStrata) {
       for (const [key, label] of [['strataControlVersion', 'Strata Control'], ['strataEngineVersion', 'Strata engine'], ['strataContextWindow', 'Effective context (tokens)'], ['strataDrafting', 'Observed drafting'], ['strataVision', 'Observed vision']]) {
         if (metrics[key] == null) continue;
         const value = String(metrics[key]);
@@ -141,7 +142,7 @@ export const CLIENT_DRAWERS = `\
       }
     }
     if (metrics.vllmVersion) bodyEl.appendChild(drawerField('vllm', 'vLLM', metrics.vllmVersion, metrics.vllmVersion));
-    if (isDirectRuntime) {
+    if (isDirectRuntime && !isStrata) {
       bodyEl.appendChild(drawerField('direct-context', 'Direct context tokens', reportedText(metrics.ctxSize), metrics.ctxSize != null ? String(metrics.ctxSize) : ''));
       // parallel -1 = Auto: the configured value is not a slot count, so only the
       // live slotCount reported by llama-server is meaningful until it arrives.
@@ -490,7 +491,8 @@ export const CLIENT_DRAWERS = `\
           if (spec.max != null) control.max = String(spec.max);
           if (spec.kind === 'number') control.step = 'any';
         } else {
-          row = meshTunableRowText({ id, label: spec.label, value: value == null ? '' : String(value), placeholder: spec.kind === 'expert' ? 'auto or count' : 'Auto' });
+          const hint = spec.key === 'projector' ? 'CPU vision needs a projector. If the pinned revision has multiple projectors, enter the exact repository-relative path (e.g. mmproj-BF16.gguf), not a URL. For text only, set Vision reader to Off and clear this field.' : undefined;
+          row = meshTunableRowText({ id, label: spec.label, value: value == null ? '' : String(value), placeholder: spec.kind === 'expert' ? 'auto or count' : 'Auto', hint });
         }
         const control = row.children[0];
         control.dataset.original = control.value || '';

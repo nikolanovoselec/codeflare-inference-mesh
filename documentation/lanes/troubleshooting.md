@@ -16,6 +16,7 @@
 - [Runtime exits with `libcudart.so.<N>: cannot open shared object file`](#runtime-exits-with-libcudartson-cannot-open-shared-object-file)
 - [Peer count stays at one](#peer-count-stays-at-one)
 - [Model never appears in ready models](#model-never-appears-in-ready-models)
+- [Strata model deployment fails](#strata-model-deployment-fails)
 - [Direct llama.cpp model fails to load (`failed to load model`)](#direct-llamacpp-model-fails-to-load-failed-to-load-model)
 - [vLLM model never schedules or reports dependency-missing](#vllm-model-never-schedules-or-reports-dependency-missing)
 - [Requests fail briefly after mesh rotation](#requests-fail-briefly-after-mesh-rotation)
@@ -139,6 +140,12 @@
 **Cause:** A split profile's stages are incomplete — not every serving node needed for the layer split is online — the model download is still in progress, peer discovery is stuck, or MeshLLM's split planner rejected the available budgets. In the capacity case the peers can be connected and the API/console can be up while `/v1/models` stays empty; the key signal is a split-readiness blocker such as `split_capacity_shortfall` with participant planner capacity and shortfall bytes.
 
 **Fix:** Compare `stageAssignments` / `stageCount` and `splitReadiness` in node metrics or `/api/v1/status?detail=full` against the online serving nodes for the profile, and check the node drawer's Mesh VRAM limit row. If the desired limit differs from the running launch budget, wait for the updated agent to restart from the current profile config. If a split runtime keeps reporting `waiting_for_peers` on consecutive heartbeats, or reports `mesh-llm readiness deadline exceeded`, the agent relaunches it automatically for the current mesh bootstrap/profile key. Use Force Reload from the node's Manage drawer or `POST /api/v1/nodes/{id}/reload` only if repeated heartbeats do not self-heal the stalled runtime. ([REQ-RUN-007](../../sdd/spec/runtime-profiles.md#req-run-007-split-serving-via-layer-packages)) ([REQ-RUN-005](../../sdd/spec/runtime-profiles.md#req-run-005-runtime-readiness-and-status-reporting)) ([REQ-ADM-032](../../sdd/spec/setup-admin.md#req-adm-032-node-force-reload))
+
+## Strata model deployment fails
+
+In **Mesh & Models**, the active model shows an error reported by an assigned machine. Open that machine for its runtime details. A Strata error can identify model selection, download, or setup as the failed step. If the reported detail is not enough, check the node’s agent service log. The model row shows a current report, not a history of attempts. ([REQ-OBS-012](../../sdd/spec/observability.md#req-obs-012-runtime-status-detail-surface))
+
+If CPU vision finds multiple projectors, enter the exact repository-relative path in **Vision projector GGUF**, or turn vision off and clear that field for text-only use. See [custom GGUF vision settings](configuration.md#native-strata-profiles). ([REQ-NODE-018](../../sdd/spec/node-agent.md#req-node-018-strata-native-provisioning))
 
 ## Direct llama.cpp model fails to load (`failed to load model`)
 

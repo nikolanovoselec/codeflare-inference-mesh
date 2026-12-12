@@ -77,21 +77,26 @@ func resolveStrataHubArtifacts(metadata io.Reader, profile ModelProfile)(strataH
   files[role]=f;return nil
  }
  if err:=add("shard1",one);err!=nil{return strataHubPlan{},err};if err:=add("shard2",two);err!=nil{return strataHubPlan{},err}
- companion:=func(role,explicit,prefix string,required,allowed bool)error{
+ companion:=func(role,explicit,prefix string,allowed bool)error{
   if explicit!=""{return add(role,explicit)}
   if !allowed{return nil}
-  var name string
+  // Keep the first two paths in lexical order for deterministic, bounded help.
+  var name, second string
   for n:=range names{
-   if strings.Contains(strings.ToLower(path.Base(n)),prefix) && n!=one && n!=two{
-    if name!=""{if required{return fmt.Errorf("ambiguous Strata Hub %s; specify its exact name",role)};return nil};name=n
-   }
+   if !strings.Contains(strings.ToLower(path.Base(n)),prefix) || n==one || n==two{continue}
+   if name=="" || n<name{name,second=n,name}else if second=="" || n<second{second=n}
   }
-  if required || name!=""{return add(role,name)};return nil
+  if role=="projector" && s.Vision=="cpu"{
+   const textOnly = "For text only, set Vision reader to Off and clear Vision projector GGUF."
+   if second!=""{return fmt.Errorf("CPU vision found multiple projectors in the pinned revision. Set Vision projector GGUF to the exact repository-relative path, for example %q or %q. %s",name,second,textOnly)}
+   if name==""{return fmt.Errorf("CPU vision found no projector in the pinned revision. Set Vision projector GGUF to the exact path of a compatible projector in that revision, if present. %s",textOnly)}
+  }
+  if name!="" && second==""{return add(role,name)};return nil
  }
- if err:=companion("projector",s.Projector,"mmproj",s.Vision=="cpu",s.Vision!="off");err!=nil{return strataHubPlan{},err}
+ if err:=companion("projector",s.Projector,"mmproj",s.Vision!="off");err!=nil{return strataHubPlan{},err}
  // With explicit MTP, the selected build may instead carry its draft layer in
  // shard 1; the preparation lane must prove it before offering that mode.
- if err:=companion("mtpFile",s.MTPFile,"mtp",false,oneOf(s.Drafting,"auto","mtp"));err!=nil{return strataHubPlan{},err}
+ if err:=companion("mtpFile",s.MTPFile,"mtp",oneOf(s.Drafting,"auto","mtp"));err!=nil{return strataHubPlan{},err}
  return strataHubPlan{info.SHA,files},nil
 }
 

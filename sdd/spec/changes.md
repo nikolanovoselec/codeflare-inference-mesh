@@ -2,6 +2,8 @@
 
 ## 2026-12-12
 
+- Strata deployment errors appear beside the affected model with the reporting machine’s name. Projector errors explain what to select, and setup errors give the reported cause or direct operators to the agent service log. ([REQ-OBS-012](observability.md#req-obs-012-runtime-status-detail-surface), [REQ-NODE-018](node-agent.md#req-node-018-strata-native-provisioning))
+- The Strata machine drawer shows effective context and omits unsupported direct-runtime context, slot, and cache rows. ([REQ-RUN-026](runtime-profiles.md#req-run-026-direct-strata-profiles))
 - Add Model accepts a Hugging Face revision for custom Strata sources. A full commit SHA lets operators save the inactive profile without a revision lookup. ([REQ-RUN-026](runtime-profiles.md#req-run-026-direct-strata-profiles))
 - The Linux service now uses compatible private storage for Strata when its normal state directory is blocked by Strata Control. ([REQ-NODE-018](node-agent.md#req-node-018-strata-native-provisioning))
 - Select signed Strata bundles under Runtime binaries. Load available versions rechecks the node-agent releases without changing the fleet selection. ([REQ-ADM-033](setup-admin.md#req-adm-033-runtime-binary-version-and-install-visibility), [REQ-ADM-008](setup-admin.md#req-adm-008-agent-version-management))
