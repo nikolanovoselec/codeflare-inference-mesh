@@ -331,13 +331,14 @@ ${field({ id: ADMIN_UI_AGENT_VERSION.selectId, label: 'Version to run on every m
 <div class="form-actions">${button({ action: 'agent-version-set', label: 'Apply to all machines', out: 'agent-version-output' })}</div>
 ${output({ id: 'agent-version-output', kind: 'agent-version', pre: true })}
 <div class="subpanel"><h3>Runtime binaries</h3>
-<p class="field-hint">Choose the MeshLLM and llama.cpp releases machines should bootstrap. The binaries are downloaded and managed by each node on its next check-in; they are not bundled into the agent.</p>
+<p class="field-hint">Choose which runtime releases machines install. Each node downloads and manages its runtime at check-in; binaries are not bundled with the agent.</p>
 <div class="form-actions">${button({ action: 'runtime-versions-refresh', label: 'Load runtime versions', out: 'runtime-version-output' })}</div>
 ${field({ id: ADMIN_UI_RUNTIME_VERSION.meshllmSourceSelectId, label: 'MeshLLM binary source', control: `<select id="${ADMIN_UI_RUNTIME_VERSION.meshllmSourceSelectId}" name="meshllmSource" data-runtime-source-select="meshllm" data-source-available="false" hidden disabled></select>`, hint: 'Switch the MeshLLM releases the fleet pulls between the official upstream and your configured fork. Appears only when a fork is configured.' })}
 <span class="slot" id="${ADMIN_UI_RUNTIME_VERSION.slotId}"><div class="form-grid">
 ${field({ id: ADMIN_UI_RUNTIME_VERSION.meshllmSelectId, label: 'MeshLLM version', control: emptySlotSelect(`${ADMIN_UI_RUNTIME_VERSION.slotId}-meshllm`, ADMIN_UI_RUNTIME_VERSION.meshllmSelectId, 'meshllmVersion', 'data-runtime-version-select="meshllm" data-stale="false"'), hint: 'Used by split and mesh-served profiles.' })}
 ${field({ id: ADMIN_UI_RUNTIME_VERSION.llamacppSelectId, label: 'llama.cpp version', control: emptySlotSelect(`${ADMIN_UI_RUNTIME_VERSION.slotId}-llamacpp`, ADMIN_UI_RUNTIME_VERSION.llamacppSelectId, 'llamacppVersion', 'data-runtime-version-select="llamacpp" data-stale="false"'), hint: 'Used by direct single-node profiles with session cache affinity.' })}
 ${field({ id: ADMIN_UI_RUNTIME_VERSION.vllmSelectId, label: 'vLLM version', control: emptySlotSelect(`${ADMIN_UI_RUNTIME_VERSION.slotId}-vllm`, ADMIN_UI_RUNTIME_VERSION.vllmSelectId, 'vllmVersion', 'data-runtime-version-select="vllm" data-stale="false"'), hint: 'Used by direct vLLM profiles on Linux + NVIDIA CUDA machines.' })}
+${field({ id: ADMIN_UI_RUNTIME_VERSION.strataSelectId, label: 'Strata release', control: emptySlotSelect(`${ADMIN_UI_RUNTIME_VERSION.slotId}-strata`, ADMIN_UI_RUNTIME_VERSION.strataSelectId, 'strataVersion', 'data-runtime-version-select="strata" data-stale="false"'), hint: 'Selects a signed bundle of Strata Control and engines for supported Linux and NVIDIA CUDA hosts.' })}
 </div></span>
 <div class="form-actions">${button({ action: 'runtime-versions-set', label: 'Apply runtime versions', out: 'runtime-version-output' })}</div>
 ${output({ id: 'runtime-version-output', kind: 'runtime-version', pre: true })}</div>

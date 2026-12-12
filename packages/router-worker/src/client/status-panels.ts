@@ -314,15 +314,17 @@ export const CLIENT_STATUS_PANELS = `\
         option.textContent = tag;
         select.appendChild(option);
       });
-      if (!tags.length && info.desired) {
+      const unavailable = kind === 'strata' && info.desired && !tags.includes(info.desired);
+      if (unavailable || (!tags.length && info.desired)) {
         const option = document.createElement('option');
-        option.value = info.desired;
+        option.value = unavailable ? '' : info.desired;
         option.selected = true;
-        option.textContent = info.desired;
+        option.disabled = Boolean(unavailable);
+        option.textContent = info.desired + (unavailable ? ' (unavailable)' : '');
         select.appendChild(option);
       }
-      select.disabled = select.children.length === 0;
-      select.value = info.desired || (tags[0] || '');
+      select.disabled = unavailable ? tags.length === 0 : select.children.length === 0;
+      select.value = unavailable ? '' : (info.desired || (tags[0] || ''));
       return true;
     };
     // The mesh-llm source selector: two options (official upstream, configured fork)
@@ -353,8 +355,9 @@ export const CLIENT_STATUS_PANELS = `\
     const meshReady = populate('meshllm', config.runtimeVersion.meshllmSelectId);
     const llamaReady = populate('llamacpp', config.runtimeVersion.llamacppSelectId);
     const vllmReady = populate('vllm', config.runtimeVersion.vllmSelectId);
+    const strataReady = populate('strata', config.runtimeVersion.strataSelectId);
     populateSource();
-    if (meshReady && llamaReady && vllmReady) return;
+    if (meshReady && llamaReady && vllmReady && strataReady) return;
     const slot = byId(config.runtimeVersion.slotId);
     if (!slot) return;
     slot.textContent = '';
@@ -374,12 +377,14 @@ export const CLIENT_STATUS_PANELS = `\
     grid.append(
       makeSelect('meshllm', 'MeshLLM version', config.runtimeVersion.meshllmSelectId),
       makeSelect('llamacpp', 'llama.cpp version', config.runtimeVersion.llamacppSelectId),
-      makeSelect('vllm', 'vLLM version', config.runtimeVersion.vllmSelectId)
+      makeSelect('vllm', 'vLLM version', config.runtimeVersion.vllmSelectId),
+      makeSelect('strata', 'Strata release', config.runtimeVersion.strataSelectId)
     );
     slot.appendChild(grid);
     populate('meshllm', config.runtimeVersion.meshllmSelectId);
     populate('llamacpp', config.runtimeVersion.llamacppSelectId);
     populate('vllm', config.runtimeVersion.vllmSelectId);
+    populate('strata', config.runtimeVersion.strataSelectId);
   }
   function renderApiKeys(keys) {
     const listEl = byId('api-key-list');
@@ -451,8 +456,9 @@ export const CLIENT_STATUS_PANELS = `\
     const meshCount = view && view.meshllm && view.meshllm.tags ? view.meshllm.tags.length : 0;
     const llamaCount = view && view.llamacpp && view.llamacpp.tags ? view.llamacpp.tags.length : 0;
     const vllmCount = view && view.vllm && view.vllm.tags ? view.vllm.tags.length : 0;
-    const stale = (view && view.meshllm && view.meshllm.stale) || (view && view.llamacpp && view.llamacpp.stale) || (view && view.vllm && view.vllm.stale);
-    setOutput('runtime-version-output', 'Loaded ' + meshCount + ' MeshLLM, ' + llamaCount + ' llama.cpp, and ' + vllmCount + ' vLLM versions' + (stale ? ' (list may be out of date)' : ''));
+    const strataCount = view && view.strata && view.strata.tags ? view.strata.tags.length : 0;
+    const stale = (view && view.meshllm && view.meshllm.stale) || (view && view.llamacpp && view.llamacpp.stale) || (view && view.vllm && view.vllm.stale) || (view && view.strata && view.strata.stale);
+    setOutput('runtime-version-output', 'Loaded ' + meshCount + ' MeshLLM, ' + llamaCount + ' llama.cpp, ' + vllmCount + ' vLLM, and ' + strataCount + ' Strata releases' + (stale ? ' (list may be out of date)' : ''));
     return view;
   }
   async function loadInstaller(prefix) {

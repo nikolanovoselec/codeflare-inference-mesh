@@ -168,10 +168,18 @@ func (c *currentRuntimeController) Start(ctx context.Context) error {
 }
 
 func (c *currentRuntimeController) Stop(ctx context.Context) error {
-	if m := c.loop.currentManager(); m != nil {
-		return m.Stop(ctx)
+	s := c.loop
+	s.stateMu.RLock()
+	m := s.currentManager()
+	if direct, ok := m.(*agent.StrataManager); ok && !direct.MatchesRelease(s.cfg.RuntimeVersions.Strata) {
+		s.stateMu.RUnlock()
+		return nil
 	}
-	return nil
+	s.stateMu.RUnlock()
+	if m == nil {
+		return nil
+	}
+	return m.Stop(ctx)
 }
 
 func (c *currentRuntimeController) Restart(ctx context.Context) error {
@@ -213,6 +221,12 @@ func (s *serviceLoop) restartStrataFromDashboard(requestCtx context.Context, m *
 	defer cancel()
 	if err := waitForDrain(ctx, s.activeRequests, m, s.drainTimeout); err != nil && ctx.Err() != nil {
 		return err
+	}
+	s.stateMu.RLock()
+	releaseOwned := m.MatchesRelease(s.cfg.RuntimeVersions.Strata)
+	s.stateMu.RUnlock()
+	if !releaseOwned {
+		return nil // The fleet reconciliation now owns teardown of this release.
 	}
 	stopCtx, stopCancel := context.WithTimeout(ctx, 10*time.Second)
 	err := m.Stop(stopCtx)
@@ -315,5 +329,5 @@ func (s *serviceLoop) strataControlAllowed(manager agent.RuntimeManager) bool {
 
 func (s *serviceLoop) strataControlAllowedLocked(manager *agent.StrataManager) bool {
 	profile, selected := agent.SelectedProfile(*s.cfg)
-	return !s.strataDeactivated.Load() && s.currentManager() == manager && selected && manager.MatchesProfile(profile)
+	return !s.strataDeactivated.Load() && s.currentManager() == manager && selected && manager.MatchesRelease(s.cfg.RuntimeVersions.Strata) && manager.MatchesProfile(profile)
 }

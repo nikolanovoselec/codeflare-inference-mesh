@@ -185,6 +185,9 @@ func mergeRuntimeVersions(current RuntimeBinaryVersions, desired RuntimeBinaryVe
 	if desired.Vllm != "" {
 		next.Vllm = desired.Vllm
 	}
+	if desired.Strata != "" {
+		next.Strata = desired.Strata
+	}
 	// The repository override follows the router's word exactly: a present value
 	// adopts it, an absent one resets to upstream, so a fleet can switch source
 	// repos in both directions without touching nodes.

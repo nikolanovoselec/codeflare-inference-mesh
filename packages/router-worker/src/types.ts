@@ -271,6 +271,7 @@ export interface NodeMetrics {
   readonly meshllmVersion?: string
   readonly llamacppVersion?: string
   readonly vllmVersion?: string
+  readonly strataReleaseVersion?: string
   readonly strataControlVersion?: string
   readonly strataEngineVersion?: string
   readonly strataContextWindow?: number

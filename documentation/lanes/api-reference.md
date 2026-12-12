@@ -148,7 +148,7 @@ POST /node/heartbeat
 
 After a membership change, Strata needs a fresh ready heartbeat before routing. ([REQ-ADM-030](../../sdd/spec/setup-admin.md#req-adm-030-node-deactivation-and-activation))
 
-A `reloadNonce` echo acknowledges acceptance, not runtime readiness. An accepted write retires only an exact current match, even if it skips the Strata report. If the legacy credential expires at write time, the Worker rejects the write and leaves the report, lease, and acknowledgement unchanged. Responses to deactivated nodes omit the reload directive. ([REQ-NODE-012](../../sdd/spec/node-agent.md#req-node-012-on-demand-runtime-reload)) `desiredRuntimeVersions` carries runtime selections, not observed installed versions. It may include `meshllm`, `llamacpp`, `vllm`, and `meshllmRepository`. ([REQ-NODE-013](../../sdd/spec/node-agent.md#req-node-013-runtime-binary-bootstrap), [REQ-NODE-014](../../sdd/spec/node-agent.md#req-node-014-configurable-runtime-release-source))
+A `reloadNonce` echo acknowledges acceptance, not runtime readiness. An accepted write retires only an exact current match, even if it skips the Strata report. If the legacy credential expires at write time, the Worker rejects the write and leaves the report, lease, and acknowledgement unchanged. Responses to deactivated nodes omit the reload directive. ([REQ-NODE-012](../../sdd/spec/node-agent.md#req-node-012-on-demand-runtime-reload)) `desiredRuntimeVersions` carries selections, not observed versions. It may include `meshllm`, `llamacpp`, `vllm`, `strata`, and `meshllmRepository`. ([REQ-NODE-013](../../sdd/spec/node-agent.md#req-node-013-runtime-binary-bootstrap), [REQ-NODE-014](../../sdd/spec/node-agent.md#req-node-014-configurable-runtime-release-source))
 
 #### Heartbeat `metrics` fields
 
@@ -162,7 +162,7 @@ A `reloadNonce` echo acknowledges acceptance, not runtime readiness. An accepted
 - `meshllmVersion` and `llamacppVersion` — installed release backed by runtime or installer evidence, when known. These are separate from `desiredRuntimeVersions`. ([REQ-NODE-013](../../sdd/spec/node-agent.md#req-node-013-runtime-binary-bootstrap))
 - `llamacppBackend` — verified managed backend family; `unknown` for a custom or host binary whose build is not verified by the installer.
 - `vllmVersion` — the installed vLLM version (read from the node's completion marker, so it can disagree with the desired selection mid-upgrade) when the node runs a direct vLLM profile.
-- `strataControlVersion` and `strataEngineVersion` report installed components. `strataContextWindow`, `strataDrafting`, and `strataVision` report effective settings. Readiness requires at least 262,144 observed context tokens in Auto or fixed mode, or the configured window if higher. ([REQ-RUN-027](../../sdd/spec/runtime-profiles.md#req-run-027-managed-native-strata-lifecycle))
+- `strataReleaseVersion`, `strataControlVersion`, and `strataEngineVersion` report the verified bundle and components. `strataContextWindow`, `strataDrafting`, and `strataVision` report effective settings. Readiness requires 262,144 observed context tokens or the higher configured window, even in Auto. ([REQ-RUN-027](../../sdd/spec/runtime-profiles.md#req-run-027-managed-native-strata-lifecycle))
 - `platform` and `cudaAvailable` — observed host OS and NVIDIA CUDA probe results; absent when the agent has not probed. ([REQ-NODE-016](../../sdd/spec/node-agent.md#req-node-016-direct-runtime-backend-identity))
 - The scheduler's vLLM capability gate fails closed on absent capabilities, so an observed `false` is a real answer distinct from "not reported". ([REQ-SCH-003](../../sdd/spec/state-scheduling.md#req-sch-003-node-eligibility-and-scheduler-miss-responses))
 - `multimodal` — true when the current direct model cannot use llama.cpp's cross-divergence reuse optimization; ordinary text prefix caching remains separate.
@@ -515,7 +515,7 @@ GET /api/v1/status
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | Fleet snapshot. | `{ "generatedAt": number, "nodes": { "total": number, "online": number }, "models": { "total": number, "active": number }, "runtimeVersions": { "meshllm": string, "llamacpp": string, "vllm": string }, "runtimeInstalls": RuntimeInstallStatus[], "lastSpeedTest"?: LastSpeedTestSummary, "lastSpeedTests"?: Record<string, LastSpeedTestSummary>, "agentVersion"?: string, "details"?: { "nodes": ApiNode[], "profiles": ApiModel[], "profileReadiness": ProfileReadiness[], "meshHealth": MeshHealthEntry[] } }`. |
+| `200` | Fleet snapshot. | `{ "generatedAt": number, "nodes": { "total": number, "online": number }, "models": { "total": number, "active": number }, "runtimeVersions": { "meshllm": string, "llamacpp": string, "vllm": string, "strata": string }, "runtimeInstalls": RuntimeInstallStatus[], "lastSpeedTest"?: LastSpeedTestSummary, "lastSpeedTests"?: Record<string, LastSpeedTestSummary>, "agentVersion"?: string, "details"?: { "nodes": ApiNode[], "profiles": ApiModel[], "profileReadiness": ProfileReadiness[], "meshHealth": MeshHealthEntry[] } }`. |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
 
 **Notes:** `lastSpeedTest`, when present, carries `{ at, requestId, model, nodeId?, requestedPromptTokens, requestedMaxTokens, promptTokens, completionTokens, promptTokensEstimated, completionTokensEstimated, promptTokensPerSecond, generationTokensPerSecond, timeToFirstTokenMs, generationMs, totalMs, cacheTokens? }`; `lastSpeedTests` maps each resolved profile id to its own latest summary of the same shape, and `lastSpeedTest` is the newest entry (a record stored before the per-model map existed surfaces as the seed entry). Add `?detail=full` or `?include=details` to include the same redacted operational details the console needs for automation: per-node runtime installs/metrics, profile readiness, profile metadata, mesh health, and stage/layer ownership. The detailed shape still excludes secrets.
@@ -587,7 +587,7 @@ GET /api/v1/nodes?status={status}&q={search}&limit={n}&cursor={id}
 
 `NodeProjection.metrics`, when present, includes the node's runtime metrics. GPU fields use MiB units: `gpuMemoryUsedMiB` is current trusted GPU memory in use when known, and `gpuMemoryTotalMiB` is trusted card/system GPU memory capacity when known. MeshLLM split-readiness participant capacity is never substituted for these fields.
 
-`NodeProjection.runtimeInstall` reports the node runtime binary state for automation and UI parity: `{ "runtime": "meshllm" | "llamacpp" | "vllm" | "strata", "desiredVersion"?: string, "installedVersion": string | null, "state": "pending" | "installing" | "installed" | "failed", "error": string | null }`. For Strata, the standard node agent pins both components, so `desiredVersion` is omitted; `installedVersion` reports Control, and `metrics` also reports the engine version.
+`NodeProjection.runtimeInstall` reports the node runtime binary state for automation and UI parity: `{ "runtime": "meshllm" | "llamacpp" | "vllm" | "strata", "desiredVersion"?: string, "installedVersion": string | null, "state": "pending" | "installing" | "installed" | "failed", "error": string | null }`. For Strata, `desiredVersion` and `installedVersion` are bundle tags; the installed tag is unknown until reported by the agent. `metrics` keeps the separately observed Control and engine versions.
 
 `NodeProjection.meshId` is the machine group the node serves; a newly claimed node joins the default mesh, and reassignment goes through `POST /api/v1/nodes/{id}/reconfigure`. ([REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership))
 
@@ -1126,7 +1126,7 @@ POST /api/v1/gateway/sync
 
 ### GET /api/v1/runtime-versions
 
-Lists available MeshLLM and llama.cpp runtime binary versions with the current desired selection for each runtime.
+Lists compatible runtime releases and the fleet’s desired version for MeshLLM, llama.cpp, vLLM, and Strata. Strata tags refer to signed publisher bundles.
 
 ```http
 GET /api/v1/runtime-versions
@@ -1142,14 +1142,14 @@ GET /api/v1/runtime-versions
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | Available runtime versions. | `{ "meshllm": { "tags": string[], "fetchedAt"?: number, "stale": boolean, "desired": string, "error"?: string }, "llamacpp": { "tags": string[], "fetchedAt"?: number, "stale": boolean, "desired": string, "error"?: string }, "vllm": { "tags": string[], "fetchedAt"?: number, "stale": boolean, "desired": string, "error"?: string } }`. |
+| `200` | Available runtime versions. | `{ "meshllm": { "tags": string[], "fetchedAt"?: number, "stale": boolean, "desired": string, "error"?: string }, "llamacpp": { "tags": string[], "fetchedAt"?: number, "stale": boolean, "desired": string, "error"?: string }, "vllm": { "tags": string[], "fetchedAt"?: number, "stale": boolean, "desired": string, "error"?: string }, "strata": { "tags": string[], "fetchedAt"?: number, "stale": boolean, "desired": string, "error"?: string } }`. |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
 
 **Implements:** [REQ-API-010](../../sdd/spec/control-plane-api.md#req-api-010-programmatic-version-and-gateway-management)
 
 ### PUT /api/v1/runtime-versions
 
-Sets the fleet-wide desired MeshLLM and/or llama.cpp runtime binary versions; nodes pick up changes on heartbeat and bootstrap the selected binary under the agent data directory.
+Sets desired fleet runtime versions. Nodes receive the choices on claim or heartbeat and reconcile the applicable selected runtime. Omitted runtimes keep their selection.
 
 ```http
 PUT /api/v1/runtime-versions
@@ -1159,15 +1159,15 @@ PUT /api/v1/runtime-versions
 
 **Origin check:** n/a (automation-key bearer path; Access-backed mutation guard does not apply).
 
-**Request body:** `{ "meshllm"?: string, "llamacpp"?: string, "vllm"?: string }` — each provided value must be in the corresponding release-tag list; or `{ "meshllmSource": "official" | "fork" }` to switch the mesh-llm binary source (posted on its own).
+**Request body:** `{ "meshllm"?: string, "llamacpp"?: string, "vllm"?: string, "strata"?: string }` — each provided value must be in the corresponding release-tag list; or `{ "meshllmSource": "official" | "fork" }` to switch the mesh-llm binary source (posted on its own).
 
 **Response**
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | Desired runtime versions were stored and audited. | `{ "ok": true, "desired": { "meshllm": string, "llamacpp": string, "vllm": string } }`. |
+| `200` | Desired runtime versions were stored and audited. | `{ "ok": true, "desired": { "meshllm": string, "llamacpp": string, "vllm": string, "strata": string } }`. |
 | `200` | A `meshllmSource` change was stored and audited as `runtime_source_selected`. | `{ "ok": true, "source": "official" \| "fork" }`. |
-| `400` | No version was provided, a version string was invalid, a tag is absent from the release-tag list, the source is unknown, or a `fork` source was requested with no fork configured. | `invalid_runtime_versions`, `invalid_meshllm_version`, `invalid_llamacpp_version`, `invalid_vllm_version`, `unknown_meshllm_version`, `unknown_llamacpp_version`, `unknown_vllm_version`, `invalid_meshllm_source`, or `meshllm_fork_unavailable` error body. |
+| `400` | No version was provided, a version string was invalid, a tag is absent from the release-tag list, the source is unknown, or a `fork` source was requested with no fork configured. | `invalid_runtime_versions`, `invalid_meshllm_version`, `invalid_llamacpp_version`, `invalid_vllm_version`, `invalid_strata_version`, `unknown_meshllm_version`, `unknown_llamacpp_version`, `unknown_vllm_version`, `unknown_strata_version`, `invalid_meshllm_source`, or `meshllm_fork_unavailable` error body. |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
 
 **Implements:** [REQ-API-010](../../sdd/spec/control-plane-api.md#req-api-010-programmatic-version-and-gateway-management), [REQ-NODE-014](../../sdd/spec/node-agent.md#req-node-014-configurable-runtime-release-source)

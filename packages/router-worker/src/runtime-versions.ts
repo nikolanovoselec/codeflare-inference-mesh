@@ -1,4 +1,5 @@
 import { InvalidJsonBodyError } from './errors'
+import { DEFAULT_STRATA_VERSION, STRATA_RELEASE_REPOSITORY, fetchStrataReleaseTags, isStrataReleaseTag } from './strata-releases'
 import type { Store } from './types'
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' }
@@ -77,16 +78,23 @@ const SOURCES = {
     cacheKey: 'vllm_versions_cache',
     desiredKey: 'desired_vllm_version',
     defaultVersion: DEFAULT_VLLM_VERSION
+  },
+  strata: {
+    repository: STRATA_RELEASE_REPOSITORY,
+    cacheKey: 'strata_versions_cache',
+    desiredKey: 'desired_strata_version',
+    defaultVersion: DEFAULT_STRATA_VERSION
   }
 } as const satisfies Record<keyof RuntimeBinaryVersions, { repository: string; cacheKey: string; desiredKey: string; defaultVersion: string }>
 
-// Strata package pins belong to the node agent, not the selectable release registry.
 type SelectableRuntime = keyof RuntimeBinaryVersions
+const SELECTABLE_RUNTIMES = Object.keys(SOURCES) as SelectableRuntime[]
 
 export interface RuntimeBinaryVersions {
   readonly meshllm: string
   readonly llamacpp: string
   readonly vllm: string
+  readonly strata: string
 }
 
 interface RuntimeVersionsCache {
@@ -105,67 +113,66 @@ interface RuntimeVersionList {
 }
 
 export async function desiredRuntimeVersions(store: Store): Promise<RuntimeBinaryVersions> {
-  const meshllm = await store.getConfig<string>(SOURCES.meshllm.desiredKey)
-  const llamacpp = await store.getConfig<string>(SOURCES.llamacpp.desiredKey)
-  const vllm = await store.getConfig<string>(SOURCES.vllm.desiredKey)
+  const [meshllm, llamacpp, vllm, strata] = await Promise.all([
+    store.getConfig<string>(SOURCES.meshllm.desiredKey),
+    store.getConfig<string>(SOURCES.llamacpp.desiredKey),
+    store.getConfig<string>(SOURCES.vllm.desiredKey),
+    store.getConfig<string>(SOURCES.strata.desiredKey)
+  ])
   return {
     meshllm: validVersionString(meshllm) ? meshllm : SOURCES.meshllm.defaultVersion,
     llamacpp: validVersionString(llamacpp) ? llamacpp : SOURCES.llamacpp.defaultVersion,
-    vllm: validVersionString(vllm) ? vllm : SOURCES.vllm.defaultVersion
+    vllm: validVersionString(vllm) ? vllm : SOURCES.vllm.defaultVersion,
+    strata: isStrataReleaseTag(strata) ? strata : SOURCES.strata.defaultVersion
   }
 }
 
 export async function handleRuntimeVersionsList(request: Request, store: Store, fetcher: typeof fetch = globalThis.fetch, env: MeshllmSourceEnv = {}): Promise<Response> {
   void request
   const overrides = { meshllm: await activeMeshllmRepository(env, store) }
-  const [meshllm, llamacpp, vllm, source] = await Promise.all([
-    runtimeList('meshllm', store, fetcher, overrides),
-    runtimeList('llamacpp', store, fetcher),
-    runtimeList('vllm', store, fetcher),
+  const desired = await desiredRuntimeVersions(store)
+  const [meshllm, llamacpp, vllm, strata, source] = await Promise.all([
+    runtimeList('meshllm', desired.meshllm, store, fetcher, overrides),
+    runtimeList('llamacpp', desired.llamacpp, store, fetcher),
+    runtimeList('vllm', desired.vllm, store, fetcher),
+    runtimeList('strata', desired.strata, store, fetcher),
     meshllmReleaseSource(env, store)
   ])
-  return json({ meshllm: { ...meshllm, ...source }, llamacpp, vllm }, 200)
+  return json({ meshllm: { ...meshllm, ...source }, llamacpp, vllm, strata }, 200)
 }
 
 export async function handleRuntimeVersionsSelect(request: Request, store: Store, fetcher: typeof fetch = globalThis.fetch, actor = 'admin', env: MeshllmSourceEnv = {}): Promise<Response> {
-  let body: { meshllm?: unknown; llamacpp?: unknown; vllm?: unknown; meshllmSource?: unknown } | null
+  let body: Partial<Record<SelectableRuntime | 'meshllmSource', unknown>> | null
   try {
-    body = await request.json() as { meshllm?: unknown; llamacpp?: unknown; vllm?: unknown; meshllmSource?: unknown } | null
+    body = await request.json() as typeof body
   } catch {
     throw new InvalidJsonBodyError()
   }
   // Source selection is its own operation: switching the repository changes which
   // version tags are valid, so the console posts it as a separate call and reloads.
-  if (body?.meshllmSource !== undefined) return await selectMeshllmSource(body.meshllmSource, store, env, actor)
-  const meshllm = body?.meshllm
-  const llamacpp = body?.llamacpp
-  const vllm = body?.vllm
-  const overrides = { meshllm: await activeMeshllmRepository(env, store) }
-  if (meshllm !== undefined && !validVersionString(meshllm)) return json({ error: 'invalid_meshllm_version' }, 400)
-  if (llamacpp !== undefined && !validVersionString(llamacpp)) return json({ error: 'invalid_llamacpp_version' }, 400)
-  if (vllm !== undefined && !validVersionString(vllm)) return json({ error: 'invalid_vllm_version' }, 400)
-  if (meshllm === undefined && llamacpp === undefined && vllm === undefined) return json({ error: 'invalid_runtime_versions' }, 400)
+  if (body?.meshllmSource !== undefined) {
+    if (SELECTABLE_RUNTIMES.some((kind) => body[kind] !== undefined)) return json({ error: 'invalid_runtime_versions' }, 400)
+    return await selectMeshllmSource(body.meshllmSource, store, env, actor)
+  }
+  const selections: Array<[SelectableRuntime, string]> = []
+  for (const kind of SELECTABLE_RUNTIMES) {
+    const version = body?.[kind]
+    if (version === undefined) continue
+    const valid = kind === 'strata' ? isStrataReleaseTag : validVersionString
+    if (!valid(version)) return json({ error: `invalid_${kind}_version` }, 400)
+    selections.push([kind, version])
+  }
+  if (selections.length === 0) return json({ error: 'invalid_runtime_versions' }, 400)
 
   const now = Date.now()
-  const updates: { meshllm?: string; llamacpp?: string; vllm?: string } = {}
-  if (typeof meshllm === 'string') {
-    const tags = await currentTags('meshllm', store, fetcher, now, overrides)
-    if (!tags.includes(meshllm)) return json({ error: 'unknown_meshllm_version', version: meshllm }, 400)
-    await store.putConfig(SOURCES.meshllm.desiredKey, meshllm)
-    updates.meshllm = meshllm
+  const overrides = { meshllm: await activeMeshllmRepository(env, store) }
+  for (const [kind, version] of selections) {
+    if (kind === 'strata' && version === DEFAULT_STRATA_VERSION) continue
+    const tags = await currentTags(kind, store, fetcher, now, overrides)
+    if (!tags.includes(version)) return json({ error: `unknown_${kind}_version`, version }, 400)
   }
-  if (typeof llamacpp === 'string') {
-    const tags = await currentTags('llamacpp', store, fetcher, now)
-    if (!tags.includes(llamacpp)) return json({ error: 'unknown_llamacpp_version', version: llamacpp }, 400)
-    await store.putConfig(SOURCES.llamacpp.desiredKey, llamacpp)
-    updates.llamacpp = llamacpp
-  }
-  if (typeof vllm === 'string') {
-    const tags = await currentTags('vllm', store, fetcher, now)
-    if (!tags.includes(vllm)) return json({ error: 'unknown_vllm_version', version: vllm }, 400)
-    await store.putConfig(SOURCES.vllm.desiredKey, vllm)
-    updates.vllm = vllm
-  }
+  for (const [kind, version] of selections) await store.putConfig(SOURCES[kind].desiredKey, version)
+  const updates = Object.fromEntries(selections)
   const desired = await desiredRuntimeVersions(store)
   await store.appendAudit({ id: crypto.randomUUID(), type: 'runtime_versions_selected', at: now, actor, detail: updates })
   return json({ ok: true, desired }, 200)
@@ -195,11 +202,10 @@ function cacheMatchesRepository(cache: RuntimeVersionsCache | undefined, reposit
   return (cache.repository ?? defaultRepository) === repository
 }
 
-async function runtimeList(kind: SelectableRuntime, store: Store, fetcher: typeof fetch, overrides?: RuntimeRepositoryOverrides): Promise<RuntimeVersionList> {
+async function runtimeList(kind: SelectableRuntime, desired: string, store: Store, fetcher: typeof fetch, overrides?: RuntimeRepositoryOverrides): Promise<RuntimeVersionList> {
   const now = Date.now()
   const source = SOURCES[kind]
   const repository = repositoryFor(kind, overrides)
-  const desired = (await desiredRuntimeVersions(store))[kind]
   const cachedRaw = await store.getConfig<RuntimeVersionsCache>(source.cacheKey)
   const cached = cacheMatchesRepository(cachedRaw, repository, source.repository) ? cachedRaw : undefined
   const fresh = isCacheFresh(cached, now) ? cached : await refreshCache(kind, store, fetcher, now, repository)
@@ -222,7 +228,7 @@ function isCacheFresh(cache: RuntimeVersionsCache | undefined, now: number): cac
 }
 
 async function refreshCache(kind: SelectableRuntime, store: Store, fetcher: typeof fetch, now: number, repository: string): Promise<RuntimeVersionsCache | undefined> {
-  const tags = await fetchReleaseTags(repository, fetcher)
+  const tags = kind === 'strata' ? await fetchStrataReleaseTags(fetcher) : await fetchReleaseTags(repository, fetcher)
   if (!tags) return undefined
   const cache = { fetchedAt: now, tags, repository }
   await store.putConfig(SOURCES[kind].cacheKey, cache)

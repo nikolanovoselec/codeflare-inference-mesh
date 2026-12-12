@@ -125,6 +125,15 @@ func (s *serviceLoop) handleResponse(ctx context.Context, response agent.Heartbe
 			}
 		}
 		s.strataDeactivated.Store(true)
+		if tag := response.DesiredRuntimeVersions.Strata; tag != "" {
+			// Store the fleet selection even while tainted without applying legacy
+			// directives or scheduling a runtime until the node is reactivated.
+			desired := s.cfg.RuntimeVersions
+			desired.Strata = tag
+			if next, _, err := agent.ApplyDesiredRuntimeVersions(*s.cfg, desired, s.configPath); err == nil {
+				*s.cfg = next
+			}
+		}
 		s.stateMu.Unlock()
 		if !s.deactivated && manager != nil {
 			_ = waitForDrain(ctx, s.activeRequests, manager, s.drainTimeout)
@@ -147,28 +156,40 @@ func (s *serviceLoop) handleResponse(ctx context.Context, response agent.Heartbe
 	s.stateMu.Lock()
 	s.strataDeactivated.Store(false)
 	previousVersions := s.cfg.RuntimeVersions
-	next, versionsChanged, versionErr := agent.ApplyDesiredRuntimeVersions(*s.cfg, response.DesiredRuntimeVersions, s.configPath)
-	if versionErr == nil {
-		*s.cfg = next
-		if versionsChanged {
-			// The persisted change may arrive while another restart owns the slot.
-			s.restartMu.Lock()
-			s.pendingRuntimeVersions |= changedRuntimeVersions(previousVersions, next.RuntimeVersions)
-			s.restartMu.Unlock()
-		}
-	}
+	previousProfile, previouslySelected := agent.SelectedProfile(*s.cfg)
 	manager := s.currentManager()
 	var currentRuntime string
 	if manager != nil {
 		currentRuntime = manager.Runtime()
 	}
+	next, versionsChanged, versionErr := agent.ApplyDesiredRuntimeVersions(*s.cfg, response.DesiredRuntimeVersions, s.configPath)
+	var releaseInvalidated bool
+	if versionErr == nil {
+		if versionsChanged {
+			// The persisted change may arrive while another restart owns the slot.
+			changes := changedRuntimeVersions(previousVersions, next.RuntimeVersions)
+			if changes&strataVersionChange != 0 && previouslySelected && previousProfile.Runtime == "strata" {
+				s.invalidateStrataReleaseLocked(manager)
+				releaseInvalidated = true
+			}
+			s.restartMu.Lock()
+			s.pendingRuntimeVersions |= changes
+			s.restartMu.Unlock()
+		}
+		*s.cfg = next
+	}
 	next, _, profilesRestart, err := agent.ApplyDesiredProfilesForRuntime(*s.cfg, response.DesiredProfiles, s.configPath, currentRuntime)
 	if err == nil {
 		if profilesRestart {
 			s.assignmentEpoch++
-			if currentRuntime == "strata" && selectedProfileKey(*s.cfg) != selectedProfileKey(next) {
+			if currentRuntime == "strata" && selectedProfileKey(*s.cfg) != selectedProfileKey(next) && !releaseInvalidated {
 				profile, selected := agent.SelectedProfile(next)
-				if live, ok := manager.(strataReconcileRuntime); ok && selected && !reactivated && live.ResumeLiveProfile(profile) {
+				if direct, ok := manager.(*agent.StrataManager); ok && selected && profile.Runtime == "strata" && !direct.MatchesRelease(next.RuntimeVersions.Strata) {
+					// A release can be persisted while another runtime is selected.
+					// Never restore a still-draining older Strata on reassignment.
+					direct.InvalidateRelease()
+					s.loadState.Clear()
+				} else if live, ok := manager.(strataReconcileRuntime); ok && selected && !reactivated && live.ResumeLiveProfile(profile) {
 					s.loadState.SetStarting(profile)
 					s.restoredStrataEpoch = s.assignmentEpoch
 				} else {
@@ -248,6 +269,21 @@ func (s *serviceLoop) handleResponse(ctx context.Context, response agent.Heartbe
 		}
 	}
 	s.maybeSelfUpdate(ctx, response.DesiredAgentVersion)
+}
+
+// A release change only revokes the applicable assignment. Do not disturb an
+// outgoing legacy manager; the epoch already fences its pending Strata switch.
+func (s *serviceLoop) invalidateStrataReleaseLocked(manager agent.RuntimeManager) {
+	s.assignmentEpoch++
+	if manager == nil || manager.Runtime() != "strata" {
+		return
+	}
+	if direct, ok := manager.(*agent.StrataManager); ok {
+		direct.InvalidateRelease()
+	} else {
+		manager.SetState("stopping")
+	}
+	s.loadState.Clear()
 }
 
 // runtimeKindMismatch reports whether the running manager's kind disagrees with the

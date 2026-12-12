@@ -280,6 +280,49 @@ func TestREQRUN027StrataDoesNotLaunchAfterStoppingDuringPreparation(t *testing.T
 	})
 }
 
+func TestREQRUN027StrataReleaseInvalidationDiscardsLateVerifiedPreparation(t *testing.T) {
+	const model = "qwen4-35b-a3b:Balanced"
+	profile := strataProfileFixture(t, model, `{"modelRef":"qwen4-35b-a3b:Balanced","bindPort":4419,"drafting":"off","vision":"off"}`)
+	launches := make(chan strataLaunch, 1)
+	manager := managerWithStrataFixture(t, profile, "component:strata-q4-lite/strata-q4-lite", []string{"--model", "model.strata", "--ple-gguf", "ple.gguf"}, false, launches)
+	prepared := manager.prepared
+	prepared.releaseVersion, prepared.controlVersion, prepared.engineVersion = "v0.2.29", "0.1.78", "0.1.77"
+	manager.prepared = strataProvision{}
+	preparing, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	signalPreparing := sync.OnceFunc(func() { close(preparing) })
+	manager.provision = func(context.Context, string, ModelProfile) (strataProvision, error) {
+		signalPreparing()
+		<-resume // Even a successful but late result is no longer authorized.
+		return prepared, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	if err := manager.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-preparing:
+	case <-ctx.Done():
+		t.Fatal("Strata did not reach provisioning")
+	}
+	manager.InvalidateRelease()
+	release()
+	if err := manager.Stop(ctx); err != nil {
+		t.Fatalf("superseded preparation did not settle: %v", err)
+	}
+	if len(launches) != 0 || manager.TargetURL() != "" || manager.APIReady() {
+		t.Error("superseded preparation reached foreground launch or inference")
+	}
+	if metrics := manager.Metrics(); metrics.StrataReleaseVersion != "" || metrics.StrataControlVersion != "" || metrics.StrataEngineVersion != "" {
+		t.Errorf("superseded preparation published version evidence: %+v", metrics)
+	}
+	if manager.MatchesRelease("v0.2.29") || manager.ResumeLiveProfile(profile) || manager.Start(ctx) == nil {
+		t.Error("superseded manager could resume after the original release was selected again")
+	}
+}
+
 func waitForStrataLaunch(t *testing.T, ctx context.Context, launches <-chan strataLaunch) strataLaunch {
 	t.Helper()
 	select {
@@ -331,6 +374,31 @@ func startStrataLiveFixture(t *testing.T) (RuntimeManager, *atomic.Pointer[strat
 	launches := make(chan strataLaunch, 2)
 	manager := managerWithStrataFixture(t, profile, "component:strata-q4-lite", []string{"--native", "shard1.gguf", "--native-dense-gguf", "shard1.gguf", "--ple-gguf", "shard2.gguf", "--max-context", "327680"}, true, launches)
 	return manager, &live, launches, port, model
+}
+
+func TestREQNODE013StrataReportsVerifiedReleaseAndComponentVersionsWhenReady(t *testing.T) {
+	runtime, _, launches, port, model := startStrataLiveFixture(t)
+	manager := runtime.(*StrataManager)
+	prepared := manager.prepared
+	prepared.releaseVersion, prepared.controlVersion, prepared.engineVersion = "v0.2.29", "0.1.78", "0.1.77"
+	manager.prepared = strataProvision{}
+	manager.provision = func(context.Context, string, ModelProfile) (strataProvision, error) {
+		return prepared, nil
+	}
+	if metrics := manager.Metrics(); metrics.StrataReleaseVersion != "" {
+		t.Errorf("unprovisioned manager advertised the desired release: %+v", metrics)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	if err := manager.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	publishStrataReadyFixture(t, waitForStrataLaunch(t, ctx, launches), port, model)
+	awaitStrata(t, ctx, "verified provision never became ready", manager.APIReady)
+	metrics := manager.Metrics()
+	if metrics.StrataReleaseVersion != "v0.2.29" || metrics.StrataControlVersion != "0.1.78" || metrics.StrataEngineVersion != "0.1.77" {
+		t.Errorf("ready runtime did not retain all three verified versions: %+v", metrics)
+	}
 }
 
 func publishStrataReadyFixture(t *testing.T, launch strataLaunch, port int, model string) {

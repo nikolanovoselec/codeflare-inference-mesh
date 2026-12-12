@@ -124,8 +124,8 @@ function runtimeBinaryStatus(node: NodeRecord, desired: RuntimeBinaryVersions) {
   const runtime = (metrics.runtimeKind === 'strata' || node.runtime === 'strata') ? 'strata'
     : (metrics.runtimeKind === 'llamacpp' || node.runtime === 'llamacpp') ? 'llamacpp'
     : (metrics.runtimeKind === 'vllm' || node.runtime === 'vllm') ? 'vllm' : 'meshllm'
-  const desiredVersion = runtime === 'strata' ? undefined : desired[runtime]
-  const installedVersion = runtime === 'strata' ? metrics.strataControlVersion : runtime === 'llamacpp' ? metrics.llamacppVersion : runtime === 'vllm' ? metrics.vllmVersion : metrics.meshllmVersion
+  const desiredVersion = desired[runtime]
+  const installedVersion = runtime === 'strata' ? metrics.strataReleaseVersion : runtime === 'llamacpp' ? metrics.llamacppVersion : runtime === 'vllm' ? metrics.vllmVersion : metrics.meshllmVersion
   // An install failure is what the agent reports as dependency-missing (its installer
   // wraps every failure into that state). Startup stderr chatter on a runtime that has
   // not reported its version yet is not an install failure — that node stays pending.
@@ -135,7 +135,7 @@ function runtimeBinaryStatus(node: NodeRecord, desired: RuntimeBinaryVersions) {
     : (failed ? 'failed' : (installedVersion ? 'installed' : 'pending'))
   return {
     runtime,
-    ...(desiredVersion !== undefined ? { desiredVersion } : {}),
+    desiredVersion,
     installedVersion: installedVersion ?? null,
     state,
     error: failed ? (metrics.lastError || metrics.runtimeDetail || null) : null

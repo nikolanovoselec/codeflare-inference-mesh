@@ -63,7 +63,8 @@ func TestREQNODE002ClaimStoresCredentialsAndHeartbeatPayload(t *testing.T) {
 					t.Fatalf("missing setup token")
 				}
 				_ = json.NewDecoder(r.Body).Decode(&claimed)
-				_ = json.NewEncoder(w).Encode(ClaimResponse{NodeID: "node-a", NodeToken: "node-token", UpstreamToken: "upstream-token", DesiredRuntimeVersions: RuntimeBinaryVersions{MeshLLM: "v0.73.0", LlamaCpp: "b9912"}})
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"nodeId":"node-a","nodeToken":"node-token","upstreamToken":"upstream-token","desiredRuntimeVersions":{"meshllm":"v0.73.0","llamacpp":"b9912","strata":"v0.2.28"}}`)
 				return
 			}
 			if r.URL.Path == "/node/heartbeat" {
@@ -99,6 +100,17 @@ func TestREQNODE002ClaimStoresCredentialsAndHeartbeatPayload(t *testing.T) {
 		}
 		if loaded.NodeID != "node-a" || loaded.RuntimeVersions.MeshLLM != "v0.73.0" || loaded.RuntimeVersions.LlamaCpp != "b9912" {
 			t.Fatalf("config was not saved")
+		}
+		versions, err := json.Marshal(loaded.RuntimeVersions)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var saved map[string]string
+		if err := json.Unmarshal(versions, &saved); err != nil {
+			t.Fatal(err)
+		}
+		if got := saved["strata"]; got != "v0.2.28" {
+			t.Errorf("reloaded Strata selection = %q, want v0.2.28 from claim", got)
 		}
 		_, err = client.Heartbeat(context.Background(), cfg.NodeToken, HeartbeatFromConfig(cfg, RuntimeMetrics("ready", "codeflare-mesh", 0), 0, HeartbeatIdentity{AgentVersion: "v-test"}))
 		if err != nil {
@@ -145,6 +157,34 @@ func TestREQNODE013AppliesDesiredRuntimeVersions(t *testing.T) {
 	}
 	if changed {
 		t.Fatalf("empty desired versions should not rewrite config")
+	}
+}
+
+func TestREQNODE013HeartbeatKeepsStrataReleaseAndComponentVersionsSeparate(t *testing.T) {
+	// Model the evidence from the verified baseline bundle. The heartbeat wire
+	// contract must carry all three observations, not substitute one for another.
+	var observed NodeMetrics
+	if err := json.Unmarshal([]byte(`{"runtimeKind":"strata","runtimeState":"ready","strataReleaseVersion":"v0.2.29","strataControlVersion":"0.1.78","strataEngineVersion":"0.1.77"}`), &observed); err != nil {
+		t.Fatal(err)
+	}
+	profile := ModelProfile{ID: "strata-profile", Runtime: "strata", Active: true}
+	cfg := Config{Profiles: []ModelProfile{profile}, ActiveProfileIDs: []string{profile.ID}}
+	wire, err := json.Marshal(HeartbeatFromConfig(cfg, observed, 0, HeartbeatIdentity{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report struct {
+		Metrics struct {
+			Release string `json:"strataReleaseVersion"`
+			Control string `json:"strataControlVersion"`
+			Engine  string `json:"strataEngineVersion"`
+		} `json:"metrics"`
+	}
+	if err := json.Unmarshal(wire, &report); err != nil {
+		t.Fatal(err)
+	}
+	if got := report.Metrics; got.Release != "v0.2.29" || got.Control != "0.1.78" || got.Engine != "0.1.77" {
+		t.Errorf("heartbeat release/control/engine versions = %q/%q/%q, want v0.2.29/0.1.78/0.1.77", got.Release, got.Control, got.Engine)
 	}
 }
 

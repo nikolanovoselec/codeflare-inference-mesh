@@ -46,6 +46,7 @@ const (
 	meshVersionChange runtimeVersionChanges = 1 << iota
 	llamaVersionChange
 	vllmVersionChange
+	strataVersionChange
 )
 
 func changedRuntimeVersions(before, after agent.RuntimeBinaryVersions) runtimeVersionChanges {
@@ -59,6 +60,9 @@ func changedRuntimeVersions(before, after agent.RuntimeBinaryVersions) runtimeVe
 	if before.Vllm != after.Vllm {
 		changes |= vllmVersionChange
 	}
+	if agent.EffectiveStrataRelease(before.Strata) != agent.EffectiveStrataRelease(after.Strata) {
+		changes |= strataVersionChange
+	}
 	return changes
 }
 
@@ -70,7 +74,9 @@ func runtimeVersionTarget(kind string) runtimeVersionChanges {
 		return llamaVersionChange
 	case "vllm":
 		return vllmVersionChange
-	default: // Strata has no legacy binary version selector.
+	case "strata":
+		return strataVersionChange
+	default:
 		return 0
 	}
 }
@@ -418,13 +424,16 @@ func (s *serviceLoop) reconcileStrata(ctx context.Context, cfg agent.Config, epo
 		}()
 		return true
 	}
-	needsRestart := manager == nil || reactivated || s.pendingReloadNonce != ""
+	s.restartMu.Lock()
+	versionRestart := profile.Runtime == "strata" && s.pendingRuntimeVersions&strataVersionChange != 0
+	s.restartMu.Unlock()
+	needsRestart := manager == nil || reactivated || s.pendingReloadNonce != "" || versionRestart
 	var state string
 	if manager != nil {
 		state = manager.State()
 		desired := profileKey(profile)
 		needsRestart = needsRestart || profile.Runtime != "strata" || desired != s.loadState.TargetKey() || state == "failed" || state == "dependency-missing" || state == "stopping" || state == "deactivated"
-		if direct, ok := manager.(*agent.StrataManager); ok && !direct.MatchesProfile(profile) {
+		if direct, ok := manager.(*agent.StrataManager); ok && (!direct.MatchesProfile(profile) || !direct.MatchesRelease(cfg.RuntimeVersions.Strata)) {
 			needsRestart = true
 		}
 	}
@@ -575,7 +584,8 @@ func (s *serviceLoop) finishStrataRestart(ctx context.Context, cfg agent.Config,
 		return
 	}
 	current, ok := agent.SelectedProfile(*s.cfg)
-	if ctx.Err() != nil || s.strataDeactivated.Load() || !ok || profileKey(profile) != profileKey(current) {
+	if ctx.Err() != nil || s.strataDeactivated.Load() || !ok || profileKey(profile) != profileKey(current) ||
+		agent.EffectiveStrataRelease(cfg.RuntimeVersions.Strata) != agent.EffectiveStrataRelease(s.cfg.RuntimeVersions.Strata) {
 		return
 	}
 	s.activeRequests.Reset()

@@ -15,6 +15,7 @@ import (
  "path"
  "path/filepath"
  "runtime"
+ "slices"
  "strconv"
  "strings"
  "time"
@@ -25,13 +26,25 @@ const strataReleases = "https://github.com/Niko1221/Strata/releases/download/"
 type strataPackage struct {
  version, release, name, sha256, manifest string
  size, unpacked int64
+ minDriver, architectures string
 }
 
 // Package digests and lengths are from the Ed25519-verified v0.2.29 stable
 // feed (key 5d1bc23abbeffd0d). No runtime feed or package URL override.
-var strataControl = strataPackage{"0.1.78","v0.2.29","strata-control-0.1.78-linux-x86_64.tar.gz","5b240a63b304ef15f5d02eb7997ff4a3a58aaa01675b412de74243d9f169eaa8","",96682154,340573075}
-var strataShapeEngine = strataPackage{"0.1.77","v0.2.29","strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda13.tar.gz","d158125045a892f4e403f633b00c272c32ff5de99dbc5c36f4581b9a098c7c41","56c8574b2813acf62be5f1296e6f772fd99f81742f99328176256b6a81b3ee57",717974995,1242693476}
-var strataGenericEngine = strataPackage{"0.1.73","v0.2.25","strata-engine-0.1.73-linux-x86_64-cuda-cuda13.tar.gz","cb26b74a4e62b0f820e600e3dad0d30d33bb69f8de0f2ad3916f9c882cee41a2","fd6857cf7c0ae10b184691c043cf2fbc82e4474e9232fd0e5e154340b10344e3",612551028,975540386}
+var strataControl = strataPackage{
+ version: "0.1.78", release: strataBaselineRelease, name: "strata-control-0.1.78-linux-x86_64.tar.gz",
+ sha256: "5b240a63b304ef15f5d02eb7997ff4a3a58aaa01675b412de74243d9f169eaa8", size: 96682154, unpacked: 340573075,
+}
+var strataShapeEngine = strataPackage{
+ version: "0.1.77", release: strataBaselineRelease, name: "strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda13.tar.gz",
+ sha256: "d158125045a892f4e403f633b00c272c32ff5de99dbc5c36f4581b9a098c7c41", manifest: "56c8574b2813acf62be5f1296e6f772fd99f81742f99328176256b6a81b3ee57",
+ size: 717974995, unpacked: 1242693476, minDriver: "580.65", architectures: "sm_75 sm_86 sm_89 sm_120 compute_120",
+}
+var strataGenericEngine = strataPackage{
+ version: "0.1.73", release: "v0.2.25", name: "strata-engine-0.1.73-linux-x86_64-cuda-cuda13.tar.gz",
+ sha256: "cb26b74a4e62b0f820e600e3dad0d33bb69f8de0f2ad3916f9c882cee41a2", manifest: "fd6857cf7c0ae10b184691c043cf2fbc82e4474e9232fd0e5e154340b10344e3",
+ size: 612551028, unpacked: 975540386, minDriver: "580.65", architectures: "sm_75 sm_86 sm_89 sm_120 compute_120",
+}
 
 type strataContextReader struct { ctx context.Context; src io.Reader }
 func (r strataContextReader) Read(b []byte)(int,error){if err:=r.ctx.Err();err!=nil{return 0,err};return r.src.Read(b)}
@@ -64,7 +77,11 @@ func ensureStrataArchive(ctx context.Context,dest string,size int64,digest strin
 func fetchStrata(ctx context.Context, rawURL string) (io.ReadCloser,error) {
  req,err:=http.NewRequestWithContext(ctx,http.MethodGet,rawURL,nil);if err!=nil{return nil,err}
  client:=&http.Client{CheckRedirect:func(r *http.Request, via []*http.Request)error{
-  if len(via)>=10 || r.URL.Scheme!="https" {return fmt.Errorf("Strata download redirect refused")};return nil
+  if len(via)>=10 || r.URL.Scheme!="https" {return fmt.Errorf("Strata download redirect refused")}
+  if strings.HasPrefix(rawURL, strataReleases) && !oneOf(r.URL.Host, "release-assets.githubusercontent.com", "objects.githubusercontent.com") {
+   return fmt.Errorf("Strata publisher redirect refused")
+  }
+  return nil
  }}
  resp,err:=client.Do(req);if err!=nil{return nil,fmt.Errorf("Strata publisher request failed: %s",req.URL.Hostname())}
  if resp.StatusCode!=http.StatusOK{resp.Body.Close();return nil,fmt.Errorf("Strata publisher %s returned HTTP %d",req.URL.Hostname(),resp.StatusCode)}
@@ -125,24 +142,76 @@ func validateStrataPlatform(goos,goarch string,cuda bool)error{
  if !cuda{return fmt.Errorf("Strata requires compatible NVIDIA CUDA hardware and driver")};return nil
 }
 
-func strataHardware(ctx context.Context, gpu *int) error {
- if err:=validateStrataPlatform(runtime.GOOS,runtime.GOARCH,true);err!=nil{return err}
- probe,cancel:=context.WithTimeout(ctx,10*time.Second);defer cancel()
- args:=[]string{"--query-gpu=driver_version,compute_cap","--format=csv,noheader,nounits"}
- if gpu!=nil{args=append(args,"-i",strconv.Itoa(*gpu))}
- out,err:=exec.CommandContext(probe,"nvidia-smi",args...).Output();if err!=nil{return validateStrataPlatform(runtime.GOOS,runtime.GOARCH,false)}
- // The pin's signed feed lists native sm_75/86/89/120 and compute_120 PTX.
- // Reject mixed unsupported devices without explicit GPU selection: setup
- // can otherwise choose a different device from the one that passed probing.
- rows:=strings.Split(strings.TrimSpace(string(out)),"\n")
- for _,row:=range rows {
-  driver,cc,_:=strings.Cut(row,",");bits:=strings.Split(strings.TrimSpace(driver),".")
-  if len(bits)<2{return fmt.Errorf("Strata requires NVIDIA driver 580.65 or newer")}
-  major,_:=strconv.Atoi(bits[0]);minor,_:=strconv.Atoi(bits[1]);
-  if major<580 || (major==580 && minor<65){return fmt.Errorf("Strata requires NVIDIA driver 580.65 or newer")}
-  if !oneOf(strings.TrimSpace(cc),"7.5","8.6","8.9","12.0"){return fmt.Errorf("Strata CUDA13 pin does not include NVIDIA compute capability %s",strings.TrimSpace(cc))}
- }
- return nil
+type strataGPU struct {
+	driver     [3]int
+	capability string
+}
+
+func parseStrataDriver(version string) (result [3]int, ok bool) {
+	parts := strings.Split(version, ".")
+	if len(parts) < 2 || len(parts) > len(result) {
+		return result, false
+	}
+	for i, part := range parts {
+		if part == "" || len(part) > 15 || strings.IndexFunc(part, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+			return result, false
+		}
+		n, err := strconv.Atoi(part)
+		if err != nil {
+			return result, false
+		}
+		result[i] = n
+	}
+	return result, true
+}
+
+func strataHardware(ctx context.Context, gpu *int) ([]strataGPU, error) {
+	if err := validateStrataPlatform(runtime.GOOS, runtime.GOARCH, true); err != nil {
+		return nil, err
+	}
+	probe, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	args := []string{"--query-gpu=driver_version,compute_cap", "--format=csv,noheader,nounits"}
+	if gpu != nil {
+		args = append(args, "-i", strconv.Itoa(*gpu))
+	}
+	out, err := exec.CommandContext(probe, "nvidia-smi", args...).Output()
+	if err != nil {
+		return nil, validateStrataPlatform(runtime.GOOS, runtime.GOARCH, false)
+	}
+	var devices []strataGPU
+	for _, row := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		driver, cc, _ := strings.Cut(row, ",")
+		version, ok := parseStrataDriver(strings.TrimSpace(driver))
+		if !ok || slices.Compare(version[:], []int{580, 65, 0}) < 0 {
+			return nil, fmt.Errorf("Strata requires NVIDIA driver 580.65 or newer")
+		}
+		capability := strings.TrimSpace(cc)
+		if !oneOf(capability, "7.5", "8.6", "8.9", "12.0") {
+			return nil, fmt.Errorf("Strata CUDA13 does not support NVIDIA compute capability %s", capability)
+		}
+		devices = append(devices, strataGPU{version, capability})
+	}
+	return devices, nil
+}
+
+func checkStrataEngineHardware(pin strataPackage, devices []strataGPU) error {
+	minimum, ok := parseStrataDriver(pin.minDriver)
+	if !ok {
+		return fmt.Errorf("invalid Strata engine minimum NVIDIA driver")
+	}
+	archs := strings.Fields(pin.architectures)
+	// Without explicit GPU selection, setup can choose any observed GPU.
+	for _, device := range devices {
+		if slices.Compare(device.driver[:], minimum[:]) < 0 {
+			return fmt.Errorf("selected Strata engine requires NVIDIA driver %s or newer", pin.minDriver)
+		}
+		arch := strings.ReplaceAll(device.capability, ".", "")
+		if !slices.Contains(archs, "sm_"+arch) && !slices.Contains(archs, "compute_"+arch) {
+			return fmt.Errorf("selected Strata engine does not include NVIDIA compute capability %s", device.capability)
+		}
+	}
+	return nil
 }
 
 func strataEnv(root,install,components string) []string {

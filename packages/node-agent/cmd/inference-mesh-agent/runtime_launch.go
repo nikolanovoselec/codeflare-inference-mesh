@@ -236,13 +236,14 @@ func meshFlavorFlag(cfg agent.Config) string {
 }
 
 func startStrataRuntime(ctx context.Context, cfg agent.Config, profile agent.ModelProfile, _ *agent.MeshBootstrap) (agent.RuntimeManager, string, error) {
- manager := agent.NewStrataManager(profile, cfg.DataDir)
+ manager := agent.NewStrataManagerForRelease(profile, cfg.DataDir, cfg.RuntimeVersions.Strata)
  if err := manager.Start(ctx); err != nil { return nil, "", err }
  return manager, "", nil
 }
 
-func restartStrataRuntime(ctx context.Context, _ agent.Config, profile agent.ModelProfile, manager agent.RuntimeManager) (string, error) {
+func restartStrataRuntime(ctx context.Context, cfg agent.Config, profile agent.ModelProfile, manager agent.RuntimeManager) (string, error) {
  direct, ok := manager.(*agent.StrataManager)
  if !ok { return "", fmt.Errorf("no restart path for Strata manager") }
+ if !direct.MatchesRelease(cfg.RuntimeVersions.Strata) { return "", fmt.Errorf("Strata release change requires a replacement manager") }
  return "", direct.RestartWithProfile(ctx, profile)
 }

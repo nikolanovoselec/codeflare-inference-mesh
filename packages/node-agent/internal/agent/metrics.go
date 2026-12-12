@@ -33,6 +33,7 @@ type NodeMetrics struct {
 	MeshLLMVersion            string   `json:"meshllmVersion,omitempty"`
 	LlamaCppVersion           string   `json:"llamacppVersion,omitempty"`
 	VllmVersion               string   `json:"vllmVersion,omitempty"`
+ StrataReleaseVersion string `json:"strataReleaseVersion,omitempty"`
  StrataControlVersion string `json:"strataControlVersion,omitempty"`
  StrataEngineVersion string `json:"strataEngineVersion,omitempty"`
  StrataContextWindow int `json:"strataContextWindow,omitempty"`

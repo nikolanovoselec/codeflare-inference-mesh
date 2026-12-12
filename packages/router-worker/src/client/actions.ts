@@ -404,10 +404,11 @@ export const CLIENT_ACTIONS = `\
       const meshllm = byId(config.runtimeVersion.meshllmSelectId);
       const llamacpp = byId(config.runtimeVersion.llamacppSelectId);
       const vllm = byId(config.runtimeVersion.vllmSelectId);
-      // The vllm key rides only when a version is actually selected: an empty
-      // select (list response without vllm) must mean "leave as-is", not a 400.
+      const strata = byId(config.runtimeVersion.strataSelectId);
+      // An absent or empty optional selector means leave that version as-is.
       const versionsBody = { meshllm: meshllm ? meshllm.value : '', llamacpp: llamacpp ? llamacpp.value : '' };
       if (vllm && vllm.value) versionsBody.vllm = vllm.value;
+      if (strata && strata.value) versionsBody.strata = strata.value;
       await request('/admin/runtime-versions', { method: 'POST', headers: headers(true), body: JSON.stringify(versionsBody) });
       setOutput(out, 'Runtime versions saved.');
   });

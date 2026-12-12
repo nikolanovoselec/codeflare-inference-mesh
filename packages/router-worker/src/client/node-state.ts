@@ -168,7 +168,7 @@ export const CLIENT_NODE_STATE = `\
     const metrics = node.metrics || {};
     const runtime = metrics.runtimeKind === 'strata' || node.runtime === 'strata' ? 'strata' : metrics.runtimeKind === 'llamacpp' || node.runtime === 'llamacpp' ? 'llamacpp' : (metrics.runtimeKind === 'vllm' || node.runtime === 'vllm' ? 'vllm' : 'meshllm');
     const desired = lastStatus && lastStatus.desiredRuntimeVersions ? lastStatus.desiredRuntimeVersions[runtime] : '';
-    const installed = node.runtimeInstall && node.runtimeInstall.installedVersion ? node.runtimeInstall.installedVersion : (runtime === 'strata' ? metrics.strataControlVersion : runtime === 'llamacpp' ? metrics.llamacppVersion : (runtime === 'vllm' ? metrics.vllmVersion : metrics.meshllmVersion));
+    const installed = node.runtimeInstall && node.runtimeInstall.installedVersion ? node.runtimeInstall.installedVersion : (runtime === 'strata' ? metrics.strataReleaseVersion : runtime === 'llamacpp' ? metrics.llamacppVersion : (runtime === 'vllm' ? metrics.vllmVersion : metrics.meshllmVersion));
     if (node.deactivated) return { runtime: runtime, desiredVersion: desired || '', installedVersion: installed || null, state: 'paused', error: null };
     const error = currentRuntimeError(metrics);
     // Install failure = the agent's dependency-missing state; startup stderr chatter on a

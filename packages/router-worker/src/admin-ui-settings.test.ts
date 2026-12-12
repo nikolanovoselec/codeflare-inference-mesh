@@ -114,6 +114,49 @@ describe('settings, API keys and version control contracts', () => {
     expect(JSON.parse(String(call?.init?.body))).toMatchObject({ vllm: 'v0.27.0' })
   })
 
+  it('REQ-ADM-033 renders Strata bundle tags and applies the selection with the other runtime versions', async () => {
+    const harness = await dashboardHarness({ respond: (path, init) => {
+      if (path !== '/admin/runtime-versions') return undefined
+      if (init?.method === 'POST') return Response.json({ ok: true })
+      return Response.json({
+        meshllm: { tags: ['v0.73.0'], desired: 'v0.73.0', stale: false },
+        llamacpp: { tags: ['b9912'], desired: 'b9912', stale: false },
+        vllm: { tags: ['v0.27.1'], desired: 'v0.27.1', stale: false },
+        strata: { tags: ['v0.2.29', 'v0.2.28'], desired: 'v0.2.29', stale: false }
+      })
+    } })
+
+    const select = harness.byId('runtime-strata-version-select')
+    expect(select.disabled).toBe(false)
+    expect(select.children.filter((option) => option.tagName === 'option').map((option) => option.value)).toEqual(['v0.2.29', 'v0.2.28'])
+    expect(select.value).toBe('v0.2.29')
+    select.value = 'v0.2.28'
+    await harness.clickAction('runtime-versions-set', { out: 'runtime-version-output' })
+    await harness.flush(3)
+
+    const call = harness.fetchCalls.find((entry) => entry.path === '/admin/runtime-versions' && entry.init?.method === 'POST')
+    expect(call, 'the existing apply action saves all four selections').toBeDefined()
+    expect(JSON.parse(String(call?.init?.body))).toEqual({ meshllm: 'v0.73.0', llamacpp: 'b9912', vllm: 'v0.27.1', strata: 'v0.2.28' })
+  })
+
+  it('REQ-ADM-033 shows an unavailable desired Strata release without applying a fallback', async () => {
+    const harness = await dashboardHarness({ respond: (path, init) => {
+      if (path !== '/admin/runtime-versions') return undefined
+      if (init?.method === 'POST') return Response.json({ ok: true })
+      return Response.json({
+        meshllm: { tags: ['v0.73.0'], desired: 'v0.73.0', stale: false },
+        llamacpp: { tags: ['b9912'], desired: 'b9912', stale: false },
+        vllm: { tags: ['v0.27.1'], desired: 'v0.27.1', stale: false },
+        strata: { tags: ['v0.2.29'], desired: 'v0.2.28', stale: true }
+      })
+    } })
+    const select = harness.byId(ADMIN_UI_RUNTIME_VERSION.strataSelectId)
+    expect(select.children.find((option) => option.value === select.value)?.textContent).toBe('v0.2.28 (unavailable)')
+    await harness.clickAction('runtime-versions-set', { out: 'runtime-version-output' })
+    const saved = harness.fetchCalls.find((entry) => entry.path === '/admin/runtime-versions' && entry.init?.method === 'POST')
+    expect(JSON.parse(String(saved?.init?.body))).not.toHaveProperty('strata')
+  })
+
   it('REQ-NODE-014 renders the MeshLLM binary source selector and switches source on change', async () => {
     const harness = await dashboardHarness({ respond: (path, init) => {
       const method = (init && init.method) || 'GET'

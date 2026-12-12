@@ -25,6 +25,8 @@ type StrataManager struct {
  mu sync.Mutex
  profile ModelProfile
  dataDir string
+ release string
+ releaseInvalidated bool
  prepared strataProvision
  provision func(context.Context, string, ModelProfile) (strataProvision, error)
  launch meshLauncher
@@ -50,15 +52,25 @@ type strataLifetime struct {
 
 var _ RuntimeManager = (*StrataManager)(nil)
 
-func NewStrataManager(profile ModelProfile,dataDir string)*StrataManager {
- m:=newStrataManager(profile,"","","",launchStrataProcess)
- m.dataDir=dataDir
- return m
+func NewStrataManager(profile ModelProfile, dataDir string) *StrataManager {
+	return NewStrataManagerForRelease(profile, dataDir, "")
 }
 
-func newStrataManager(profile ModelProfile,prepared,control,root string,launch meshLauncher)*StrataManager {
- return &StrataManager{profile:profile,prepared:strataProvision{prepared:prepared,control:control,root:root},provision:provisionStrata,launch:launch,state:"stopped",
-  client:&http.Client{Timeout:2*time.Second, Transport:&http.Transport{DisableKeepAlives:true},CheckRedirect:func(*http.Request,[]*http.Request)error{return http.ErrUseLastResponse}}}
+func NewStrataManagerForRelease(profile ModelProfile, dataDir, tag string) *StrataManager {
+	m := newStrataManager(profile, "", "", "", launchStrataProcess)
+	m.dataDir = dataDir
+	m.release = EffectiveStrataRelease(tag)
+	return m
+}
+
+func newStrataManager(profile ModelProfile, prepared, control, root string, launch meshLauncher) *StrataManager {
+	m := &StrataManager{profile: profile, release: strataBaselineRelease,
+		prepared: strataProvision{prepared: prepared, control: control, root: root}, launch: launch, state: "stopped",
+		client: &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	m.provision = func(ctx context.Context, dataDir string, p ModelProfile) (strataProvision, error) {
+		return provisionStrata(ctx, dataDir, p, m.release)
+	}
+	return m
 }
 
 func (m *StrataManager) Runtime()string{return "strata"}
@@ -91,6 +103,26 @@ func (m *StrataManager) blockLifetimeLocked() {
 	}
 }
 
+// InvalidateRelease permanently revokes this manager before a new desired
+// release can be observed. An A -> B -> A directive cannot revive stale work.
+func (m *StrataManager) InvalidateRelease() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.releaseInvalidated = true
+	m.state = "stopping"
+	m.blockLifetimeLocked()
+	m.live = NodeMetrics{}
+	if m.lifetime != nil && m.lifetime.proc == nil {
+		m.lifetime.cancel()
+	}
+}
+
+func (m *StrataManager) MatchesRelease(tag string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !m.releaseInvalidated && m.release == EffectiveStrataRelease(tag)
+}
+
 // PauseForReconcile closes ingress and revokes foreground launch pending
 // Stop authorization. Only an unblocked process that has served can resume.
 func (m *StrataManager) PauseForReconcile(state string) {
@@ -114,7 +146,7 @@ func (m *StrataManager) ResumeLiveProfile(profile ModelProfile) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	run := m.lifetime
-	if run == nil || !run.assignmentPaused || run.stopping || !m.matchesProfileLocked(profile) {
+	if m.releaseInvalidated || run == nil || !run.assignmentPaused || run.stopping || !m.matchesProfileLocked(profile) {
 		return false
 	}
 	run.assignmentPaused = false
@@ -139,13 +171,13 @@ func (m *StrataManager) Metrics()NodeMetrics{
 }
 
 func (m *StrataManager) clearReady(){
- control,engine:=m.live.StrataControlVersion,m.live.StrataEngineVersion
- m.live=NodeMetrics{StrataControlVersion:control,StrataEngineVersion:engine}
+ m.live=NodeMetrics{StrataReleaseVersion:m.live.StrataReleaseVersion, StrataControlVersion:m.live.StrataControlVersion, StrataEngineVersion:m.live.StrataEngineVersion}
 }
 
 func (m *StrataManager) Start(ctx context.Context)error{
  if err:=ctx.Err();err!=nil{return err}
  m.mu.Lock();defer m.mu.Unlock()
+ if m.releaseInvalidated{return fmt.Errorf("Strata manager release was superseded")}
  if m.lifetime!=nil{if m.lifetime.stopping{return ErrStopInProgress};return nil}
  m.log.ResetLifecycle();m.live=NodeMetrics{};m.lastError="";m.state="downloading"
  lifeCtx,cancel:=context.WithCancel(context.Background())
@@ -174,9 +206,12 @@ func (m *StrataManager) run(ctx context.Context,run *strataLifetime,p ModelProfi
   prepared,runErr=m.provision(prep,m.dataDir,p)
   cancel()
   m.mu.Lock()
-  if prepared.control!=""{m.live.StrataControlVersion=strataControl.version}
-  m.live.StrataEngineVersion=prepared.engineVersion
-  if runErr==nil || errors.Is(runErr,ErrRuntimeDependencyMissing){compat:=runErr==nil;m.compatible=&compat}
+  if !m.releaseInvalidated {
+   m.live.StrataReleaseVersion=prepared.releaseVersion
+   m.live.StrataControlVersion=prepared.controlVersion
+   m.live.StrataEngineVersion=prepared.engineVersion
+   if runErr==nil || errors.Is(runErr,ErrRuntimeDependencyMissing){compat:=runErr==nil;m.compatible=&compat}
+  }
   m.mu.Unlock()
   if runErr!=nil{return}
  }
@@ -244,7 +279,9 @@ func (m *StrataManager) run(ctx context.Context,run *strataLifetime,p ModelProfi
     }else{
      if !hasReady{check.Stop();hasReady=true}
      run.served = true
-     live.StrataControlVersion=m.live.StrataControlVersion;live.StrataEngineVersion=m.live.StrataEngineVersion
+     live.StrataReleaseVersion=m.live.StrataReleaseVersion
+     live.StrataControlVersion=m.live.StrataControlVersion
+     live.StrataEngineVersion=m.live.StrataEngineVersion
      m.live=live;m.state="ready";m.lastError=""
     }
    }

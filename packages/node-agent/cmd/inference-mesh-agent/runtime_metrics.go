@@ -48,7 +48,8 @@ func runtimeMetrics(manager agent.RuntimeManager, loadState *runtimeLoadState, c
   metrics := strata.Metrics()
   metrics.ActiveRequests = active
   selected, ok := agent.SelectedProfile(cfg)
-  if !ok || !strata.MatchesProfile(selected) {
+  if !ok || !strata.MatchesProfile(selected) || !strata.MatchesRelease(cfg.RuntimeVersions.Strata) {
+   metrics.StrataReleaseVersion = ""
    metrics.LoadedProfileID = ""
    metrics.LoadedProfileVersion = 0
    metrics.LoadedModel = ""

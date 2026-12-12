@@ -4,8 +4,8 @@
  * One slice of the control-plane suite; shared fixtures live in
  * `./router-test-support`.
  */
-import { bearer, mintKey, routerFixture } from './router-test-support'
-import { createTokenRecord } from './auth'
+import { bearer, heartbeatBody, mintKey, routerFixture } from './router-test-support'
+import { createTokenRecord, hashToken } from './auth'
 import { describe, expect, it } from 'vitest'
 import { nodeFixture } from './test-helpers'
 
@@ -27,6 +27,31 @@ describe('control-plane API: node listing and lifecycle', () => {
 
     expect(statusBody.runtimeInstalls).toContainEqual(expect.objectContaining({ nodeId: 'node-a', runtime: 'llamacpp', desiredVersion: 'b9912', installedVersion: null, state: 'failed', error: 'llama-server checksum mismatch' }))
     expect(nodesBody.nodes[0]?.runtimeInstall).toMatchObject({ runtime: 'llamacpp', desiredVersion: 'b9912', installedVersion: null, state: 'failed', error: 'llama-server checksum mismatch' })
+  })
+
+  it.each([true, false])('REQ-ADM-033 projects the installed Strata bundle only when an authenticated heartbeat reports its release tag (%s)', async (reportsReleaseTag) => {
+    const { router, store } = routerFixture()
+    const key = await mintKey(router)
+    await store.upsertNode(nodeFixture({ nodeTokenVerifier: await hashToken('node-secret') }))
+    const metrics = { strataControlVersion: '0.1.78', strataEngineVersion: '0.1.77' }
+    const observed = reportsReleaseTag ? { ...metrics, strataReleaseVersion: 'v0.2.28' } : metrics
+    const heartbeat = await router(new Request('https://router.test/node/heartbeat', {
+      method: 'POST',
+      headers: { ...bearer('node-secret'), 'content-type': 'application/json' },
+      body: heartbeatBody({ runtime: 'strata', activeProfileIds: [], metrics: { runtimeKind: 'strata', runtimeState: 'ready', activeRequests: 0, ...observed } })
+    }))
+    expect(heartbeat.status).toBe(200)
+
+    const admin = await router(new Request('https://router.test/admin/status', { headers: bearer('admin-secret') }))
+    const status = await router(new Request('https://router.test/api/v1/status', { headers: bearer(key.token) }))
+    const node = await router(new Request('https://router.test/api/v1/nodes/node-a', { headers: bearer(key.token) }))
+    expect([admin.status, status.status, node.status]).toEqual([200, 200, 200])
+    const expectedInstall = { runtime: 'strata', desiredVersion: 'v0.2.29', installedVersion: reportsReleaseTag ? 'v0.2.28' : null, state: reportsReleaseTag ? 'installed' : 'pending', error: null }
+    const adminBody = await admin.json() as { nodes: unknown[] }
+    expect(adminBody.nodes).toContainEqual(expect.objectContaining({ id: 'node-a', runtimeInstall: expectedInstall, metrics: expect.objectContaining(observed) }))
+    const statusBody = await status.json() as { runtimeInstalls: unknown[] }
+    expect(statusBody.runtimeInstalls).toContainEqual({ nodeId: 'node-a', ...expectedInstall })
+    expect(await node.json()).toMatchObject({ node: { id: 'node-a', runtimeInstall: expectedInstall, metrics: observed } })
   })
 
   it('REQ-API-002 REQ-ADM-030 deactivates and reactivates a node over the automation API', async () => {

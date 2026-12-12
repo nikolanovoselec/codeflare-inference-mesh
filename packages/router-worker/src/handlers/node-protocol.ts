@@ -1,5 +1,6 @@
 /** The machine protocol: how an agent claims a slot, reports in, and leaves. */
 import { activeMeshllmRepository, desiredRuntimeVersions } from '../runtime-versions'
+import { isStrataReleaseTag } from '../strata-releases'
 import { applyHeartbeatMeshState, meshBootstrapFor, type MeshBootstrapCandidate } from '../mesh-state'
 import { applyNodeVramOverride } from '../profile-config'
 import { authenticateTokenByNode } from '../auth-gates'
@@ -239,6 +240,7 @@ function validNodeMetrics(metrics: unknown): boolean {
   if (value.apiReady !== undefined && typeof value.apiReady !== 'boolean') return false
   if (value.consoleReady !== undefined && typeof value.consoleReady !== 'boolean') return false
   if (value.readyModels !== undefined && (!Array.isArray(value.readyModels) || !value.readyModels.every((item) => typeof item === 'string'))) return false
+  if (value.strataReleaseVersion !== undefined && !isStrataReleaseTag(value.strataReleaseVersion)) return false
   for (const key of ['strataControlVersion', 'strataEngineVersion']) {
     const version = value[key]
     if (version !== undefined && (typeof version !== 'string' || version.length === 0 || version.length > 128)) return false
