@@ -239,7 +239,7 @@ func (m *StrataManager) run(ctx context.Context,run *strataLifetime,p ModelProfi
  }
  visionHint:=""
  if strings.Contains(string(rendered),`"vision":{`){visionHint="cpu";if private.Vision.GPU{visionHint="gpu"}}
- if device:=strataFlagValue(private.Args,"--vision-device");oneOf(device,"cpu","gpu"){visionHint=device}
+ if device:=strataFlagValue(private.Args,"--vision-device");nativePackName!="" && strataFlagValue(private.Args,"--vision")!="" && oneOf(device,"cpu","gpu"){visionHint=device}
  dir,err:=os.MkdirTemp(prepared.root,".serve-");if err!=nil{runErr=err;return};defer os.RemoveAll(dir)
  cfg:=filepath.Join(dir,"profile.json")
  if err:=writeStrataPrivateFile(cfg,rendered);err!=nil{runErr=err;return}
@@ -391,7 +391,7 @@ func (m *StrataManager) pollStrataLive(ctx context.Context,target,instance strin
  if ctxMax < max(strataMinContext, strataContext(p)) { return fail("effective context is below the Strata minimum or requested window") }
  if p.Strata.Parallel>0 && status.Concurrency.Serving>0 && status.Concurrency.Serving!=p.Strata.Parallel{return fail("effective parallelism differs")}
  var metrics struct {
-  Engine struct {Model string `json:"model"`; Drafting string `json:"drafting"`; VisionDevice string `json:"vision_device"`; VisionNote string `json:"vision_note"`} `json:"engine"`
+  Engine struct {Model string `json:"model"`; Drafting string `json:"drafting"`; Images json.RawMessage `json:"images"`; VisionDevice string `json:"vision_device"`; VisionNote string `json:"vision_note"`} `json:"engine"`
  }
  if err:=m.strataProbe(ctx,target,"/metrics",&metrics);err!=nil{return fail(err.Error())}
  var telemetry struct{ Instance struct{ID string `json:"id"`; State string `json:"state"`} `json:"instance"` }
@@ -406,12 +406,23 @@ func (m *StrataManager) pollStrataLive(ctx context.Context,target,instance strin
  if !oneOf(draft,"off","mtp","dflash2") {draft=""}
  image:=slices.Contains(model.Arch.Modalities,"image")
  if image!=(status.Vision.Available && status.Vision.Enabled) || status.Vision.Error!=nil{return fail("vision reports inconsistent live state")}
+ // Control 0.1.78 omits native Qwen4 from has_vision(), which feeds both public
+ // endpoints. Native engine INFO overlays /metrics with an integer images flag:
+ // 1 confirms an active reader, unlike Control's boolean capability summary.
+ if nativePackName!="" {
+  switch string(metrics.Engine.Images){
+  case "1":image=true
+  case "0":if image{return fail("vision reports inconsistent live state")}
+  }
+ }
  vision:="off"
  if image {
   switch {
   case metrics.Engine.VisionNote!="":vision="cpu"
   case oneOf(metrics.Engine.VisionDevice,"cpu","gpu"):vision=metrics.Engine.VisionDevice
-  case visionHint=="cpu":vision="cpu" // the external CPU-only reader is the launched program
+  // CPU mode is forced by the managed launch, but only evidence of a live
+  // reader (above) can establish readiness. Never infer GPU from a launch flag.
+  case visionHint=="cpu":vision="cpu"
   default:vision="" // active capability is visible, but the pinned endpoint did not prove the device
   }
  }

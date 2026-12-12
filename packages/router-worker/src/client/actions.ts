@@ -509,7 +509,7 @@ export const CLIENT_ACTIONS = `\
       }
       if (!response.ok || !response.body) {
         if (playgroundController === controller) playgroundController = null;
-        setOutput(out, 'Playground request failed (' + response.status + ').' + playgroundHint(response.status), true);
+        setOutput(out, 'Playground request failed (' + response.status + ').' + playgroundHint(response.status, request_.path === config.playground.directPath), true);
         return;
       }
       setOutput(out, '');

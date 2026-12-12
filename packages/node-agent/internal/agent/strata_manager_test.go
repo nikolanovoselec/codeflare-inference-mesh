@@ -338,7 +338,8 @@ func waitForStrataLaunch(t *testing.T, ctx context.Context, launches <-chan stra
 type strataLiveFixture struct {
 	model, modelState, drafting string
 	engineModel, instanceState  string
-	instanceID                  string
+	instanceID, visionDevice    string
+	engineImages                json.RawMessage
 	modelContext, statusContext int
 	loaded, vision              bool
 }
@@ -365,7 +366,11 @@ func (f strataLiveFixture) serve(w http.ResponseWriter, r *http.Request) {
 		if name == "" {
 			name = f.model
 		}
-		fmt.Fprintf(w, `{"engine":{"model":%q,"drafting":%q,"max_context":%d}}`, name, f.drafting, f.modelContext)
+		images := f.engineImages
+		if len(images) == 0 {
+			images = json.RawMessage("null")
+		}
+		fmt.Fprintf(w, `{"engine":{"model":%q,"drafting":%q,"max_context":%d,"images":%s,"vision_device":%q}}`, name, f.drafting, f.modelContext, images, f.visionDevice)
 	default:
 		http.NotFound(w, r)
 	}
@@ -510,6 +515,55 @@ func TestREQRUN027StrataNativeBatchReadinessChecksLaunchedPackAndInstance(t *tes
 				awaitStrata(t, ctx, "did not report the mismatched readiness evidence", func() bool { return strings.Contains(manager.LastError(), tc.wantError) })
 				if manager.APIReady() || manager.TargetURL() != "" {
 					t.Fatal("mismatched readiness evidence opened the inference target")
+				}
+			}
+		})
+	}
+}
+
+func TestREQRUN027StrataNativeCPUImageReadiness(t *testing.T) {
+	const ref, current = "qwen4-35b-a3b:Compact", "10bf71f2392a46cc95e5f87d068a0a2e"
+	const pack = "Compact.strata"
+	for _, tc := range []struct {
+		name, requested, images, device string
+		ready                           bool
+	}{
+		{name: "native CPU reader active despite Control reporting text only", requested: "cpu", images: "1", ready: true},
+		{name: "CPU reader failed to initialize", requested: "cpu", images: "0"},
+		{name: "no native engine image evidence", requested: "cpu", images: "false"},
+		{name: "engine reports GPU instead of CPU", requested: "cpu", images: "1", device: "gpu"},
+		{name: "engine still reads images when vision was turned off", requested: "off", images: "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			live := strataLiveFixture{model: ref, engineModel: pack, drafting: "mtp", engineImages: json.RawMessage(tc.images), visionDevice: tc.device,
+				instanceID: current, modelState: "loaded", modelContext: 280576, statusContext: 280576, loaded: true}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/status" {
+					fmt.Fprintf(w, `{"service":"strata","model":%q,"loaded":true,"context":{"max_positions":280576},"concurrency":{"serving":4},"vision":{"enabled":false,"available":false,"error":null}}`, ref)
+					return
+				}
+				live.serve(w, r)
+			}))
+			t.Cleanup(server.Close)
+			port := server.Listener.Addr().(*net.TCPAddr).Port
+			profile := strataProfileFixture(t, ref, fmt.Sprintf(`{"modelRef":%q,"bindPort":%d,"parallel":4,"contextWindow":280576,"drafting":"mtp","vision":%q}`, ref, port, tc.requested))
+			launches := make(chan strataLaunch, 1)
+			manager := managerWithStrataFixture(t, profile, "component:strata-q4-lite/strata-q4-lite", []string{"--model", pack, "--vision", "Vision.strata", "--mtp", "MTP.strata"}, false, launches)
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			if err := manager.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			publishStrataReadyFixture(t, waitForStrataLaunch(t, ctx, launches), port, ref)
+			if tc.ready {
+				awaitStrata(t, ctx, "native CPU vision did not become ready", manager.APIReady)
+				if got := manager.Metrics(); got.StrataVision != "cpu" || got.StrataDrafting != "mtp" || got.LoadedProfileID != profile.ID || manager.TargetURL() == "" {
+					t.Fatalf("expected CPU vision on the supervised target, got %+v", got)
+				}
+			} else {
+				awaitStrata(t, ctx, "expected a vision readiness error", func() bool { return strings.Contains(manager.LastError(), "vision") })
+				if manager.APIReady() || manager.TargetURL() != "" {
+					t.Fatal("mismatched vision evidence opened the inference target")
 				}
 			}
 		})
