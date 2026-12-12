@@ -42,7 +42,7 @@ func resolveStrataHubArtifacts(metadata io.Reader, profile ModelProfile)(strataH
  }
  if err:=json.NewDecoder(io.LimitReader(metadata,16<<20)).Decode(&info);err!=nil{return strataHubPlan{},fmt.Errorf("decode Strata Hub metadata: %w",err)}
  s:=profile.Strata
- if !strataCommit.MatchString(info.SHA) || (strataCommit.MatchString(s.Revision) && info.SHA!=s.Revision){return strataHubPlan{},fmt.Errorf("Strata Hub did not resolve the requested immutable revision")}
+ if !strataCommit.MatchString(info.SHA) || (s.ResolvedRevision!="" && info.SHA!=s.ResolvedRevision) || (strataCommit.MatchString(s.Revision) && info.SHA!=s.Revision){return strataHubPlan{},fmt.Errorf("Strata Hub did not resolve the requested immutable revision")}
  names:=make(map[string]strataHubFile,len(info.Siblings))
  for _,f:=range info.Siblings {
   if !safeStrataGGUF(f.Name) {continue}
@@ -101,10 +101,10 @@ func strataIdentity(value any) string {
 }
 
 func loadStrataHubPlan(ctx context.Context,root string,m strataModel,p ModelProfile)(strataHubPlan,error){
- ref:=p.Strata.Revision;if ref==""{ref="main"}
- // A saved profile version keeps the resolved commit on offline and ordinary
- // restarts. A new profile/version resolves a mutable ref again.
- key:=strataIdentity(struct{ID string;Version int;Settings *StrataSettings}{p.ID,p.Version,p.Strata})
+ ref:=p.Strata.ResolvedRevision
+ if !strataCommit.MatchString(ref){return strataHubPlan{},fmt.Errorf("Strata custom source is missing its assigned Hub commit")}
+ // Nodes verify the same immutable assignment; never resolve a mutable label locally.
+ key:=strataIdentity([2]string{m.repo,ref})
  local:=filepath.Join(root,"hub-refs",key+".json")
  if b,err:=os.ReadFile(local);err==nil {
   if plan,err:=resolveStrataHubArtifacts(strings.NewReader(string(b)),p);err==nil{return plan,nil}

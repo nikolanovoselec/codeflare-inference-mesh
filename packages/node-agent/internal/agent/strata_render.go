@@ -105,6 +105,17 @@ func renderStrataConfig(p ModelProfile, prepared map[string]any, root string)([]
   args=strataDropFlags(args,"--mtp","--mtp-auto","--draft-model","--draft-tap")
  case "mtp":
   if cfg["qwen4_mtp"]==nil && strataFlagValue(args,"--mtp")==""{return nil,fmt.Errorf("explicit Strata MTP was not prepared")}
+  if mtp, ok := cfg["qwen4_mtp"].(string); ok {
+   info, err := os.Stat(mtp)
+   if err != nil {return nil, err}
+   if info.IsDir() {
+    dense, err := ownedStrataPath(filepath.Join(mtp,"dense.bin"),root)
+    if err != nil {return nil,fmt.Errorf("prepared Strata MTP is missing dense.bin: %w",err)}
+    info,err=os.Stat(dense)
+    if err!=nil{return nil,err}
+   }
+   if !info.Mode().IsRegular() || info.Size()==0 {return nil, fmt.Errorf("prepared Strata MTP payload is not a nonempty file")}
+  }
   cfg["qwen4_mtp_mode"]="on";delete(cfg,"mtp")
  case "dflash2":
   if cfg["draft_model"]==nil || (m.family==strataQwen4 && cfg["draft_tap"]!="block-input"){return nil,fmt.Errorf("explicit Strata DFlash2 requires its verified drafter and tap")}

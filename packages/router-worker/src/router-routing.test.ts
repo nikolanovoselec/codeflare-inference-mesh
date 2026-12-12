@@ -1080,12 +1080,12 @@ describe('direct Strata traffic', () => {
   const modelRef = 'qwen4-35b-a3b:UD-IQ4_XS'
   const alias = 'codeflare-mesh'
 
-  async function setup(mesh?: Fetcher, strata?: Record<string, unknown>) {
+  async function setup(mesh?: Fetcher, strata?: Record<string, unknown>, ref = modelRef) {
     const { router, store } = routerFixture({ ...(mesh ? { mesh } : {}), env: { SESSION_AFFINITY_KEY: 'affinity-secret' } })
     const post = (path: string, token: string, body: unknown) => router(new Request(`https://router.test${path}`, {
       method: 'POST', headers: { ...bearer(token), 'content-type': 'application/json' }, body: JSON.stringify(body)
     }))
-    const add = await post('/admin/profiles/add', 'admin-secret', { modelRef, runtime: 'strata', mode: 'single', strata })
+    const add = await post('/admin/profiles/add', 'admin-secret', { modelRef: ref, runtime: 'strata', mode: 'single', strata })
     expect(add.status).toBe(201)
     const { profileId } = await add.json() as { profileId: string }
     expect((await post('/admin/profiles/activate', 'admin-secret', { profileId })).status).toBe(200)
@@ -1101,9 +1101,9 @@ describe('direct Strata traffic', () => {
         await store.upsertNode(nodeFixture({ id, meshIp, nodeTokenVerifier: await hashToken(token), ...nodeFields }))
       }
       const res = await post('/node/heartbeat', token, JSON.parse(heartbeatBody({
-        nodeId: id, meshIp, runtime: 'strata', runtimeModel: modelRef, activeProfileIds: [profileId], publicModels: [alias],
+        nodeId: id, meshIp, runtime: 'strata', runtimeModel: ref, activeProfileIds: [profileId], publicModels: [alias],
         metrics: {
-          runtimeKind: 'strata', runtimeState: 'ready', activeRequests: 0, apiReady: true, readyModels: [modelRef],
+          runtimeKind: 'strata', runtimeState: 'ready', activeRequests: 0, apiReady: true, readyModels: [ref],
           platform: 'linux', cudaAvailable: true, loadedProfileId: profileId, loadedProfileVersion: version,
           strataControlVersion: '0.1.78', strataEngineVersion: '0.1.77', strataContextWindow: contextWindow,
           strataDrafting: 'off', strataVision: 'off', ...metrics
@@ -1157,6 +1157,17 @@ describe('direct Strata traffic', () => {
     const response = await request()
     expect(response.status).toBe(200)
     expect(response.headers.get('x-inference-mesh-session-node')).toBe('node-a')
+    expect((await status()).profileReadiness.find((entry) => entry.profileId === profileId)?.ready).toBe(1)
+  })
+
+  it('REQ-SCH-004: Strata Auto context needs a positive live observation for status and routing', async () => {
+    const { profileId, contextWindow, request, heartbeat, status } = await setup(undefined, undefined, 'qwen:IQ2_XS')
+    expect(contextWindow).toBe(0)
+    await heartbeat('node-a', '100.64.1.10', { strataContextWindow: undefined })
+    expect((await request()).status).toBe(503)
+    expect((await status()).profileReadiness.find((entry) => entry.profileId === profileId)?.ready).toBe(0)
+    await heartbeat('node-a', '100.64.1.10', { strataContextWindow: 32768 })
+    expect((await request()).status).toBe(200)
     expect((await status()).profileReadiness.find((entry) => entry.profileId === profileId)?.ready).toBe(1)
   })
 

@@ -25,6 +25,7 @@ type strataProvision struct {
 
 func provisionStrata(ctx context.Context,dataDir string,p ModelProfile)(result strataProvision,err error){
  m,err:=validateStrataProfile(p);if err!=nil{return result,err}
+ if m.repo != "" && !strataCommit.MatchString(p.Strata.ResolvedRevision) {return result,fmt.Errorf("Strata custom source is missing its assigned Hub commit")}
  if err:=strataHardware(ctx,p.Strata.GPU);err!=nil{return result,fmt.Errorf("%w: %v",ErrRuntimeDependencyMissing,err)}
  if dataDir==""{return result,fmt.Errorf("Strata requires agent-owned storage")}
  root,err:=filepath.Abs(filepath.Join(dataDir,"strata"));if err!=nil{return result,err}
@@ -56,11 +57,20 @@ func provisionStrata(ctx context.Context,dataDir string,p ModelProfile)(result s
    files[role]=local
   }
  }
- if _,err:=renderStrataProfile(p,prepared,root);err==nil {
-  result.prepared=prepared;return result,nil
- }
+ reuse, err := reuseStrataPreparation(ctx, p, prepared, root, data)
+ if err != nil {return result, err}
+ if reuse {result.prepared=prepared;return result,nil}
  sourceCfg,err:=prepareStrataModel(ctx,p,m,controlDir,result.control,root,data,install,result.env,files);if err!=nil{return result,err}
+ var cfg map[string]any
+ if err:=json.Unmarshal(sourceCfg,&cfg);err!=nil{return result,err}
+ rendered,err:=renderStrataConfig(p,cfg,root)
+ if err!=nil{return result,err}
+ verified,err:=strataPreparedFiles(ctx,rendered,root)
+ if err!=nil{return result,err}
+ stamp,err:=json.Marshal(strataPreparationStamp{Config:strataIdentity(json.RawMessage(rendered)),Files:verified})
+ if err!=nil{return result,err}
  if err:=writeStrataPrivateFile(prepared,sourceCfg);err!=nil{return result,err}
+ if err:=writeStrataPrivateFile(prepared+".verified",stamp);err!=nil{return result,err}
  result.prepared=prepared;return result,nil
 }
 

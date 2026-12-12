@@ -150,6 +150,8 @@ export interface StrataProfileSettings {
   readonly gpu?: number
   readonly loop?: boolean
   readonly revision?: string
+  /** Publisher commit pinned by the Worker, never accepted from a mutation. */
+  readonly resolvedRevision?: string
   readonly shard1?: string
   readonly shard2?: string
   readonly projector?: string

@@ -276,7 +276,7 @@ This domain covers the local cross-platform service that registers nodes, proxie
 **Acceptance Criteria:**
 
 1. When the router's heartbeat response marks the node deactivated, the agent tears down a running mesh-llm runtime and does not relaunch it while the taint holds. <!-- @impl: packages/node-agent/cmd/inference-mesh-agent/heartbeat.go::handleResponse --> <!-- @test: packages/node-agent/cmd/inference-mesh-agent/node_protocol_test.go (TestREQNODE011DeactivatedNodeStopsRuntimeAndReactivationRelaunches) -->
-2. A deactivated node keeps heartbeating and applying router-driven self-updates; only mesh-llm launch is suppressed. <!-- @impl: packages/node-agent/cmd/inference-mesh-agent/heartbeat.go::handleResponse --> <!-- @test: packages/node-agent/cmd/inference-mesh-agent/node_protocol_test.go (TestREQNODE011DeactivatedNodeStopsRuntimeAndReactivationRelaunches) -->
+2. A deactivated node keeps heartbeating and applying router-driven self-updates; launch of its selected managed runtime is suppressed. <!-- @impl: packages/node-agent/cmd/inference-mesh-agent/heartbeat.go::handleResponse --> <!-- @test: packages/node-agent/cmd/inference-mesh-agent/node_protocol_test.go (TestREQNODE011DeactivatedNodeStopsRuntimeAndReactivationRelaunches) -->
 3. Clearing the taint relaunches the selected profile even when the desired profile set is unchanged. <!-- @impl: packages/node-agent/cmd/inference-mesh-agent/heartbeat.go::handleResponse --> <!-- @test: packages/node-agent/cmd/inference-mesh-agent/node_protocol_test.go (TestREQNODE011DeactivatedNodeStopsRuntimeAndReactivationRelaunches) -->
 
 **Constraints:** [CON-RUNTIME-001](constraints.md#con-runtime-001-runtime-boundaries)
@@ -463,8 +463,8 @@ This domain covers the local cross-platform service that registers nodes, proxie
 **Acceptance Criteria:**
 
 1. The agent verifies the pinned native Control and engine packages before running them. Unsupported hosts fail closed; corrupt or incomplete downloads do not replace a working installation. <!-- @impl: packages/node-agent/internal/agent/strata_install.go::stageStrataArchive --> <!-- @impl: packages/node-agent/internal/agent/strata_prepare.go::provisionStrata --> <!-- @test: packages/node-agent/internal/agent/strata_install_test.go (TestREQNODE018StrataStagesOnlyVerifiedNativeArchives) --> <!-- @test: packages/node-agent/internal/agent/strata_install_test.go (TestREQNODE018StrataRejectsUnsupportedPlatforms) -->
-2. Provisioning prepares the selected catalog model or immutable custom revision and required companions. It refuses missing or ambiguous artifacts instead of substituting another model. <!-- @impl: packages/node-agent/internal/agent/strata_hub.go::resolveStrataHubArtifacts --> <!-- @impl: packages/node-agent/internal/agent/strata_prepare.go::prepareStrataModel --> <!-- @test: packages/node-agent/internal/agent/strata_install_test.go (TestREQNODE018StrataResolvesImmutableHubArtifacts) -->
-3. Verified packages and prepared artifacts are reusable on subsequent starts. File corruption cannot become a cache hit, and profile withdrawal does not remove reusable artifacts. <!-- @impl: packages/node-agent/internal/agent/strata_install.go::ensureStrataArchive --> <!-- @impl: packages/node-agent/internal/agent/strata_prepare.go::provisionStrata --> <!-- @test: packages/node-agent/internal/agent/strata_install_test.go (TestREQNODE018StrataReusesVerifiedArchiveOffline) -->
+2. Provisioning prepares the selected catalog model or immutable custom revision and required companions. It refuses a different Hub commit and missing or ambiguous artifacts instead of substituting another model. <!-- @impl: packages/node-agent/internal/agent/strata_hub.go::resolveStrataHubArtifacts --> <!-- @impl: packages/node-agent/internal/agent/strata_prepare.go::prepareStrataModel --> <!-- @test: packages/node-agent/internal/agent/strata_install_test.go (TestREQNODE018StrataResolvesImmutableHubArtifacts) --> <!-- @test: packages/node-agent/internal/agent/strata_prepare_linux_test.go (TestREQNODE018StrataSetupRequiresPreparedMTPRuntime) -->
+3. Verified packages and prepared artifacts are reusable on subsequent starts. File corruption cannot become a cache hit, and profile withdrawal does not remove reusable artifacts. <!-- @impl: packages/node-agent/internal/agent/strata_install.go::ensureStrataArchive --> <!-- @impl: packages/node-agent/internal/agent/strata_prepare.go::provisionStrata --> <!-- @test: packages/node-agent/internal/agent/strata_install_test.go (TestREQNODE018StrataReusesVerifiedArchiveOffline) --> <!-- @impl: packages/node-agent/internal/agent/strata_prepared_cache.go::reuseStrataPreparation --> <!-- @test: packages/node-agent/internal/agent/strata_prepare_linux_test.go (TestREQNODE018StrataPreparedCacheRejectsMissingAndSameSizeChangedArtifacts) -->
 
 **Constraints:** [CON-REL-001](constraints.md#con-rel-001-release-artifacts-are-verifiable), [CON-RUNTIME-001](constraints.md#con-runtime-001-runtime-boundaries)
 
@@ -472,7 +472,7 @@ This domain covers the local cross-platform service that registers nodes, proxie
 
 **Dependencies:** [REQ-NODE-013](#req-node-013-runtime-binary-bootstrap), [REQ-RUN-026](runtime-profiles.md#req-run-026-direct-strata-profiles)
 
-**Verification:** Automated test
+**Verification:** Automated: [Native packages and sources](../../packages/node-agent/internal/agent/strata_install_test.go), [Prepared model cache](../../packages/node-agent/internal/agent/strata_prepare_linux_test.go)
 
 **Status:** Implemented
 

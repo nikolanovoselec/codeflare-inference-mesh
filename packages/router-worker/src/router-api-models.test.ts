@@ -297,7 +297,12 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
     prefill: 1024, conversationCacheMib: 4096, conversationCacheMinFreeMib: 12288, drafting: 'auto'
   }
   async function setup() {
-    const { router } = routerFixture()
+    let hubCommit = 'a'.repeat(40)
+    const hubRequests: string[] = []
+    const { router } = routerFixture({ strataHubFetcher: async (target) => {
+      hubRequests.push(String(target))
+      return Response.json({ sha: hubCommit })
+    } })
     const { token } = await mintKey(router)
     const post = (path: string, body: unknown, credential: string) => router(new Request(`https://router.test${path}`, {
       method: 'POST', headers: { ...bearer(credential), 'content-type': 'application/json' }, body: JSON.stringify(body)
@@ -320,8 +325,43 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
       expect(response.status).toBe(201)
       return (await response.json() as { model: { id: string } }).model
     }
-    return { add, config, list, create, mutate }
+    return { add, config, list, create, mutate, hubRequests, moveHubRef: (commit: string) => { hubCommit = commit } }
   }
+
+  it('REQ-RUN-026: pins a mutable Hub revision once and preserves the exact commit across unrelated edits', async () => {
+    const { create, config, list, hubRequests, moveHubRef } = await setup()
+    const ref = 'owner/Qwen4-35B-A3B-GGUF:IQ4_XS'
+    const model = await create({ modelRef: ref })
+    expect(model).toMatchObject({ strata: { resolvedRevision: 'a'.repeat(40) } })
+    expect(hubRequests).toEqual(['https://huggingface.co/api/models/owner/Qwen4-35B-A3B-GGUF/revision/main'])
+    moveHubRef('b'.repeat(40))
+    expect((await config(model.id, { name: 'Same source' })).status).toBe(200)
+    expect((await list()).find((entry) => entry.id === model.id)).toMatchObject({ strata: { resolvedRevision: 'a'.repeat(40) } })
+    expect((await config(model.id, { strata: { revision: 'v1.3' } })).status).toBe(200)
+    expect((await list()).find((entry) => entry.id === model.id)).toMatchObject({ strata: { revision: 'v1.3', resolvedRevision: 'b'.repeat(40) } })
+  })
+
+  it('REQ-RUN-026: does not save a custom profile when the provider cannot pin its revision', async () => {
+    const { add, list, moveHubRef } = await setup()
+    moveHubRef('not-an-immutable-commit')
+    const response = await add({ modelRef: 'owner/Qwen4-35B-A3B-GGUF:IQ4_XS' })
+    expect(response.status).toBe(502)
+    expect(await response.json()).toMatchObject({ error: 'strata_revision_unavailable' })
+    expect((await list()).map((model) => model.runtime)).not.toContain('strata')
+  })
+
+  it('REQ-RUN-026: preserves compatible saved context and prefill equal to previous defaults on a format change', async () => {
+    const { create, config } = await setup()
+    const model = await create({ strata: { contextWindow: 327680, prefill: 1024 } })
+    const switched = await config(model.id, { modelRef: 'qwen4-35b-a3b:Compact' })
+    expect(switched.status).toBe(200)
+    expect(await switched.json()).toMatchObject({ model: { contextWindow: 327680, strata: { prefill: 1024 } } })
+    const reset = await config(model.id, { strata: { contextWindow: null, prefill: null } })
+    expect(reset.status).toBe(200)
+    const { model: restored } = await reset.json() as { model: { contextWindow: number; strata: { prefill?: number } } }
+    expect(restored.contextWindow).toBe(0)
+    expect(restored.strata).not.toHaveProperty('prefill')
+  })
 
   it('REQ-RUN-026: creates an inactive single-machine profile and returns the resolved Qwen4 GGUF defaults', async () => {
     const { create, list } = await setup()
@@ -378,6 +418,7 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
   it.each([
     ['split mode', { mode: 'split' }, 'split_requires_meshllm'],
     ['a bare catalog reference', { modelRef: 'qwen4-35b-a3b' }, 'invalid_model_ref'],
+    ['a repository with consecutive dots', { modelRef: 'owner/model..name:IQ4_XS' }, 'invalid_model_ref'],
     ['an unknown catalog build', { modelRef: 'qwen4-35b-a3b:unknown-build' }, 'invalid_model_ref'],
     ['a URL', { modelRef: 'https://huggingface.co/owner/model:IQ4_XS' }, 'invalid_model_ref']
   ] as const)('REQ-RUN-026: rejects %s without creating a profile', async (_label, body, error) => {
@@ -426,6 +467,8 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
   it.each([
     ['an absolute shard path', { shard1: '/tmp/local.gguf', shard2: 'second.gguf' }],
     ['a projector outside the repository', { projector: '../mmproj.gguf' }],
+    ['a projector in a hidden directory', { projector: '.assets/mmproj.gguf' }],
+    ['an artifact beyond the agent path limit', { projector: `${'a'.repeat(180)}/${'b'.repeat(180)}/${'c'.repeat(150)}.gguf` }],
     ['a remote artifact URL', { mtpFile: 'https://example.test/mtp.gguf' }]
   ] as const)('REQ-RUN-026: rejects %s on a custom reference', async (_label, strata) => {
     const { create, config, list } = await setup()

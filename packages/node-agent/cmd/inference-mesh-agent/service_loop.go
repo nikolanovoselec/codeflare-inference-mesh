@@ -156,11 +156,7 @@ func (s *serviceLoop) dashboardStatus(version string) agent.DashboardStatus {
 type currentRuntimeController struct{ loop *serviceLoop }
 
 func (c *currentRuntimeController) Start(ctx context.Context) error {
-	if m := c.loop.currentManager(); m != nil {
-  if !c.loop.strataControlAllowed(m) {return nil}
-		return m.Start(ctx)
-	}
-	return nil
+	return c.loop.startCurrentRuntime(ctx, c.loop.currentManager())
 }
 
 func (c *currentRuntimeController) Stop(ctx context.Context) error {
@@ -171,11 +167,35 @@ func (c *currentRuntimeController) Stop(ctx context.Context) error {
 }
 
 func (c *currentRuntimeController) Restart(ctx context.Context) error {
-	if m := c.loop.currentManager(); m != nil {
-  if !c.loop.strataControlAllowed(m) {return nil}
+	m := c.loop.currentManager()
+	if m == nil {
+		return nil
+	}
+	if _, ok := m.(*agent.StrataManager); !ok {
 		return m.Restart(ctx)
 	}
-	return nil
+	if !c.loop.strataControlAllowed(m) {
+		return nil
+	}
+	if err := m.Stop(ctx); err != nil {
+		return err
+	}
+	return c.loop.startCurrentRuntime(ctx, m)
+}
+
+func (s *serviceLoop) startCurrentRuntime(ctx context.Context, m agent.RuntimeManager) error {
+	if m == nil {
+		return nil
+	}
+	if direct, ok := m.(*agent.StrataManager); ok {
+		s.stateMu.RLock()
+		defer s.stateMu.RUnlock()
+		profile, selected := agent.SelectedProfile(*s.cfg)
+		if s.strataDeactivated.Load() || s.currentManager() != m || !selected || !direct.MatchesProfile(profile) {
+			return nil
+		}
+	}
+	return m.Start(ctx)
 }
 
 func (s *serviceLoop) tick(ctx context.Context) {

@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -72,10 +74,32 @@ func TestREQRUN027HeartbeatWithdrawalDrainsAndStopsStrataWithoutReplacement(t *t
 		t.Run(tc.name, func(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
 			defer upstream.Close()
-			router := newRouterFixture(t, agent.HeartbeatResponse{DesiredProfiles: tc.profiles})
+			replacement := profile
+			replacement.ID = "replacement-strata-profile"
+			afterWithdrawal := make(chan agent.HeartbeatRequest, 1)
+			router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request agent.HeartbeatRequest
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					http.Error(w, "invalid heartbeat", http.StatusBadRequest)
+					return
+				}
+				// Match the Worker's array requirement: missing fields and JSON null
+				// both decode to nil; JSON [] decodes to a non-nil empty slice.
+				if request.PublicModels == nil || request.ActiveProfileIDs == nil {
+					http.Error(w, "publicModels and activeProfileIds must be arrays", http.StatusBadRequest)
+					return
+				}
+				profiles := tc.profiles
+				if len(request.ActiveProfileIDs) == 0 && len(request.PublicModels) == 0 {
+					afterWithdrawal <- request
+					profiles = []agent.ModelProfile{replacement}
+				}
+				_ = json.NewEncoder(w).Encode(agent.HeartbeatResponse{OK: true, DesiredProfiles: profiles})
+			}))
+			defer router.Close()
 			counter := &agent.ActiveCounter{}
 			manager := &strataWithdrawalRuntime{RuntimeManager: newFakeMeshRuntime(counter), target: upstream.URL, counter: counter, drained: make(chan int, 1)}
-			cfg := agent.Config{RouterURL: router.server.URL, RuntimeModel: profile.UpstreamModel, Profiles: []agent.ModelProfile{profile}, ActiveProfileIDs: []string{profile.ID}, PublicModels: profile.PublicAliases}
+			cfg := agent.Config{RouterURL: router.URL, RuntimeModel: profile.UpstreamModel, Profiles: []agent.ModelProfile{profile}, ActiveProfileIDs: []string{profile.ID}, PublicModels: profile.PublicAliases}
 			loop := newLoopForTest(t, cfg, counter, manager, nil, nil)
 			loop.goos = "linux"
 			loop.cudaProbe = func() bool { return true }
@@ -128,18 +152,109 @@ func TestREQRUN027HeartbeatWithdrawalDrainsAndStopsStrataWithoutReplacement(t *t
 			case <-ctx.Done():
 				t.Fatal("withdrawal heartbeat did not complete")
 			}
-			loop.tick(ctx)
-			if router.requestCount() < 2 {
-				t.Fatal("withdrawing Strata interrupted the heartbeat exchange")
-			}
-			last := router.request(router.requestCount() - 1)
-			if slices.Contains(last.ActiveProfileIDs, profile.ID) || last.Metrics.LoadedProfileID == profile.ID || last.Metrics.APIReady || slices.Contains(last.Metrics.ReadyModels, profile.UpstreamModel) {
-				t.Errorf("withdrawn profile still advertised as active or loaded: %+v", last)
-			}
 			if got := request(); got != http.StatusServiceUnavailable {
 				t.Errorf("withdrawn runtime proxy became available again: %d", got)
 			}
+			loop.tick(ctx)
+			if err := loop.currentHeartbeatError(); err != "" {
+				t.Fatalf("first heartbeat after Strata withdrawal was rejected: %s", err)
+			}
+			select {
+			case last := <-afterWithdrawal:
+				if last.Metrics.LoadedProfileID == profile.ID || last.Metrics.APIReady || slices.Contains(last.Metrics.ReadyModels, profile.UpstreamModel) {
+					t.Errorf("withdrawn profile still advertised as loaded: %+v", last)
+				}
+			default:
+				t.Fatal("heartbeat did not advertise both withdrawn lists as empty arrays")
+			}
+			if selected, ok := agent.SelectedProfile(loop.currentConfig()); !ok || selected.ID != replacement.ID {
+				t.Fatalf("did not apply the replacement assignment received after withdrawal: %+v", selected)
+			}
 		})
+	}
+}
+
+type strataPausedStopRuntime struct {
+	*strataWithdrawalRuntime
+	first   atomic.Bool
+	stopped chan struct{}
+	resume  chan struct{}
+}
+
+func (r *strataPausedStopRuntime) Stop(ctx context.Context) error {
+	if err := r.strataWithdrawalRuntime.Stop(ctx); err != nil {
+		return err
+	}
+	if r.first.CompareAndSwap(false, true) {
+		close(r.stopped)
+		select {
+		case <-r.resume:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func TestREQRUN027StrataRestartDoesNotLaunchAfterDeactivation(t *testing.T) {
+	profile := agent.ModelProfile{ID: "strata-profile", Version: 3, UpstreamModel: "qwen4-35b-a3b:Balanced", Runtime: "strata", Active: true}
+	cfg := agent.Config{Profiles: []agent.ModelProfile{profile}, ActiveProfileIDs: []string{profile.ID}}
+	counter := &agent.ActiveCounter{}
+	manager := &strataPausedStopRuntime{
+		strataWithdrawalRuntime: &strataWithdrawalRuntime{RuntimeManager: newFakeMeshRuntime(counter), counter: counter},
+		stopped: make(chan struct{}),
+		resume:  make(chan struct{}),
+	}
+	loop := newLoopForTest(t, cfg, counter, manager, nil, nil)
+	loop.loadState.Set(profile)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	defer func() {
+		select {
+		case <-manager.resume:
+		default:
+			close(manager.resume)
+		}
+	}()
+
+	var launched atomic.Bool
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		loop.finishStrataRestart(ctx, cfg, profile, manager, func(context.Context, agent.Config, agent.ModelProfile, *agent.MeshBootstrap) (agent.RuntimeManager, string, error) {
+			launched.Store(true)
+			return manager, "", nil
+		})
+	}()
+	select {
+	case <-manager.stopped:
+	case <-ctx.Done():
+		t.Fatal("pending Strata restart did not stop the old runtime")
+	}
+
+	// Hold the restart at Stop's return boundary: no process remains running,
+	// and the deactivation heartbeat must take effect before Start is decided.
+	deactivated := make(chan struct{})
+	go func() {
+		defer close(deactivated)
+		loop.handleResponse(ctx, agent.HeartbeatResponse{Deactivated: true})
+	}()
+	select {
+	case <-deactivated:
+	case <-ctx.Done():
+		t.Fatal("deactivation could not complete while the restart was paused")
+	}
+	if got := manager.State(); got != "deactivated" {
+		t.Fatalf("tainted heartbeat left runtime state %q", got)
+	}
+	close(manager.resume)
+	select {
+	case <-finished:
+	case <-ctx.Done():
+		t.Fatal("pending Strata restart did not finish after deactivation")
+	}
+	if launched.Load() || manager.State() != "deactivated" {
+		t.Fatalf("Strata restart did not stay deactivated: launched=%t state=%q", launched.Load(), manager.State())
 	}
 }
 

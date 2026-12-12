@@ -2,6 +2,7 @@
 import { buildCustomProfile, buildDuplicateProfile, llamaCppQuantError, parseLlamaCppModelRef, profileMeshId } from '../profiles'
 import { configureLlamaCppProfile, configureStrataProfile, configureVllmProfile, INVALID_MAX_VRAM, resolveCallNameAliases, resolveMaxVram, resolveMeshReassignment, resolveMeshllmTunables, resolveRuntime, resolveStrataProfileSettings, resolveTargetRuntime, type ModelConfigBody } from '../profile-config'
 import { applySamplingUpdate } from '../sampling'
+import { pinStrataRevision } from '../strata-profile'
 import { json, readJson } from '../http'
 import { listMeshes } from '../meshes'
 import type { ModelProfile, RuntimeKind } from '../types'
@@ -118,7 +119,9 @@ export async function handleProfileConfig(request: Request, deps: RouterDeps, re
 async function saveStrataProfile(deps: RouterDeps, existing: ModelProfile, profiles: readonly ModelProfile[], body: ModelConfigBody, meshChange: { readonly from: string; readonly to: string } | undefined, actor: string, requestId: string, now: number): Promise<Response> {
   const result = configureStrataProfile(existing, profiles, body)
   if ('error' in result) return json({ error: result.error, requestId }, result.status, requestId)
-  const { profile, settings } = result
+  const { settings } = result
+  const profile = await pinStrataRevision(result.profile, existing, deps.strataHubFetcher)
+  if (!profile) return json({ error: 'strata_revision_unavailable', requestId }, 502, requestId)
   await deps.store.setProfile(profile)
   if (meshChange) await deps.store.appendAudit({ id: crypto.randomUUID(), type: 'model_mesh_assigned', at: now, actor, target: profile.id, detail: { ...meshChange } })
   await deps.store.appendAudit({ id: requestId, type: 'profile_configured', at: now, actor, target: profile.id, detail: { contextWindow: profile.contextWindow, modelRef: settings.modelRef, runtime: 'strata' } })
@@ -150,14 +153,16 @@ export async function handleProfileAdd(request: Request, deps: RouterDeps, reque
   const existing = await deps.store.listProfiles()
   const result = buildOnboardedProfile({ modelRef, split, existing, name, runtime, meshId }, body)
   if ('error' in result) return json({ error: result.error, requestId }, 400, requestId)
-  const { profile } = result
+  const { profile: candidate } = result
   // A quant tag that resolves no Hugging Face file (trailing dot, whitespace) is
   // refused before it can cost an outage; the node would only fail at load time.
   if (runtime === 'llamacpp') {
-    const quantError = llamaCppQuantError(profile.llamacpp?.quant)
+    const quantError = llamaCppQuantError(candidate.llamacpp?.quant)
     if (quantError) return json({ error: quantError, requestId }, 400, requestId)
   }
-  if (existing.some((candidate) => candidate.id === profile.id)) return json({ error: 'duplicate_profile', profileId: profile.id, requestId }, 409, requestId)
+  if (existing.some((profile) => profile.id === candidate.id)) return json({ error: 'duplicate_profile', profileId: candidate.id, requestId }, 409, requestId)
+  const profile = await pinStrataRevision(candidate, undefined, deps.strataHubFetcher)
+  if (!profile) return json({ error: 'strata_revision_unavailable', requestId }, 502, requestId)
   await deps.store.setProfile(profile)
   await deps.store.appendAudit({ id: requestId, type: 'profile_added', at: now, actor, target: profile.id, detail: { modelRef, split, runtime, meshId } })
   return json({ ok: true, profileId: profile.id, displayName: profile.displayName, split, runtime, model: toApiModel(profile) }, 201, requestId)
@@ -249,12 +254,14 @@ export async function handleApiModelAdd(request: Request, deps: RouterDeps, requ
   const existing = await deps.store.listProfiles()
   const result = buildOnboardedProfile({ modelRef, split, existing, name, runtime, meshId }, body)
   if ('error' in result) return json({ error: result.error, requestId }, 400, requestId)
-  const { profile } = result
+  const { profile: candidate } = result
   if (runtime === 'llamacpp') {
-    const quantError = llamaCppQuantError(profile.llamacpp?.quant)
+    const quantError = llamaCppQuantError(candidate.llamacpp?.quant)
     if (quantError) return json({ error: quantError, requestId }, 400, requestId)
   }
-  if (existing.some((candidate) => candidate.id === profile.id)) return json({ error: 'duplicate_profile', profileId: profile.id, requestId }, 409, requestId)
+  if (existing.some((profile) => profile.id === candidate.id)) return json({ error: 'duplicate_profile', profileId: candidate.id, requestId }, 409, requestId)
+  const profile = await pinStrataRevision(candidate, undefined, deps.strataHubFetcher)
+  if (!profile) return json({ error: 'strata_revision_unavailable', requestId }, 502, requestId)
   await deps.store.setProfile(profile)
   await deps.store.appendAudit({ id: requestId, type: 'profile_added', at: now, actor: actor, target: profile.id, detail: { modelRef, split, runtime } })
   return json({ ok: true, model: toApiModel(profile) }, 201, requestId)

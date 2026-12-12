@@ -103,7 +103,7 @@ The claimed node stores desired profiles, resolves the active profile, and super
 - Runtime start, stop, and restart controls exist only on the localhost dashboard and require the dashboard token. ([REQ-NODE-004](../../sdd/spec/node-agent.md))
 - Browser `Origin` headers are accepted only when same-origin if present. ([REQ-OBS-003](../../sdd/spec/observability.md))
 - Heartbeats and dashboard status derive runtime state from the live runtime manager. ([REQ-OBS-003](../../sdd/spec/observability.md))
-- All three managed runtimes launch through one seam: a per-kind `{start, restart}` spec table behind the `RuntimeManager` interface. ([REQ-RUN-024](../../sdd/spec/runtime-profiles.md#req-run-024-managed-vllm-node-lifecycle))
+- All managed runtimes launch through one seam: a per-kind `{start, restart}` spec table behind the `RuntimeManager` interface. ([REQ-RUN-024](../../sdd/spec/runtime-profiles.md#req-run-024-managed-vllm-node-lifecycle))
 
 Direct vLLM profiles are capability-gated to Linux + NVIDIA CUDA hosts, serve a Hugging Face safetensors repository on a loopback-only OpenAI server, and route through the same direct session affinity as llama.cpp. Provisioning installs into a pinned per-version virtual environment under the data directory: `uv venv` with the pinned Python, then `uv pip install vllm==<version> --torch-backend=auto`, with the completion marker gating reuse. ([REQ-RUN-021](../../sdd/spec/runtime-profiles.md#req-run-021-direct-vllm-custom-profiles)) ([REQ-RUN-022](../../sdd/spec/runtime-profiles.md#req-run-022-direct-vllm-launch-rendering)) ([REQ-NODE-017](../../sdd/spec/node-agent.md#req-node-017-vllm-runtime-bootstrap)) ([REQ-SEC-013](../../sdd/spec/security.md#req-sec-013-vllm-api-exposure))
 

@@ -34,6 +34,7 @@ type StrataSettings struct {
  GPU *int `json:"gpu,omitempty"`
  Loop *bool `json:"loop,omitempty"`
  Revision string `json:"revision,omitempty"`
+ ResolvedRevision string `json:"resolvedRevision,omitempty"`
  Shard1 string `json:"shard1,omitempty"`
  Shard2 string `json:"shard2,omitempty"`
  Projector string `json:"projector,omitempty"`
@@ -59,9 +60,9 @@ type strataModel struct { family, build, repo string; pack bool }
 
 const strataQwen4 = "qwen4-35b-a3b"
 
-var strataName = regexp.MustCompile(`^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$`)
-var strataPathPart = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9_. -]*$`)
-var strataRef = regexp.MustCompile(`^[A-Za-z0-9_-]+(?:[./][A-Za-z0-9_-]+)*$`)
+var strataName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*$`)
+var strataPathPart = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9_. -]{0,254}$`)
+var strataRef = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*(?:[./][A-Za-z0-9_-]+)*$`)
 
 func oneOf(s string, values ...string) bool {
  for _, v := range values { if s == v { return true } }; return false
@@ -80,7 +81,7 @@ func parseStrataModel(ref string) (strataModel, error) {
    owner, repo, found := strings.Cut(name,"/")
    setupBuild := build
    if !strataQwen4GGUF(setupBuild) { setupBuild = "UD-"+build }
-   if found && strataName.MatchString(owner) && strataName.MatchString(repo) && strataQwen4GGUF(setupBuild) {
+   if found && len(owner)<=96 && len(repo)<=96 && strataName.MatchString(owner) && strataName.MatchString(repo) && strataQwen4GGUF(setupBuild) {
     return strataModel{family:strataQwen4,build:setupBuild,repo:name},nil
    }
   }
@@ -129,8 +130,9 @@ func validateStrataProfile(p ModelProfile) (strataModel, error) {
  if s.MaxQueue!=nil && *s.MaxQueue>4096 {return invalid("maxQueue")}
  if n:=s.QueueTimeoutSeconds;n!=nil && (s.MaxQueue==nil || *n<0.1 || *n>600) {return invalid("queueTimeoutSeconds")}
  if s.Loop!=nil && *s.Loop && (!m.pack && m.build!="UD-Q4_K_XL" || m.repo!="" || oneOf(s.Drafting,"mtp","dflash2") || s.Parallel>1) {return invalid("loop")}
- if m.repo=="" && (s.Revision!="" || s.Shard1!="" || s.Shard2!="" || s.Projector!="" || s.MTPFile!="") {return invalid("custom artifacts on a catalog model")}
- if s.Revision!="" && (len(s.Revision)>255 || !strataRef.MatchString(s.Revision)) {return invalid("revision")}
+ if m.repo=="" && (s.Revision!="" || s.ResolvedRevision!="" || s.Shard1!="" || s.Shard2!="" || s.Projector!="" || s.MTPFile!="") {return invalid("custom artifacts on a catalog model")}
+ if s.Revision!="" && (len(s.Revision)>128 || !strataRef.MatchString(s.Revision)) {return invalid("revision")}
+ if s.ResolvedRevision!="" && !strataCommit.MatchString(s.ResolvedRevision) {return invalid("resolved revision")}
  if (s.Shard1=="")!=(s.Shard2=="") {return invalid("explicit shard pair")}
  for _,n:=range []string{s.Shard1,s.Shard2,s.Projector,s.MTPFile} {if n!="" && !safeStrataGGUF(n) {return invalid("artifact path")}}
  return m,nil

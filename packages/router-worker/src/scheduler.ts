@@ -75,7 +75,8 @@ function strataRuntimeReady(node: NodeRecord, profile: ModelProfile): boolean {
   const settings = profile.strata
   if (!profile.active || !settings || metrics?.runtimeKind !== 'strata' || metrics.platform !== 'linux' || metrics.cudaAvailable !== true) return false
   if (metrics.loadedProfileId !== profile.id || metrics.loadedProfileVersion !== profile.version) return false
-  if (profile.contextWindow > 0 && !(typeof metrics.strataContextWindow === 'number' && metrics.strataContextWindow >= profile.contextWindow)) return false
+  const context = metrics.strataContextWindow
+  if (context === undefined || context <= 0 || context < profile.contextWindow) return false
   if (settings.drafting && settings.drafting !== 'auto' && settings.drafting !== metrics.strataDrafting) return false
   if (settings.vision && settings.vision !== 'auto' && settings.vision !== metrics.strataVision) return false
   return true

@@ -799,18 +799,23 @@ POST /admin/profiles/add
 
 **Origin check:** Conditional for Access-backed mutations; requires same-origin `Origin`/`Referer` or `Sec-Fetch-Site: same-origin` / `none`. Bearer paths are exempt.
 
-**Request body:** JSON body with `modelRef` (required, trimmed, non-empty), `mode` (`single` or `split`, default `single`), `runtime` (`meshllm`, `llamacpp`, `vllm`, or `strata`, default `meshllm`), optional `name` (display name; defaults to the model-file segment), and optional `meshId` (an existing mesh id; absent means the default mesh). Mode `split` builds a MeshLLM layer-package profile and forces `runtime: "meshllm"`; `runtime: "llamacpp"`, `runtime: "vllm"`, and `runtime: "strata"` are single-machine only and create direct profiles. A vLLM reference is a bare Hugging Face safetensors repository — a llama-style `:quant` file tag is rejected because vLLM does not load GGUF files in-tree. For Strata, the optional `strata` block follows the [same settings and defaults as the automation API](api-reference.md#post-apiv1modelsid). The profile id and own callable alias are derived from the reference.
+**Request body:** JSON body with `modelRef` (required, trimmed, non-empty), `mode` (`single` or `split`, default `single`), `runtime` (`meshllm`, `llamacpp`, `vllm`, or `strata`, default `meshllm`), optional `name` (display name; defaults to the model-file segment), and optional `meshId` (an existing mesh id; absent means the default mesh).
+
+Mode `split` builds a MeshLLM layer-package profile and forces `runtime: "meshllm"`; `runtime: "llamacpp"`, `runtime: "vllm"`, and `runtime: "strata"` are single-machine only and create direct profiles. A vLLM reference is a bare Hugging Face safetensors repository — a llama-style `:quant` file tag is rejected because vLLM does not load GGUF files in-tree. For Strata, the optional `strata` block follows the [same settings and defaults as the automation API](api-reference.md#post-apiv1modelsid). The profile id and own callable alias are derived from the reference.
 
 **Response**
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `201` | A new inactive profile is created in its mesh carrying that mesh's stable alias (`codeflare-mesh` for the default mesh) with `rolloutPercent` zero, `split` set per mode for MeshLLM, `runtime` set to the selected runtime, and a `profile_added` audit event records the reference and mesh. | `{ "ok": true, "profileId": string, "displayName": string, "split": boolean, "runtime": "meshllm" \| "llamacpp" \| "vllm" \| "strata" }` |
+| `201` | A new inactive profile is created in its mesh carrying that mesh's stable alias (`codeflare-mesh` for the default mesh) with `rolloutPercent` zero, `split` set per mode for MeshLLM, `runtime` set to the selected runtime, and a `profile_added` audit event records the reference and mesh. | `{ "ok": true, "profileId": string, "displayName": string, "split": boolean, "runtime": "meshllm" \| "llamacpp" \| "vllm" \| "strata", "model": ModelProjection }` |
 | `400` | `modelRef` is missing/blank or carries a `:quant` tag with `runtime: "vllm"`, `runtime` is invalid, a direct runtime was requested with `mode: "split"`, or `meshId` named no existing mesh. | `{ "error": "invalid_model_ref" \| "invalid_runtime" \| "split_requires_meshllm" \| "unknown_mesh", "requestId": string }` |
 | `401` | Admin credential is missing or invalid. | `{ "error": "unauthorized" }` |
 | `409` | The reference's derived profile id already exists. | `{ "error": "duplicate_profile", "profileId": string, "requestId": string }` |
+| `502` | Could not resolve the immutable revision for a custom Strata source. Nothing was saved. | `strata_revision_unavailable` error body. |
 
-**Implements:** [REQ-RUN-011](../../sdd/spec/runtime-profiles.md), [REQ-RUN-013](../../sdd/spec/runtime-profiles.md#req-run-013-direct-llamacpp-custom-profiles), [REQ-RUN-021](../../sdd/spec/runtime-profiles.md#req-run-021-direct-vllm-custom-profiles), [REQ-ADM-025](../../sdd/spec/setup-admin.md), [REQ-ADM-027](../../sdd/spec/setup-admin.md#req-adm-027-model-naming-and-rename), [REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership)
+For Strata, see the shared [validation errors and reset contract](api-reference.md#strata-validation-errors).
+
+**Implements:** [REQ-RUN-011](../../sdd/spec/runtime-profiles.md), [REQ-RUN-013](../../sdd/spec/runtime-profiles.md#req-run-013-direct-llamacpp-custom-profiles), [REQ-RUN-021](../../sdd/spec/runtime-profiles.md#req-run-021-direct-vllm-custom-profiles), [REQ-ADM-025](../../sdd/spec/setup-admin.md), [REQ-ADM-027](../../sdd/spec/setup-admin.md#req-adm-027-model-naming-and-rename), [REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership), [REQ-RUN-026](../../sdd/spec/runtime-profiles.md#req-run-026-direct-strata-profiles)
 
 ### POST /admin/profiles/config
 
@@ -852,15 +857,18 @@ Every runtime accepts the profile-level `sampling` block — `mode` (`thinking` 
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | The updated profile's settings (`displayName`/`callableNames` reflect a changed name or call name, `meshId` the profile's mesh); a `profile_configured` audit event records the context window, model reference, and runtime-relevant settings. | `{ "ok": true, "profileId": string, "contextWindow": number, "modelRef": string, "maxVramGb"?: number, "displayName": string, "callableNames": string[], "runtime"?: "meshllm" \| "llamacpp" \| "vllm", "meshId"?: string }` |
+| `200` | The updated profile's settings (`displayName`/`callableNames` reflect a changed name or call name, `meshId` the profile's mesh); a `profile_configured` audit event records the context window, model reference, and runtime-relevant settings. | `{ "ok": true, "profileId": string, "contextWindow": number, "modelRef": string, "maxVramGb"?: number, "displayName": string, "callableNames": string[], "runtime"?: "meshllm" \| "llamacpp" \| "vllm", "meshId"?: string }` | For Strata the response is `{ "ok": true, "profileId": string, "model": ModelProjection }`.
 | `400` | `profileId` is missing, the mesh id named no existing mesh, or the context window, model reference, VRAM budget, display name, call name, runtime, or runtime tunable was invalid — including a launch source that no longer reconstructs from the reference or a quant tag that resolves no file. | One token from the `400` list below the table. |
 | `401` | Admin credential is missing or invalid. | Error object. |
 | `404` | No profile with that id exists. | `unknown_profile` error body. |
 | `409` | The call name is a reserved mesh stable alias (`codeflare-mesh` or a `codeflare-mesh-` prefix) or collides with another model. | `call_name_conflict` error body. |
+| `502` | Could not resolve the immutable revision for a custom Strata source. Nothing was saved. | `strata_revision_unavailable` error body. |
 
 The `400` token is one of `invalid_profile_config`, `unknown_mesh`, `invalid_context_window`, `invalid_model_ref`, `invalid_max_vram`, `invalid_display_name`, `invalid_call_name`, `invalid_runtime`, `invalid_parallel`, `invalid_batch`, `invalid_ubatch`, `invalid_maxOutputTokens`, `invalid_cacheTypeK`, `invalid_cacheTypeV`, `invalid_flash_attn`, `invalid_mmproj`, `invalid_kv_unified`, `kv_unified_auto_conflict`, `invalid_reasoning`, `invalid_prefix_cache`, `invalid_llamacpp`, `invalid_contextWindow`, `invalid_bindPort`, `invalid_hfRepo`, `invalid_cachePrompt`, `bind_port_conflict`, `invalid_quant_tag`, `model_source_mismatch`, `invalid_sampling`, `invalid_sampling_mode`, or the failing parameter's `invalid_sampling_<field>`.
 
-**Implements:** [REQ-ADM-021](../../sdd/spec/setup-admin.md#req-adm-021-model-serving-configuration), [REQ-ADM-027](../../sdd/spec/setup-admin.md#req-adm-027-model-naming-and-rename), [REQ-RUN-018](../../sdd/spec/runtime-profiles.md#req-run-018-direct-launch-source-integrity), [REQ-RUN-019](../../sdd/spec/runtime-profiles.md#req-run-019-direct-projector-control), [REQ-RUN-021](../../sdd/spec/runtime-profiles.md#req-run-021-direct-vllm-custom-profiles), [REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership)
+For Strata, see the shared [validation errors and reset contract](api-reference.md#strata-validation-errors).
+
+**Implements:** [REQ-ADM-021](../../sdd/spec/setup-admin.md#req-adm-021-model-serving-configuration), [REQ-ADM-027](../../sdd/spec/setup-admin.md#req-adm-027-model-naming-and-rename), [REQ-RUN-018](../../sdd/spec/runtime-profiles.md#req-run-018-direct-launch-source-integrity), [REQ-RUN-019](../../sdd/spec/runtime-profiles.md#req-run-019-direct-projector-control), [REQ-RUN-021](../../sdd/spec/runtime-profiles.md#req-run-021-direct-vllm-custom-profiles), [REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership), [REQ-RUN-026](../../sdd/spec/runtime-profiles.md#req-run-026-direct-strata-profiles)
 
 ### POST /admin/profiles/delete
 

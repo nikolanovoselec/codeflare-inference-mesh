@@ -535,7 +535,7 @@ This domain covers stable aliases, concrete model profiles, profile rollout, man
 
 ### REQ-RUN-023: Sampling parameter defaults
 
-**Intent:** Every model must serve with tuned sampling defaults — temperature, top-p, top-k, min-p, presence penalty, and repetition penalty — even when neither the caller nor the operator configured them, and operators must be able to override each parameter per model from the console or the automation API, with the values taking effect on all three runtimes.
+**Intent:** Every model must serve with tuned sampling defaults — temperature, top-p, top-k, min-p, presence penalty, and repetition penalty — even when neither the caller nor the operator configured them, and operators must be able to override each parameter per model from the console or the automation API, with the values taking effect across runtimes.
 
 **Applies To:** Admin, Automation, Provider
 
@@ -549,7 +549,7 @@ This domain covers stable aliases, concrete model profiles, profile rollout, man
 
 4. The data plane injects the effective values into every forwarded chat completion for parameters the caller left unset, on mesh and direct paths alike, and a caller-supplied value is never overridden. <!-- @impl: packages/router-worker/src/sampling.ts::withSamplingDefaults --> <!-- @impl: packages/router-worker/src/inference.ts::forwardInference --> <!-- @test: packages/router-worker/src/sampling.test.ts (REQ-RUN-023 injects only unset parameters and maps the repetition key per runtime) --> <!-- @test: packages/router-worker/src/router-routing.test.ts (REQ-RUN-023 injects the profile sampling defaults into forwarded requests the caller left unset) -->
 
-5. The injected repetition penalty rides the serving runtime's parameter name — `repeat_penalty` for llama.cpp, `repetition_penalty` for mesh-llm and vLLM — with either caller spelling respected. <!-- @impl: packages/router-worker/src/sampling.ts::withSamplingDefaults --> <!-- @test: packages/router-worker/src/sampling.test.ts (REQ-RUN-023 injects only unset parameters and maps the repetition key per runtime) --> <!-- @test: packages/router-worker/src/router-routing.test.ts (REQ-RUN-023 direct llama.cpp requests carry repeat_penalty and stored sampling overrides) -->
+5. The injected repetition penalty rides the serving runtime's parameter name — `repeat_penalty` for llama.cpp, `repetition_penalty` for mesh-llm, vLLM, and Strata — with either caller spelling respected. <!-- @impl: packages/router-worker/src/sampling.ts::withSamplingDefaults --> <!-- @test: packages/router-worker/src/sampling.test.ts (REQ-RUN-023 injects only unset parameters and maps the repetition key per runtime) --> <!-- @test: packages/router-worker/src/router-routing.test.ts (REQ-RUN-023 direct llama.cpp requests carry repeat_penalty and stored sampling overrides) -->
 
 6. `POST /admin/profiles/config` and `POST /api/v1/models/{id}` accept a `sampling` block through one shared validation core: out-of-range values are rejected with a named `invalid_sampling_*` token and no write, `null` clears one parameter back to the preset, and a `null` block clears every override. <!-- @impl: packages/router-worker/src/sampling.ts::resolveSampling --> <!-- @impl: packages/router-worker/src/sampling.ts::applySamplingUpdate --> <!-- @test: packages/router-worker/src/sampling.test.ts (REQ-RUN-023 validates ranges, clears fields with null, and clears the block with a null value) --> <!-- @test: packages/router-worker/src/router-admin-models.test.ts (REQ-RUN-023 configures sampling through the console profile-config path for a mesh profile) --> <!-- @test: packages/router-worker/src/router-api-fleet.test.ts (REQ-RUN-023 REQ-API-005 configures sampling overrides over the automation API) -->
 
@@ -623,17 +623,18 @@ This domain covers stable aliases, concrete model profiles, profile rollout, man
 
 ### REQ-RUN-026: Direct Strata profiles
 
-**Intent:** Operators can manage a native Strata profile through the existing console and automation API and serve it through the unchanged authenticated Gateway path.
+**Intent:** Operators can manage a native Strata profile through the existing console and automation API.
 
-**Applies To:** Admin, Automation, Router Worker
+**Applies To:** Admin
 
 **Acceptance Criteria:**
 
 1. The existing model-add endpoints accept a supported Strata reference in single-node mode, return the resolved settings, and create an inactive profile. Invalid references and split mode are rejected. <!-- @impl: packages/router-worker/src/handlers/models.ts::buildOnboardedProfile --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-026: creates an inactive single-machine profile and returns the resolved Qwen4 GGUF defaults) -->
 2. The model editor and API expose the same applicable Strata settings. Omitted create values use shared defaults; an omitted edit preserves the saved value; reset restores the default. Explicit zero and off are preserved where supported. Unsupported combinations fail validation. <!-- @impl: packages/router-worker/src/strata-profile.ts::resolveStrataSettings --> <!-- @test: packages/router-worker/src/admin-ui-models.test.ts (REQ-RUN-026: adds and edits Strata through the existing console with defaults and resets visible in the API) --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-026: preserves explicit false, zero and off across an omitted edit and restores the same defaults on reset) -->
-3. Profile duplication and activation retain existing alias, mesh assignment and activation rules. A duplicate retains settings on a fresh bind port. <!-- @impl: packages/router-worker/src/profiles.ts::buildDuplicateProfile --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-026: rejects repeat onboarding but clones settings to an inactive sibling on a fresh port) --> <!-- @test: packages/router-worker/src/router-meshes.test.ts (REQ-RUN-026: activates, disables and reassigns Strata through the same mesh-scoped desired profile handshake) -->
-4. The existing direct-session affinity and streaming path serves Strata only on live same-mesh nodes reporting the loaded profile ID/version, model, supported hardware and sufficient context. <!-- @impl: packages/router-worker/src/scheduler.ts::isDirectEligible --> <!-- @test: packages/router-worker/src/router-routing.test.ts (REQ-RUN-026: routes only live Linux CUDA nodes reporting the loaded profile, revision, model and sufficient context) --> <!-- @test: packages/router-worker/src/router-routing.test.ts (REQ-RUN-026: independently pins two users with the same session label across eligible Strata nodes) --> <!-- @test: packages/router-worker/src/router-routing.test.ts (REQ-RUN-026: streams an authenticated tool call before upstream EOF and keeps caller sampling overrides) -->
+3. A duplicated profile retains its settings and mesh assignment on a fresh bind port. <!-- @impl: packages/router-worker/src/profiles.ts::buildDuplicateProfile --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-026: rejects repeat onboarding but clones settings to an inactive sibling on a fresh port) -->
+4. Activation, disabling, and reassignment use the existing mesh-scoped rollout rules. <!-- @impl: packages/router-worker/src/store.ts::singleActiveActivation --> <!-- @impl: packages/router-worker/src/profile-config.ts::resolveMeshReassignment --> <!-- @test: packages/router-worker/src/router-meshes.test.ts (REQ-RUN-026: activates, disables and reassigns Strata through the same mesh-scoped desired profile handshake) -->
 5. Existing node status surfaces show installed Strata versions and observed context, drafting and vision. <!-- @impl: packages/router-worker/src/client/drawers.ts::openNodeDrawer --> <!-- @impl: packages/router-worker/src/handlers/status.ts::runtimeBinaryStatus --> <!-- @test: packages/router-worker/src/admin-ui-models.test.ts (REQ-RUN-026: shows both observed Strata versions plus effective context, drafting and vision in the existing machine drawer) -->
+6. A custom source is pinned to one immutable commit before the profile is saved. Unrelated edits and all nodes assigned the profile retain that pin. <!-- @impl: packages/router-worker/src/strata-profile.ts::pinStrataRevision --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-026: pins a mutable Hub revision once and preserves the exact commit across unrelated edits) --> <!-- @test: packages/router-worker/src/router-meshes.test.ts (REQ-RUN-026: activates, disables and reassigns Strata through the same mesh-scoped desired profile handshake) -->
 
 **Constraints:** [CON-MODEL-001](constraints.md#con-model-001-stable-gateway-aliases), [CON-RUNTIME-001](constraints.md#con-runtime-001-runtime-boundaries)
 
@@ -641,7 +642,7 @@ This domain covers stable aliases, concrete model profiles, profile rollout, man
 
 **Dependencies:** [REQ-RUN-011](#req-run-011-custom-model-onboarding), [REQ-RUN-017](#req-run-017-profile-duplication), [REQ-SCH-004](state-scheduling.md#req-sch-004-direct-session-affinity), [REQ-API-005](control-plane-api.md#req-api-005-programmatic-model-management)
 
-**Verification:** Automated test
+**Verification:** Automated: [Model console](../../packages/router-worker/src/admin-ui-models.test.ts), [Model mutations](../../packages/router-worker/src/router-api-models.test.ts), [Mesh assignment](../../packages/router-worker/src/router-meshes.test.ts)
 
 **Status:** Implemented
 
@@ -655,9 +656,11 @@ This domain covers stable aliases, concrete model profiles, profile rollout, man
 
 **Acceptance Criteria:**
 
-1. Strata runs the prepared profile under the agent in the foreground on loopback with typed settings. The existing authenticated proxy forwards chat completions without exposing management endpoints or forwarding caller credentials. <!-- @impl: packages/node-agent/internal/agent/strata_render.go::renderStrataProfile --> <!-- @impl: packages/node-agent/internal/agent/proxy.go::ProxyHandler --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQRUN027StrataLaunchRendersFormatSpecificSettingsAndUsesOfflineLoopback) --> <!-- @test: packages/node-agent/cmd/inference-mesh-agent/strata_runtime_test.go (TestREQRUN027StrataProxyAdmitsOnlyAuthenticatedInferenceWithoutCallerCredentials) -->
-2. The agent reports ready only while the current process serves the requested model with sufficient context and honors explicit drafting and vision choices. Unloaded responses, stale ready files and process exit do not make a profile ready. <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::pollStrataLive --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQRUN027StrataWithdrawsReadinessWhenLiveEvidenceDisagrees) --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQRUN027StrataManagerClearsTargetOnExitAndCanRestart) -->
-3. Strata follows the existing drain, switch and reload lifecycle. Withdrawal stops it even if no replacement is assigned; non-Strata behavior is unchanged. <!-- @impl: packages/node-agent/cmd/inference-mesh-agent/profile_restart.go::reconcileStrata --> <!-- @test: packages/node-agent/cmd/inference-mesh-agent/strata_runtime_test.go (TestREQRUN027HeartbeatWithdrawalDrainsAndStopsStrataWithoutReplacement) --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQRUN027StrataWithdrawalDoesNotChangeLegacyEmptyAssignment) -->
+1. Strata runs the prepared profile under the agent in the foreground on loopback with typed settings. <!-- @impl: packages/node-agent/internal/agent/strata_render.go::renderStrataProfile --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQRUN027StrataLaunchRendersFormatSpecificSettingsAndUsesOfflineLoopback) -->
+2. The existing authenticated proxy forwards chat completions without exposing management endpoints or forwarding caller credentials. <!-- @impl: packages/node-agent/internal/agent/proxy.go::ProxyHandler --> <!-- @test: packages/node-agent/cmd/inference-mesh-agent/strata_runtime_test.go (TestREQRUN027StrataProxyAdmitsOnlyAuthenticatedInferenceWithoutCallerCredentials) -->
+3. The agent reports ready only while the current process serves the requested model with sufficient context and honors explicit drafting and vision choices. Unloaded responses, stale ready files and process exit do not make a profile ready. <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::pollStrataLive --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQRUN027StrataWithdrawsReadinessWhenLiveEvidenceDisagrees) --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQRUN027StrataManagerClearsTargetOnExitAndCanRestart) -->
+4. Strata follows the existing drain, switch and reload lifecycle. Withdrawal stops it even if no replacement is assigned; non-Strata behavior is unchanged. <!-- @impl: packages/node-agent/internal/agent/client.go::HeartbeatFromConfig --> <!-- @impl: packages/node-agent/cmd/inference-mesh-agent/profile_restart.go::reconcileStrata --> <!-- @test: packages/node-agent/cmd/inference-mesh-agent/strata_runtime_test.go (TestREQRUN027HeartbeatWithdrawalDrainsAndStopsStrataWithoutReplacement) --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQRUN027StrataWithdrawalDoesNotChangeLegacyEmptyAssignment) -->
+5. A pending Strata restart cannot start the runtime once the node is deactivated. <!-- @impl: packages/node-agent/cmd/inference-mesh-agent/profile_restart.go::finishStrataRestart --> <!-- @test: packages/node-agent/cmd/inference-mesh-agent/strata_runtime_test.go (TestREQRUN027StrataRestartDoesNotLaunchAfterDeactivation) -->
 
 **Constraints:** [CON-RUNTIME-001](constraints.md#con-runtime-001-runtime-boundaries)
 
@@ -665,7 +668,7 @@ This domain covers stable aliases, concrete model profiles, profile rollout, man
 
 **Dependencies:** [REQ-RUN-026](#req-run-026-direct-strata-profiles), [REQ-NODE-003](node-agent.md#req-node-003-upstream-proxy), [REQ-NODE-018](node-agent.md#req-node-018-strata-native-provisioning)
 
-**Verification:** Automated test
+**Verification:** Automated: [Native manager](../../packages/node-agent/internal/agent/strata_manager_test.go), [Agent runtime lifecycle and ingress](../../packages/node-agent/cmd/inference-mesh-agent/strata_runtime_test.go)
 
 **Status:** Implemented
 

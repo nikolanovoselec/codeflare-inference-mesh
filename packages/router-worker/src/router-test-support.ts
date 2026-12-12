@@ -47,6 +47,7 @@ export function routerFixture(overrides: Partial<Parameters<typeof createRouter>
       },
       ...(overrides.cloudflareClient !== undefined ? { cloudflareClient: overrides.cloudflareClient } : {}),
       ...(overrides.releasesFetcher !== undefined ? { releasesFetcher: overrides.releasesFetcher } : {}),
+      ...(overrides.strataHubFetcher !== undefined ? { strataHubFetcher: overrides.strataHubFetcher } : {}),
       ...(overrides.accessClient !== undefined ? { accessClient: overrides.accessClient } : {}),
       ...(overrides.jwksFetcher !== undefined ? { jwksFetcher: overrides.jwksFetcher } : {}),
       ...(overrides.identityFetcher !== undefined ? { identityFetcher: overrides.identityFetcher } : {}),

@@ -115,7 +115,9 @@ func (s *serviceLoop) handleResponse(ctx context.Context, response agent.Heartbe
 	// A deactivated node is tainted: it keeps heartbeating and self-updating but runs no model.
 	// Tear down a running runtime (idempotent) and hold it down until the taint clears. REQ-NODE-011.
 	if response.Deactivated {
-  s.strataDeactivated.Store(true)
+		s.stateMu.Lock()
+		s.strataDeactivated.Store(true)
+		s.stateMu.Unlock()
 		if manager := s.currentManager(); !s.deactivated && manager != nil {
    if manager.Runtime()=="strata" { manager.SetState("stopping");s.loadState.Clear() }
 			_ = waitForDrain(ctx, s.activeRequests, manager, s.drainTimeout)
@@ -130,7 +132,6 @@ func (s *serviceLoop) handleResponse(ctx context.Context, response agent.Heartbe
 	}
 	reactivated := s.deactivated
 	s.deactivated = false
- s.strataDeactivated.Store(false)
 	// A Force Reload directive is one-shot: apply a new nonce once, echo it back on the next
 	// heartbeat (via collect) so the router retires it, and never re-fire the same nonce nor
 	// re-fire a stale one after an agent restart. REQ-NODE-012.
@@ -139,6 +140,7 @@ func (s *serviceLoop) handleResponse(ctx context.Context, response agent.Heartbe
 		s.lastReloadNonce = response.ReloadNonce
 	}
 	s.stateMu.Lock()
+	s.strataDeactivated.Store(false)
 	next, runtimeVersionsChanged, versionErr := agent.ApplyDesiredRuntimeVersions(*s.cfg, response.DesiredRuntimeVersions, s.configPath)
 	if versionErr == nil {
 		*s.cfg = next

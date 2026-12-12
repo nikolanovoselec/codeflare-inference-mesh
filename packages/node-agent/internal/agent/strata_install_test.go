@@ -134,6 +134,11 @@ func TestREQNODE018StrataResolvesImmutableHubArtifacts(t *testing.T) {
 		{name: "rejects a selected shard without a publisher hash", sha: commit, siblings: []sibling{correct[0], noHash}},
 		{name: "rejects a selected shard without a publisher size", sha: commit, siblings: []sibling{correct[0], noSize}},
 		{name: "rejects metadata without a commit SHA", siblings: correct},
+		{
+			name: "rejects metadata that differs from the immutable assignment even for a mutable configured ref",
+			sha: commit, siblings: correct,
+			override: `,"resolvedRevision":"1234567890abcdef1234567890abcdef12345678"`,
+		},
 	} {
 		t.Run("REQ-NODE-018: "+tc.name, func(t *testing.T) {
 			profile := strataProfileFixture(t, model, fmt.Sprintf(`{"modelRef":%q,"revision":%q%s}`, model, ref, tc.override))

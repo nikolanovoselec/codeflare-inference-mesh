@@ -1,4 +1,4 @@
-import type { StrataProfileSettings } from './types'
+import type { ModelProfile, StrataProfileSettings } from './types'
 
 // Catalog keys from the pinned Control setup and qwen4_family tables. Custom
 // quant names also include the tags used in publisher GGUF filenames; do not
@@ -22,7 +22,8 @@ function strataSource(ref: string): Source | undefined {
     if (GGUF_BUILDS.includes(build)) return 'gguf'
     return undefined
   }
-  if (/^[a-z0-9][\w.-]{0,95}\/[a-z0-9][\w.-]{0,95}$/i.test(repo) && CUSTOM_QUANTS.includes(build)) return 'custom'
+  const names = repo.split('/')
+  if (names.length === 2 && names.every((name) => name.length <= 96 && /^[a-z0-9][\w-]*(?:\.[\w-]+)*$/i.test(name)) && CUSTOM_QUANTS.includes(build)) return 'custom'
   return undefined
 }
 
@@ -32,7 +33,7 @@ const ALL = [...QWEN4, 'qwen'] as const
 const QWEN4_DRAFTING = ['auto', 'off', 'mtp', 'dflash2']
 const VISION = ['auto', 'off', 'cpu', 'gpu']
 
-type Field = Exclude<keyof StrataProfileSettings, 'modelRef'>
+type Field = Exclude<keyof StrataProfileSettings, 'modelRef' | 'resolvedRevision'>
 type Rule = {
   label: string
   sources: readonly Source[]
@@ -104,7 +105,7 @@ function validField(value: unknown, rule: Rule): boolean {
     case 'boolean': return typeof value === 'boolean'
     case 'choice': return typeof value === 'string' && rule.choices!.includes(value)
     case 'revision': return typeof value === 'string' && value.length <= 128 && /^[a-z0-9][\w-]*(?:[./][\w-]+)*$/i.test(value)
-    case 'artifact': return typeof value === 'string' && value.length <= 1024 && value.endsWith('.gguf') && value.split('/').every((part) => part !== '.' && part !== '..' && /^[\w.-][\w. -]{0,254}$/.test(part))
+    case 'artifact': return typeof value === 'string' && value.length <= 512 && /\.gguf$/i.test(value) && value.split('/').every((part) => /^[\w-][\w. -]{0,254}$/.test(part))
   }
 }
 
@@ -130,7 +131,10 @@ export function resolveStrataSettings(input: {
       // Artifact overrides are bound to their source identity. Require an
       // explicit replacement or reset rather than moving them to another ref.
       if (rule.kind === 'revision' || rule.kind === 'artifact') return { error: 'model_source_mismatch' }
-      if (oldSource && oldSource !== source && saved === defaultValue(key, oldSource, bindPort) && key !== 'bindPort') saved = undefined
+      // Retain a compatible saved value even if it equals the previous
+      // default. Only drop old defaults that do not apply on the new format.
+      if (oldSource && oldSource !== source && saved === defaultValue(key, oldSource, bindPort) &&
+        (!rule.sources.includes(source) || !validField(saved, rule))) saved = undefined
     }
     const candidate = patch === undefined ? saved : patch
     if (!rule.sources.includes(source)) {
@@ -150,4 +154,45 @@ export function resolveStrataSettings(input: {
   if (next.visionTokens !== undefined && next.vision === 'off') return { error: 'invalid_visionTokens' }
   if (next.loop === true && ((typeof next.parallel === 'number' && next.parallel > 1) || next.drafting === 'mtp' || next.drafting === 'dflash2')) return { error: 'invalid_loop' }
   return { settings: next as unknown as StrataProfileSettings }
+}
+
+const HUB_COMMIT = /^[a-f0-9]{40}$/
+
+// Pin only at the existing mutation boundary; heartbeat and failover just
+// distribute the saved profile. An unrelated edit never moves its weights.
+export async function pinStrataRevision(profile: ModelProfile, previous?: ModelProfile, fetcher: typeof fetch = fetch): Promise<ModelProfile | undefined> {
+  const settings = profile.strata
+  if (!settings || strataSource(settings.modelRef) !== 'custom') return profile
+  const requested = settings.revision ?? 'main'
+  const old = previous?.strata
+  const current = old?.modelRef === settings.modelRef && old.revision === settings.revision ? old.resolvedRevision : undefined
+  let commit = current && HUB_COMMIT.test(current) ? current : requested
+  if (!HUB_COMMIT.test(commit)) {
+    const repo = settings.modelRef.split(':', 1)[0]!
+    try {
+      const res = await fetcher(`https://huggingface.co/api/models/${repo}/revision/${encodeURIComponent(requested)}`, {
+        redirect: 'error', signal: AbortSignal.timeout(8000)
+      })
+      if (!res.ok || !res.body) return undefined
+      const reader = res.body.getReader()
+      const decoder = new TextDecoder()
+      let text = ''
+      let size = 0
+      try {
+        for (;;) {
+          const { value, done } = await reader.read()
+          if (done) break
+          size += value.byteLength
+          if (size > 64 * 1024) return undefined
+          text += decoder.decode(value, { stream: true })
+        }
+      } finally {
+        await reader.cancel().catch(() => undefined)
+      }
+      const { sha } = JSON.parse(text + decoder.decode()) as { sha?: string }
+      if (typeof sha !== 'string' || !HUB_COMMIT.test(sha)) return undefined
+      commit = sha
+    } catch { return undefined }
+  }
+  return { ...profile, strata: { ...settings, resolvedRevision: commit } }
 }

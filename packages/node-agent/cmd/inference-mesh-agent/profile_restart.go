@@ -54,11 +54,10 @@ func (s *serviceLoop) finishProfileRestart(ctx context.Context, cfg agent.Config
 		provisionMeshPeerFirewall(ctx, s.cmdRunner, s.goos, s.warpIface, profile)
 	}
 	manager := s.currentManager()
- if hasProfile && profile.Runtime=="strata" && manager==nil {
-  started,installError,err:=startRuntimeForProfile(ctx,cfg,profile,nil)
-  if err==nil {s.publishStrataManager(started,profile,installError)}
-  return
- }
+	if hasProfile && profile.Runtime == "strata" {
+		s.finishStrataRestart(ctx, cfg, profile, manager, startRuntimeForProfile)
+		return
+	}
 	if hasProfile && manager != nil && effectiveRuntimeKind(manager.Runtime()) != effectiveRuntimeKind(profile.Runtime) {
 		if err := waitForDrain(ctx, s.activeRequests, manager, s.drainTimeout); err != nil && ctx.Err() != nil {
 			manager.SetFailure(err)
@@ -67,7 +66,7 @@ func (s *serviceLoop) finishProfileRestart(ctx context.Context, cfg agent.Config
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		stopErr := manager.Stop(stopCtx)
 		stopCancel()
-		if errors.Is(stopErr, agent.ErrStopInProgress) || (stopErr!=nil && (manager.Runtime()=="strata" || profile.Runtime=="strata")) {
+		if errors.Is(stopErr, agent.ErrStopInProgress) || (stopErr != nil && manager.Runtime() == "strata") {
 			// Do not start a replacement over a process another Stop is still
 			// terminating (same bind port and GPU); fail the switch and let a
 			// later heartbeat retry once the shutdown completes.
@@ -82,10 +81,6 @@ func (s *serviceLoop) finishProfileRestart(ctx context.Context, cfg agent.Config
 		}
 		// Publish the replacement manager so dashboard status, runtime controls, the
 		// proxy target, and shutdown all follow the switch. REQ-OBS-008.
-  if started.Runtime()=="strata" {
-   s.publishStrataManager(started,profile,installError)
-   return
-  }
 		s.setManager(started, installError)
 		if started.State() == "ready" {
 			s.loadState.Set(profile)
@@ -302,12 +297,38 @@ func (s *serviceLoop) reconcileStrata(ctx context.Context, cfg agent.Config, rea
  return true
 }
 
-func (s *serviceLoop) publishStrataManager(manager agent.RuntimeManager, profile agent.ModelProfile,installError string) {
- current,ok:=agent.SelectedProfile(s.currentConfig())
- if s.strataDeactivated.Load() || !ok || profileKey(profile)!=profileKey(current) {
-  ctx,cancel:=context.WithTimeout(context.Background(),10*time.Second);defer cancel()
-  _ = manager.Stop(ctx)
-  return
- }
- s.setManager(manager,installError)
+// finishStrataRestart drains and stops without holding desired-state locks.
+// Strata Start then only schedules background work; start and publication can
+// share the lock that serializes assignment updates and deactivation.
+func (s *serviceLoop) finishStrataRestart(ctx context.Context, cfg agent.Config, profile agent.ModelProfile, manager agent.RuntimeManager,
+	start func(context.Context, agent.Config, agent.ModelProfile, *agent.MeshBootstrap) (agent.RuntimeManager, string, error)) {
+	if manager != nil {
+		if err := waitForDrain(ctx, s.activeRequests, manager, s.drainTimeout); err != nil && ctx.Err() != nil {
+			return
+		}
+		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := manager.Stop(stopCtx)
+		cancel()
+		if err != nil {
+			if !s.strataDeactivated.Load() && !errors.Is(err, agent.ErrStopInProgress) {
+				manager.SetFailure(err)
+			}
+			return
+		}
+	}
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	current, ok := agent.SelectedProfile(*s.cfg)
+	if ctx.Err() != nil || s.strataDeactivated.Load() || !ok || profileKey(profile) != profileKey(current) {
+		return
+	}
+	s.activeRequests.Reset()
+	started, installError, err := start(ctx, cfg, profile, nil)
+	if err != nil {
+		if manager != nil {
+			manager.SetFailure(err)
+		}
+		return
+	}
+	s.setManager(started, installError)
 }

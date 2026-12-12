@@ -542,9 +542,11 @@ describe('multi-mesh machine groups', () => {
   })
 
   it('REQ-RUN-026: activates, disables and reassigns Strata through the same mesh-scoped desired profile handshake', async () => {
-    const { router } = routerFixture()
+    const pinned = 'a'.repeat(40)
+    let upstreamRevision = pinned
+    const { router } = routerFixture({ strataHubFetcher: async () => Response.json({ sha: upstreamRevision }) })
     const token = await mintKey(router)
-    const modelRef = 'qwen4-35b-a3b:UD-IQ4_XS'
+    const modelRef = 'owner/Qwen4-35B-A3B-GGUF:IQ4_XS'
     const meshAlias = 'codeflare-mesh-development'
     expect((await createMeshReq(router, 'Development')).status).toBe(201)
     expect((await createMeshReq(router, 'Ops')).status).toBe(201)
@@ -562,7 +564,7 @@ describe('multi-mesh machine groups', () => {
     type Desired = { id: string; version: number; active: boolean; rolloutPercent: number }
     const { nodeId, nodeToken, profiles } = await claim.json() as { nodeId: string; nodeToken: string; profiles: Desired[] }
     const wire = { id: profileId, runtime: 'strata', sourceMode: 'strata-native', upstreamModel: modelRef, contextWindow: 327680,
-      strata: expect.objectContaining({ modelRef, contextWindow: 327680, kvStreaming: true, vramReserveMib: 3072 }) }
+      strata: expect.objectContaining({ modelRef, contextWindow: 327680, resolvedRevision: pinned, kvStreaming: true, vramReserveMib: 3072 }) }
     expect(profiles).toContainEqual(expect.objectContaining({ ...wire, active: false, rolloutPercent: 0 }))
     expect(profiles.filter((profile) => profile.active).map((profile) => profile.id)).toEqual(['mesh-smoke-qwen25-1.5b'])
 
@@ -587,6 +589,7 @@ describe('multi-mesh machine groups', () => {
     }
     expect((await beat()).desiredProfiles).toEqual([])
 
+    upstreamRevision = 'b'.repeat(40)
     const moved = await configureProfile(router, { profileId, meshId: 'development' })
     expect(moved.status).toBe(200)
     const previous = await addModelReq(router, { modelRef: DEV_GGUF, mode: 'single', meshId: 'development' })
