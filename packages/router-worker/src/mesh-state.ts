@@ -162,7 +162,8 @@ export async function removeNodeMeshTokens(store: Store, env: MeshStateEnv, node
           ...(stored.meshId !== null ? { meshId: stored.meshId } : {})
         })
       }
-      if (next !== removed || stored.seedNodeId !== removed.seedNodeId) {
+      // Losing the seed is not a reset while peer invites survive.
+      if (next.tokens.length === 0 && (next !== removed || stored.seedNodeId !== removed.seedNodeId)) {
         await appendMeshAudit(store, 'mesh_state_cleared', 'admin', profile.id, now, {
           profileId: profile.id,
           rotation: next.rotation,

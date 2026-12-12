@@ -701,7 +701,9 @@ POST /api/v1/nodes/{id}/deactivate
 
 #### Retrying departure cleanup
 
-Reassignment and deactivation commit the change and its audit before cleaning up stored invites. A cleanup error does not roll back either. If the mesh encryption key is unavailable, the request can succeed while cleanup remains pending. After resolving the issue, repeat the same authorized request if you still intend the requested state. A retry in that state resumes cleanup without repeating the transition or removing newer invites or seeds. ([REQ-ADM-023](../../sdd/spec/setup-admin.md#req-adm-023-per-node-settings), [REQ-ADM-030](../../sdd/spec/setup-admin.md#req-adm-030-node-deactivation-and-activation))
+Reassignment and deactivation commit the change and its audit before cleaning up stored invites. A cleanup error does not roll back either. If the key is unavailable, the request can succeed while cleanup remains pending. Restore the key that encrypted the stored state before retrying.
+
+To retry reassignment cleanup, verify the current assignment and send an authorized config or reconfigure request with that same explicit `meshId`. Saving an unchanged selection in the console omits `meshId` and does not retry cleanup. To retry deactivation cleanup, repeat the authorized deactivation request if the node should stay deactivated. Neither retry repeats the transition or removes newer invites or seeds. ([REQ-ADM-023](../../sdd/spec/setup-admin.md#req-adm-023-per-node-settings), [REQ-ADM-030](../../sdd/spec/setup-admin.md#req-adm-030-node-deactivation-and-activation))
 
 ### POST /api/v1/nodes/{id}/activate
 

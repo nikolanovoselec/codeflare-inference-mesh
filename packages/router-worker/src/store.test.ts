@@ -14,11 +14,11 @@ import type { AuditEvent, ModelProfile, TokenRecord } from './types'
 class FakeD1Database {
   configSelects = 0
   readonly sql = new DatabaseSync(':memory:')
+  statementTimeMs = 1_700_000_000_000
   beforeProfileWrite?: () => Promise<void>
   beforeNodeWrite?: () => Promise<void>
   beforeMeshWrite?: () => Promise<void>
   afterFleetRead?: () => Promise<void> | undefined
-  afterTokenRead?: () => Promise<void> | undefined
   afterConfigRead?: (key: string) => Promise<void> | undefined
 
   pauseConfigRead(key: string, occurrence: number) {
@@ -36,6 +36,11 @@ class FakeD1Database {
   }
 
   constructor() {
+    // Replace only SQLite's clock; prepare and execute the real D1 query unchanged.
+    this.sql.function('unixepoch', (modifier) => {
+      if (modifier !== 'subsec') throw new Error('Unsupported test clock modifier')
+      return this.statementTimeMs / 1000
+    })
     this.sql.exec(readFileSync(new URL('../migrations/0001_initial.sql', import.meta.url), 'utf8'))
   }
 
@@ -137,7 +142,6 @@ class FakeD1Statement {
     if (/\b(FROM|UPDATE) nodes\b/.test(this.query) && !this.query.startsWith('SELECT')) await this.waitForWrite('beforeNodeWrite')
     const results = this.db.sql.prepare(this.query).all(...this.values as SQLInputValue[]) as T[]
     if (this.query === 'SELECT node_json, in_flight FROM nodes ORDER BY id') await this.db.afterFleetRead?.()
-    if (this.query.startsWith('SELECT id, kind, verifier, active, node_id, created_at, expires_at FROM tokens WHERE kind = ? ORDER BY') && this.values[0] === 'node') await this.db.afterTokenRead?.()
     if (this.query === 'SELECT value_json FROM router_config WHERE key = ?') {
       this.db.configSelects += 1
       await this.db.afterConfigRead?.(String(this.values[0]))
@@ -228,7 +232,7 @@ describe('D1 store behavioral contracts', () => {
         expect(reloadNonce).toBeTruthy()
         return reloadNonce
       }
-      const advanceClock = () => { clock++ }
+      const advanceClock = () => { db.statementTimeMs = ++clock }
       const meshHealth = async (profileId = DEFAULT_MODEL_PROFILES[0]!.id) => {
         const response = await router(new Request('https://router.test/admin/status', { headers: bearer('admin-secret') }))
         expect(response.status).toBe(200)
@@ -434,27 +438,37 @@ describe('D1 store behavioral contracts', () => {
     })
 
     it.each([
-      ['revoke', 404, 'unknown_node'], ['replace enrollment', 401, 'unauthorized'], ['revoke legacy credential', 401, 'unauthorized']
+      ['revoke', 404, 'unknown_node'], ['replace enrollment', 401, 'unauthorized'],
+      ['revoke legacy credential', 401, 'unauthorized'], ['replace legacy credential with the same bearer', 401, 'unauthorized']
     ] as const)('REQ-SEC-006 validates current enrollment after the bootstrap read (%s)', async (change, status, error) => {
-      const { db, store, operator, heartbeat } = await setup()
+      const { db, store, operator, heartbeat, advanceClock } = await setup()
       await store.upsertNode(nodeFixture({ id: 'node-b', nodeTokenVerifier: await hashToken('node-secret') }))
       expect((await heartbeat({ nodeId: 'node-b', meshToken: 'peer-invite' })).status).toBe(200)
       const legacy = await createTokenRecord('node', 'node-secret', 1, 'node-a')
-      if (change === 'revoke legacy credential') {
+      const replacesLegacy = change === 'replace legacy credential with the same bearer'
+      if (change === 'revoke legacy credential' || replacesLegacy) {
         await store.upsertNode(nodeFixture())
         await store.putToken(legacy)
       }
-      const result = await atConfigRead(db, meshConfigKey, 2, heartbeat, async () => {
+      advanceClock()
+      const result = await atConfigRead(db, meshConfigKey, 2, () => heartbeat({ capacity: 4 }), async () => {
+        expect(await store.getNode('node-a')).toMatchObject({ capacity: 4, lastSeenAt: at + 1 })
         if (change === 'replace enrollment') {
           await store.upsertNode(nodeFixture({ nodeTokenVerifier: await hashToken('replacement-secret') }))
-        } else if (change === 'revoke legacy credential') {
+        } else if (change === 'revoke legacy credential' || replacesLegacy) {
           await store.revokeToken('node', legacy.id, 2)
+          if (replacesLegacy) await store.putToken(await createTokenRecord('node', 'node-secret', 2, 'node-a'))
         } else {
           expect((await operator('revoke')).status).toBe(200)
         }
       })
       expect(result.status).toBe(status)
       expect(await result.json()).toEqual({ error })
+      if (replacesLegacy) {
+        const fresh = await heartbeat()
+        expect(fresh.status).toBe(200)
+        expect(await fresh.json()).toMatchObject({ meshBootstrap: { action: 'join', joinTokens: ['peer-invite'] } })
+      }
     })
 
     const meshEnv = { MESH_STATE_KEY: MESH_STATE_KEY_B64 }
@@ -615,29 +629,34 @@ describe('D1 store behavioral contracts', () => {
     })
 
     it.each(['replaced', 'expired'] as const)('REQ-NODE-002 REQ-ADM-032 a legacy credential cannot change the heartbeat report or acknowledge reload once %s', async (retirement) => {
-      const { db, store, heartbeat, operator, nonceFrom, advanceClock } = await setup()
+      const { db, store, heartbeat, operator, nonceFrom, advanceClock, overlap } = await setup()
       await store.upsertNode(nodeFixture())
       const nonce = await nonceFrom(operator('reload'))
-      const before = await store.getNode('node-a')
-      const credential = await createTokenRecord('node', 'node-secret', at, 'node-a', at + 2)
+      const persistedNode = () => db.sql.prepare('SELECT * FROM nodes WHERE id = ?').get('node-a')
+      const before = persistedNode()
+      const expiresAt = at + 2
+      const credential = await createTokenRecord('node', 'node-secret', at, 'node-a', expiresAt)
       await store.putToken(credential)
       advanceClock()
-      db.afterTokenRead = async () => {
-        delete db.afterTokenRead
+      const report = { runtime: 'strata', meshIp: '100.64.1.11', status: 'draining', capacity: 4,
+        metrics: { runtimeState: 'starting', activeRequests: 1, apiReady: false }, reloadNonce: nonce }
+      const result = await overlap(() => heartbeat(report), async () => {
+        expect(persistedNode()).toEqual(before)
         if (retirement === 'replaced') {
           await store.revokeToken('node', credential.id, at + 1)
           await store.putToken(await createTokenRecord('node', 'node-secret', at + 1, 'node-a'))
         } else {
-          advanceClock()
+          // The UPDATE is already bound. Expire exactly at execution without advancing the Worker clock.
+          db.statementTimeMs = expiresAt
         }
-      }
-      const report = { runtime: 'strata', meshIp: '100.64.1.11', status: 'draining', capacity: 4,
-        metrics: { runtimeState: 'starting', activeRequests: 1, apiReady: false }, reloadNonce: nonce }
-      const result = await heartbeat(report)
+      })
+      expect(persistedNode()).toEqual(before)
       expect(result.status).toBe(401)
       expect(await result.json()).toEqual({ error: 'unauthorized' })
-      expect(await store.getNode('node-a')).toEqual(before)
-      if (retirement === 'expired') await store.putToken(await createTokenRecord('node', 'node-secret', at + 2, 'node-a'))
+      if (retirement === 'expired') {
+        advanceClock()
+        await store.putToken(await createTokenRecord('node', 'node-secret', expiresAt, 'node-a', expiresAt + 1))
+      }
       expect((await heartbeat(report)).status).toBe(200)
       expect(await store.getNode('node-a')).toMatchObject({ runtime: 'strata', meshIp: report.meshIp,
         status: report.status, capacity: report.capacity, metrics: report.metrics, reloadNonce: '',
@@ -692,6 +711,43 @@ describe('D1 store behavioral contracts', () => {
       expect((await apply(retry)).status).toBe(200)
       expect(await readMesh(restarted)).toMatchObject({ seedNodeId: null, meshId: null, tokens: [] })
       expect((await restarted.listAudit(20)).filter((event) => event.type === type)).toEqual(audit)
+    })
+
+    it('REQ-OBS-006 recovered departure removes the seed invite without auditing a reset while a peer remains joinable', async () => {
+      const { store, operator, heartbeat } = await setup()
+      const profile = DEFAULT_MODEL_PROFILES[0]!
+      await store.setProfile(profile)
+      await store.upsertNode(nodeFixture({ id: 'node-b' }))
+      const verifier = await hashToken('node-secret')
+      await store.upsertNode(nodeFixture({ id: 'node-c', nodeTokenVerifier: verifier }))
+      const survivor = { nodeId: 'node-b', token: 'surviving-invite', updatedAt: at }
+      const state = { rotation: 7, meshId: 'runtime-mesh', seedNodeId: 'node-a', seedElectedAt: at,
+        tokens: [survivor, { nodeId: 'node-a', token: 'departed-invite', updatedAt: at }] }
+      await writeMesh(store, state)
+      const { router: withoutKey } = routerFixture({ store, now: () => at, requestId: () => crypto.randomUUID() })
+      const first = await withoutKey(new Request('https://router.test/admin/nodes/node-a/deactivate', {
+        method: 'POST', headers: bearer('admin-secret')
+      }))
+      expect(first.status).toBe(200)
+      expect(await first.json()).toMatchObject({ ok: true, deactivated: true })
+      expect(await readMesh(store)).toEqual(state)
+      const transition = await store.listAudit(20)
+      expect(transition).toEqual([expect.objectContaining({ type: 'node_deactivated', target: 'node-a' })])
+
+      expect((await operator('deactivate')).status).toBe(200)
+      expect(await readMesh(store)).toEqual({ ...state, seedNodeId: null, seedElectedAt: null, tokens: [survivor] })
+      const joined = await heartbeat({ nodeId: 'node-c' })
+      expect(joined.status).toBe(200)
+      expect(await joined.json()).toMatchObject({
+        meshBootstrap: { action: 'join', rotation: state.rotation, meshId: state.meshId, joinTokens: [survivor.token] }
+      })
+      expect((await operator('deactivate')).status).toBe(200)
+      const events = await store.listAudit(20)
+      expect(events.filter(({ id }) => id === transition[0]!.id)).toEqual(transition)
+      expect(events.filter(({ id }) => id !== transition[0]!.id)).toEqual([expect.objectContaining({
+        type: 'mesh_token_removed', actor: 'admin', target: 'node-a',
+        detail: { profileId: profile.id, nodeId: 'node-a', meshId: state.meshId, rotation: state.rotation }
+      })])
     })
 
     it('REQ-ADM-030 REQ-NODE-011 a late heartbeat cannot overwrite another node’s invite withdrawal', async () => {

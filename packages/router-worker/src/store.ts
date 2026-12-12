@@ -78,12 +78,14 @@ function profileClaims(profile: ModelProfile, expected?: ModelProfile | null, ca
 
 // The authenticated legacy record is checked against the live credential table, not re-resolved
 // by bearer value. Modern credentials still use the verifier on the node itself.
-const LEGACY_NODE_CREDENTIAL_CURRENT = `EXISTS (SELECT 1 FROM tokens WHERE kind = 'node'
-  AND id = ? AND verifier = ? AND created_at = ? AND node_id = ? AND active = 1
-  AND (expires_at IS NULL OR expires_at > ?))`
+function legacyNodeCredentialCurrent(expiryClock = '?') {
+  return `EXISTS (SELECT 1 FROM tokens WHERE kind = 'node'
+    AND id = ? AND verifier = ? AND created_at = ? AND node_id = ? AND active = 1
+    AND (expires_at IS NULL OR expires_at > ${expiryClock}))`
+}
 
-function legacyCredentialBindings(legacy: LegacyNodeCredential, nodeId: string, now: number) {
-  return [legacy.id, legacy.verifier, legacy.createdAt, nodeId, now] as const
+function legacyCredentialBindings(legacy: LegacyNodeCredential, nodeId: string) {
+  return [legacy.id, legacy.verifier, legacy.createdAt, nodeId] as const
 }
 
 function departureKeyPrefix(nodeId: string): string {
@@ -281,8 +283,8 @@ export class D1Store implements Store {
 
   async readNodeDirectives(nodeId: string, _now: number, legacy?: LegacyNodeCredential, bootstrap?: MeshBootstrapFence): Promise<NodeDirectiveSnapshot> {
     const statements = [
-      this.db.prepare(`SELECT node_json, in_flight, ${legacy ? LEGACY_NODE_CREDENTIAL_CURRENT : '1'} AS credential_current FROM nodes WHERE id = ?`)
-        .bind(...(legacy ? legacyCredentialBindings(legacy, nodeId, this.now()) : []), nodeId),
+      this.db.prepare(`SELECT node_json, in_flight, ${legacy ? legacyNodeCredentialCurrent() : '1'} AS credential_current FROM nodes WHERE id = ?`)
+        .bind(...(legacy ? [...legacyCredentialBindings(legacy, nodeId), this.now()] : []), nodeId),
       this.db.prepare('SELECT profile_json FROM model_profiles ORDER BY id')
     ]
     if (bootstrap) statements.push(
@@ -313,6 +315,7 @@ export class D1Store implements Store {
     const now = this.now()
     // Use the row at commit time, not the snapshot read for auth. Metrics replace
     // the whole report; only legacy-to-legacy heartbeats can omit and retain it.
+    // Check legacy expiry in D1 when the UPDATE executes, in integer milliseconds.
     const row = await this.db.prepare(`UPDATE nodes SET node_json = json_patch(
         CASE WHEN ? IS NOT NULL THEN json_set(node_json, '$.metrics', json(?))
           WHEN ? = 'strata' OR json_extract(node_json, '$.runtime') = 'strata' THEN json_remove(node_json, '$.metrics')
@@ -323,11 +326,11 @@ export class D1Store implements Store {
         ))
       ), status = ?, mesh_ip = ?, inference_port = ?, capacity = ?, last_seen_at = ?, updated_at = ?
       WHERE id = ? AND status <> 'revoked' AND json_extract(node_json, '$.nodeTokenVerifier') IS ?
-        ${legacy ? `AND ${LEGACY_NODE_CREDENTIAL_CURRENT}` : ''}
+        ${legacy ? `AND ${legacyNodeCredentialCurrent("CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER)")}` : ''}
       RETURNING node_json, in_flight`)
       .bind(metricsJson, metricsJson, update.runtime, JSON.stringify(fields), displayName, reloadNonceEcho || null,
         update.status, update.meshIp, update.inferencePort, update.capacity, update.lastSeenAt, now, id, verifier ?? null,
-        ...(legacy ? legacyCredentialBindings(legacy, id, now) : []))
+        ...(legacy ? legacyCredentialBindings(legacy, id) : []))
       .first<NodeRow>()
     return row ? nodeFromRow(row) : undefined
   }
@@ -400,7 +403,7 @@ export class D1Store implements Store {
         AND json_extract(node_json, '$.runtime') = 'meshllm'
         AND coalesce(json_extract(node_json, '$.meshId'), '${DEFAULT_MESH_ID}') = ?
         AND EXISTS (SELECT 1 FROM json_each(node_json, '$.activeProfileIds') WHERE value = ?)
-        ${reporter.legacyCredential ? `AND ${LEGACY_NODE_CREDENTIAL_CURRENT}` : ''})` : ''
+        ${reporter.legacyCredential ? `AND ${legacyNodeCredentialCurrent()}` : ''})` : ''
     // Encryption can yield between reading and writing. Compare its original envelope and
     // the reporting node in the same statement that publishes the replacement.
     const write = this.db.prepare(`INSERT INTO router_config (key, value_json, updated_at)
@@ -408,7 +411,7 @@ export class D1Store implements Store {
       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`)
       .bind(key, JSON.stringify(value), now, key, expected === undefined ? null : JSON.stringify(expected),
         ...(reporter ? [reporter.id, reporter.lastSeenAt, reporter.nodeTokenVerifier ?? null, reporter[membershipGeneration] ?? null, reporter.meshId, profileId] : []),
-        ...(reporter?.legacyCredential ? legacyCredentialBindings(reporter.legacyCredential, reporter.id, now) : []))
+        ...(reporter?.legacyCredential ? [...legacyCredentialBindings(reporter.legacyCredential, reporter.id), now] : []))
     if (!pruneAudit.length) return (await write.run()).meta.changes === 1
     // changes() refers to the immediately preceding CAS in the same D1 batch.
     // Insert all prune records together so any failure rolls back the state too.
