@@ -516,6 +516,29 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
     expect(models.find((entry) => entry.runtime === 'meshllm')).not.toHaveProperty('strata')
   })
 
+  it('REQ-RUN-026: rejects a fixed context below 262,144 on create and accepts the floor', async () => {
+    const { add, create, list } = await setup()
+    const rejected = await add({ strata: { contextWindow: 262143 } })
+    expect(rejected.status).toBe(400)
+    expect(await rejected.json()).toMatchObject({ error: 'invalid_contextWindow' })
+    expect((await list()).map((model) => model.runtime)).not.toContain('strata')
+    expect(await create({ strata: { contextWindow: 262144 } })).toMatchObject({
+      contextWindow: 262144, strata: { contextWindow: 262144 }
+    })
+  })
+
+  it.each([
+    ['the shared context field', { contextWindow: 262143 }],
+    ['the Strata settings block', { strata: { contextWindow: 262143 } }]
+  ] as const)('REQ-RUN-026: rejects a below-floor edit through %s without changing the saved model', async (_label, patch) => {
+    const { create, config, list } = await setup()
+    const model = await create()
+    const rejected = await config(model.id, { name: 'Do not commit', ...patch })
+    expect(rejected.status).toBe(400)
+    expect(await rejected.json()).toMatchObject({ error: 'invalid_contextWindow' })
+    expect((await list()).find((entry) => entry.id === model.id)).toEqual(model)
+  })
+
   it('REQ-RUN-026: applies explicit settings on create and resolves the remaining defaults', async () => {
     const { create } = await setup()
     const strata = { vramReserveMib: 0, drafting: 'dflash2', vision: 'cpu' }
@@ -546,12 +569,12 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
     const settings = {
       revision: 'v1.3', shard1: 'IQ4_XS/model-00001-of-00002.gguf', shard2: 'IQ4_XS/model-00002-of-00002.gguf',
       projector: 'mmproj-F16.gguf', mtpFile: 'mtp.gguf', vision: 'cpu', drafting: 'mtp', effort: 'high',
-      contextWindow: 131072, prefill: 512
+      contextWindow: 262144, prefill: 512
     }
     const edit = await config(model.id, { strata: settings, sampling: { temperature: 0, topP: 0.9 } })
     expect(edit.status).toBe(200)
     expect((await list()).find((entry) => entry.id === model.id)).toMatchObject({
-      modelRef: customRef, contextWindow: 131072, strata: { modelRef: customRef, ...settings }, sampling: { temperature: 0, topP: 0.9 }
+      modelRef: customRef, contextWindow: 262144, strata: { modelRef: customRef, ...settings }, sampling: { temperature: 0, topP: 0.9 }
     })
   })
 
@@ -660,15 +683,15 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
     const { create, config, list } = await setup()
     const artifacts = { revision: 'v1.3', shard1: 'first.gguf', shard2: 'second.gguf' }
     const source = await create({ modelRef: 'owner/original:IQ4_XS', strata: artifacts })
-    expect((await config(source.id, { contextWindow: 131072 })).status).toBe(200)
+    expect((await config(source.id, { contextWindow: 270336 })).status).toBe(200)
     const original = (await list()).find((model) => model.id === source.id)
-    expect(original).toMatchObject({ strata: { ...artifacts, contextWindow: 131072 } })
+    expect(original).toMatchObject({ strata: { ...artifacts, contextWindow: 270336 } })
     const replacement = 'owner/replacement:IQ4_XS'
     expect((await config(source.id, { modelRef: replacement })).status).toBe(400)
     expect((await list()).find((model) => model.id === source.id)).toEqual(original)
     expect((await config(source.id, { modelRef: replacement, strata: { revision: 'v2', shard1: null, shard2: null } })).status).toBe(200)
     const saved = (await list()).find((model) => model.id === source.id)
-    expect(saved).toMatchObject({ modelRef: replacement, strata: { modelRef: replacement, revision: 'v2', contextWindow: 131072 } })
+    expect(saved).toMatchObject({ modelRef: replacement, strata: { modelRef: replacement, revision: 'v2', contextWindow: 270336 } })
     expect(saved?.strata).not.toHaveProperty('shard1')
     expect(saved?.strata).not.toHaveProperty('shard2')
   })

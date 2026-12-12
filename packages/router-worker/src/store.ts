@@ -240,13 +240,17 @@ export class D1Store implements Store {
       const transition = current && nodeMembershipTransition(current, patch, audit)
       const fields = transition ? { ...patch, _membershipGeneration: transition.id } : patch
       // Match the source generation at commit, not just its mesh: an overlapping
-      // withdrawal may have returned to the same mesh since the read.
-      const write = this.db.prepare(`UPDATE nodes SET node_json = json_patch(node_json, ?), updated_at = ?
+      // withdrawal may have returned to the same mesh since the read. Invalidate
+      // Strata telemetry from the row being updated, not the earlier snapshot.
+      const write = this.db.prepare(`UPDATE nodes SET node_json = json_patch(
+        CASE WHEN ? = 1 AND (json_extract(node_json, '$.runtime') = 'strata'
+            OR json_extract(node_json, '$.metrics.runtimeKind') = 'strata')
+          THEN json_remove(node_json, '$.metrics') ELSE node_json END, ?), updated_at = ?
         WHERE id = ? AND status <> 'revoked' AND (? = 0 OR (
           json_extract(node_json, '$._membershipGeneration') IS ?
           AND json_extract(node_json, '$.nodeTokenVerifier') IS ?))
         RETURNING node_json, in_flight`)
-        .bind(JSON.stringify(fields), this.now(), nodeId, changesMembership ? 1 : 0,
+        .bind(transition ? 1 : 0, JSON.stringify(fields), this.now(), nodeId, changesMembership ? 1 : 0,
           current?.[membershipGeneration] ?? null, current?.nodeTokenVerifier ?? null)
       if (!transition) {
         const row = await write.first<NodeRow>()
@@ -309,16 +313,21 @@ export class D1Store implements Store {
     }
   }
 
-  async updateNodeHeartbeat(update: NodeHeartbeatUpdate, verifier: string | undefined, legacy?: LegacyNodeCredential): Promise<NodeRecord | undefined> {
+  async updateNodeHeartbeat(update: NodeHeartbeatUpdate, verifier: string | undefined, generation: string | undefined, legacy?: LegacyNodeCredential): Promise<NodeRecord | undefined> {
     const { id, displayName, metrics, reloadNonceEcho, ...fields } = update
+    const strataReport = update.runtime === 'strata' || metrics?.runtimeKind === 'strata'
     const metricsJson = metrics === undefined ? null : JSON.stringify(metrics)
     const now = this.now()
-    // Use the row at commit time, not the snapshot read for auth. Metrics replace
-    // the whole report; only legacy-to-legacy heartbeats can omit and retain it.
-    // Check legacy expiry in D1 when the UPDATE executes, in integer milliseconds.
+    // An obsolete Strata report cannot renew readiness; the same write still
+    // applies lease fields and retires a matching nonce. Only legacy-to-legacy
+    // heartbeats can omit and retain metrics. Check legacy credential expiry
+    // in D1 when the UPDATE executes, in integer milliseconds.
     const row = await this.db.prepare(`UPDATE nodes SET node_json = json_patch(
-        CASE WHEN ? IS NOT NULL THEN json_set(node_json, '$.metrics', json(?))
-          WHEN ? = 'strata' OR json_extract(node_json, '$.runtime') = 'strata' THEN json_remove(node_json, '$.metrics')
+        CASE WHEN ? = 1 AND (json_extract(node_json, '$._membershipGeneration') IS NOT ?
+            OR json_extract(node_json, '$.deactivated') = 1) THEN json_remove(node_json, '$.metrics')
+          WHEN ? IS NOT NULL THEN json_set(node_json, '$.metrics', json(?))
+          WHEN ? = 'strata' OR json_extract(node_json, '$.runtime') = 'strata'
+            OR json_extract(node_json, '$.metrics.runtimeKind') = 'strata' THEN json_remove(node_json, '$.metrics')
           ELSE node_json END,
         json_patch(?, json_object(
           'displayName', coalesce(nullif(json_extract(node_json, '$.displayName'), ''), ?),
@@ -328,7 +337,8 @@ export class D1Store implements Store {
       WHERE id = ? AND status <> 'revoked' AND json_extract(node_json, '$.nodeTokenVerifier') IS ?
         ${legacy ? `AND ${legacyNodeCredentialCurrent("CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER)")}` : ''}
       RETURNING node_json, in_flight`)
-      .bind(metricsJson, metricsJson, update.runtime, JSON.stringify(fields), displayName, reloadNonceEcho || null,
+      .bind(strataReport ? 1 : 0, generation ?? null, metricsJson, metricsJson, update.runtime,
+        JSON.stringify(fields), displayName, reloadNonceEcho || null,
         update.status, update.meshIp, update.inferencePort, update.capacity, update.lastSeenAt, now, id, verifier ?? null,
         ...(legacy ? legacyCredentialBindings(legacy, id) : []))
       .first<NodeRow>()

@@ -1,4 +1,5 @@
 import { nodeMeshId, profileMeshId } from './profiles'
+import { STRATA_MIN_CONTEXT_WINDOW } from './strata-profile'
 import { DIRECT_RUNTIMES } from './types'
 import type { EntrySelection, EntrySelectionRequest, ModelProfile, NodeRecord, RouterEnv, Scheduler, Store } from './types'
 
@@ -76,7 +77,7 @@ function strataRuntimeReady(node: NodeRecord, profile: ModelProfile): boolean {
   if (!profile.active || !settings || metrics?.runtimeKind !== 'strata' || metrics.platform !== 'linux' || metrics.cudaAvailable !== true) return false
   if (metrics.loadedProfileId !== profile.id || metrics.loadedProfileVersion !== profile.version) return false
   const context = metrics.strataContextWindow
-  if (context === undefined || context <= 0 || context < profile.contextWindow) return false
+  if (context === undefined || context < Math.max(STRATA_MIN_CONTEXT_WINDOW, profile.contextWindow)) return false
   if (settings.drafting && settings.drafting !== 'auto' && settings.drafting !== metrics.strataDrafting) return false
   if (settings.vision && settings.vision !== 'auto' && settings.vision !== metrics.strataVision) return false
   return true

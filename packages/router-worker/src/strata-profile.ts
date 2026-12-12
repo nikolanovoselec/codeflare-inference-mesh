@@ -1,5 +1,7 @@
 import type { ModelProfile, StrataProfileSettings } from './types'
 
+export const STRATA_MIN_CONTEXT_WINDOW = 262144
+
 // Catalog keys from the pinned Control setup and qwen4_family tables. Custom
 // quant names also include the tags used in publisher GGUF filenames; do not
 // normalize IQ4_XS to UD-IQ4_XS in the saved reference or artifact lookup.
@@ -49,7 +51,7 @@ type Rule = {
 // the existing drawer. Absence of a default defers to the prepared native config.
 const RULES: Record<Field, Rule> = {
   bindPort: { label: 'Bind port', sources: ALL, kind: 'int', min: 1024, max: 65535 },
-  contextWindow: { label: 'Context window (tokens)', sources: ALL, kind: 'int', min: 4096, max: 1048576, initial: 327680 },
+  contextWindow: { label: 'Context window (tokens)', sources: ALL, kind: 'int', min: STRATA_MIN_CONTEXT_WINDOW, max: 1048576, initial: 327680 },
   parallel: { label: 'Parallel slots', sources: QWEN4, kind: 'int', min: 1, max: 16, initial: 1, native: 1 },
   kv: { label: 'KV cache precision', sources: ALL, kind: 'choice', choices: ['int8', 'q4_0', 'k8v4', 'fp16', 'fp8'], initial: 'int8' },
   kvStreaming: { label: 'Host-backed KV streaming', sources: GGUF, kind: 'boolean', initial: true },
@@ -79,7 +81,7 @@ const FIELDS = Object.keys(RULES) as Field[]
 
 function fieldRule(key: Field, source: Source): Rule {
   const rule = RULES[key]
-  if (key === 'contextWindow' && source === 'qwen') return { ...rule, max: 262144 }
+  if (key === 'contextWindow' && source === 'qwen') return { ...rule, max: STRATA_MIN_CONTEXT_WINDOW }
   if (key === 'parallel' && source !== 'native') return { ...rule, max: 1 }
   if (key === 'vision' && GGUF.some((kind) => kind === source)) return { ...rule, choices: ['auto', 'off', 'cpu'] }
   if (key === 'kv' && source === 'qwen') return { ...rule, choices: ['int8', 'q4_0', 'k8v4', 'fp16'] }

@@ -111,11 +111,13 @@ export class MemoryStore implements Store {
   async patchNodeOperator(nodeId: string, patch: NodeOperatorPatch, audit: OperatorAudit): Promise<NodeRecord | undefined> {
     const existing = this.nodes.get(nodeId)
     if (!existing || existing.status === 'revoked') return undefined
-    const { maxVramGbOverride: priorOverride, ...prior } = existing
+    const { maxVramGbOverride: priorOverride, metrics, ...prior } = existing
     const { maxVramGbOverride = priorOverride, ...fields } = patch
     const transition = nodeMembershipTransition(existing, patch, audit)
+    const invalidate = transition && (existing.runtime === 'strata' || metrics?.runtimeKind === 'strata')
     const next = { ...prior, ...fields,
       ...(transition ? { [membershipGeneration]: transition.id } : {}),
+      ...(!invalidate && metrics !== undefined ? { metrics } : {}),
       ...(maxVramGbOverride !== null && maxVramGbOverride !== undefined ? { maxVramGbOverride } : {}) }
     this.nodes.set(nodeId, next)
     if (transition) this.audit.push(...transition.events)
@@ -155,13 +157,16 @@ export class MemoryStore implements Store {
     }
   }
 
-  async updateNodeHeartbeat(update: NodeHeartbeatUpdate, verifier: string | undefined, legacy?: LegacyNodeCredential): Promise<NodeRecord | undefined> {
+  async updateNodeHeartbeat(update: NodeHeartbeatUpdate, verifier: string | undefined, generation: string | undefined, legacy?: LegacyNodeCredential): Promise<NodeRecord | undefined> {
     const { id, displayName, metrics, reloadNonceEcho, ...fields } = update
     const existing = this.nodes.get(id)
     if (!existing || existing.status === 'revoked' || existing.nodeTokenVerifier !== verifier ||
       (legacy && !this.legacyCredentialCurrent(legacy, id, this.now()))) return undefined
     const { metrics: priorMetrics, ...prior } = existing
-    const report = metrics ?? (update.runtime === 'strata' || existing.runtime === 'strata' ? undefined : priorMetrics)
+    const strataReport = update.runtime === 'strata' || metrics?.runtimeKind === 'strata'
+    const previousStrata = existing.runtime === 'strata' || priorMetrics?.runtimeKind === 'strata'
+    const invalidReport = strataReport && (existing[membershipGeneration] !== generation || existing.deactivated === true)
+    const report = invalidReport ? undefined : metrics ?? (strataReport || previousStrata ? undefined : priorMetrics)
     const next = { ...prior, ...fields, displayName: existing.displayName || displayName,
       ...(report !== undefined ? { metrics: report } : {}),
       ...(reloadNonceEcho && reloadNonceEcho === existing.reloadNonce ? { reloadNonce: '' } : {}) }

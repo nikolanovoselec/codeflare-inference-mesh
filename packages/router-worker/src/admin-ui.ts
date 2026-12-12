@@ -20,7 +20,7 @@ import {
 import { ADMIN_UI_CLIENT_SCRIPT } from './admin-ui-client'
 import { adminUiCss } from './admin-ui-css'
 import { dashboardView, setupWizardView } from './admin-ui-views'
-import { STRATA_EDITOR_FIELDS } from './strata-profile'
+import { STRATA_EDITOR_FIELDS, STRATA_MIN_CONTEXT_WINDOW } from './strata-profile'
 import { SETUP_TOKEN_PLACEHOLDER } from './installers'
 import type { AdminUiStateView } from './admin-ui-contract'
 
@@ -75,6 +75,7 @@ export function adminUiHtml(workerOrigin: string, state: AdminUiState): string {
     topology: ADMIN_UI_TOPOLOGY,
     drawer: ADMIN_UI_DRAWER,
     strataEditorFields: STRATA_EDITOR_FIELDS,
+    strataMinContextWindow: STRATA_MIN_CONTEXT_WINDOW,
     polling: ADMIN_UI_POLLING,
     nodesTable: ADMIN_UI_NODES_TABLE,
     playground: ADMIN_UI_PLAYGROUND,

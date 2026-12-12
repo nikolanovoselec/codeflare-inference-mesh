@@ -91,6 +91,11 @@ func (s *serviceLoop) startHeartbeatRestart(ctx context.Context, cfg agent.Confi
 }
 
 func (s *serviceLoop) finishProfileRestart(ctx context.Context, cfg agent.Config, epoch uint64, restartState string, acceptedVersions runtimeVersionChanges) {
+	s.finishProfileRestartWithStarter(ctx, cfg, epoch, restartState, acceptedVersions, startRuntimeForProfile)
+}
+
+func (s *serviceLoop) finishProfileRestartWithStarter(ctx context.Context, cfg agent.Config, epoch uint64, restartState string, acceptedVersions runtimeVersionChanges,
+	start func(context.Context, agent.Config, agent.ModelProfile, *agent.MeshBootstrap) (agent.RuntimeManager, string, error)) {
 	var stopContended bool
 	defer func() {
 		s.restartMu.Lock()
@@ -115,26 +120,46 @@ func (s *serviceLoop) finishProfileRestart(ctx context.Context, cfg agent.Config
 	}
 	manager := s.currentManager()
 	if hasProfile && profile.Runtime == "strata" {
-		s.finishStrataRestart(ctx, cfg, profile, manager, epoch, startRuntimeForProfile)
+		s.finishStrataRestart(ctx, cfg, profile, manager, epoch, start)
 		return
 	}
 	if hasProfile && manager != nil && effectiveRuntimeKind(manager.Runtime()) != effectiveRuntimeKind(profile.Runtime) {
+		outgoingStrata := manager.Runtime() == "strata"
+		if outgoingStrata && !s.checkStrataRestartBeforeStop(ctx, profile, manager, epoch, false) {
+			return
+		}
 		if err := waitForDrain(ctx, s.activeRequests, manager, s.drainTimeout); err != nil && ctx.Err() != nil {
-			manager.SetFailure(err)
+			if !outgoingStrata {
+				manager.SetFailure(err)
+			}
+			return
+		}
+		if outgoingStrata && !s.checkStrataRestartBeforeStop(ctx, profile, manager, epoch, true) {
 			return
 		}
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		stopErr := manager.Stop(stopCtx)
 		stopCancel()
 		stopContended = errors.Is(stopErr, agent.ErrStopInProgress)
-		if stopContended || (stopErr != nil && manager.Runtime() == "strata") {
+		if outgoingStrata && !s.checkStrataRestartBeforeStop(ctx, profile, manager, epoch, false) {
+			return
+		}
+		if stopContended || (stopErr != nil && outgoingStrata) {
 			// Do not start a replacement over a process another Stop is still
 			// terminating (same bind port and GPU); fail the switch and let a
 			// later heartbeat retry once the shutdown completes.
 			manager.SetFailure(stopErr)
 			return
 		}
-		started, installError, err := startRuntimeForProfile(ctx, cfg, profile, nil)
+		started, installError, err := start(ctx, cfg, profile, nil)
+		if outgoingStrata {
+			if !s.publishLegacyAfterStrata(ctx, profile, manager, epoch, started, installError, err) && started != nil {
+				stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				_ = started.Stop(stopCtx)
+				cancel()
+			}
+			return
+		}
 		if err != nil {
 			s.setManager(manager, installError)
 			manager.SetFailure(err)
@@ -367,6 +392,38 @@ func (s *serviceLoop) reconcileStrata(ctx context.Context, cfg agent.Config, epo
 		}
 		s.loadState.SetStarting(profile)
 		s.startHeartbeatRestart(ctx, cfg, profile, epoch, "starting")
+	}
+	return true
+}
+
+// Legacy Start may block. Do not expose its result if the Strata switch lost
+// ownership while unlocked; the caller stops an unpublished replacement.
+func (s *serviceLoop) publishLegacyAfterStrata(ctx context.Context, profile agent.ModelProfile, outgoing agent.RuntimeManager, epoch uint64,
+	started agent.RuntimeManager, installError string, startErr error) bool {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	current, selected := agent.SelectedProfile(*s.cfg)
+	if epoch != s.assignmentEpoch || s.strataDeactivated.Load() || !selected || profileKey(profile) != profileKey(current) {
+		s.clearStaleStrataTargetLocked(outgoing)
+		return false
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	s.managerMu.Lock()
+	defer s.managerMu.Unlock()
+	if s.manager != outgoing {
+		return false
+	}
+	s.activeRequests.Reset()
+	s.installError = installError
+	if startErr != nil {
+		outgoing.SetFailure(startErr)
+		return true
+	}
+	s.manager = started
+	if started.State() == "ready" {
+		s.loadState.Set(profile)
 	}
 	return true
 }

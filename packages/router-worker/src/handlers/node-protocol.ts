@@ -80,6 +80,7 @@ export async function handleNodeHeartbeat(request: Request, deps: RouterDeps, re
   if (!(node.nodeTokenVerifier ? await verifyPlainOrHashed(node.nodeTokenVerifier, presented) : legacyCredential)) {
     return json({ error: 'unauthorized' }, 401, requestId)
   }
+  const generation = node[membershipGeneration]
   const next = await deps.store.updateNodeHeartbeat({
     id: body.nodeId,
     displayName: body.displayName,
@@ -96,11 +97,10 @@ export async function handleNodeHeartbeat(request: Request, deps: RouterDeps, re
     ...(body.agentVersion !== undefined ? { agentVersion: body.agentVersion } : {}),
     ...(body.metrics !== undefined ? { metrics: body.metrics } : {}),
     ...(body.reloadNonce !== undefined ? { reloadNonceEcho: body.reloadNonce } : {})
-  }, node.nodeTokenVerifier, legacyCredential)
+  }, node.nodeTokenVerifier, generation, legacyCredential)
   if (!next) return rejectedNodeWrite(deps.store, body.nodeId, requestId)
-  // The heartbeat may still update the lease and telemetry if an operator moved
-  // the node during authentication. It must not publish that pre-transition report.
-  const generation = node[membershipGeneration]
+  // Legacy telemetry and lease updates can cross a membership change, but
+  // publishing a MeshLLM invite still requires the authenticated membership.
   if (next[membershipGeneration] === generation && next.deactivated !== true && next.runtime === 'meshllm') {
     await applyHeartbeatMeshState(deps.store, deps.env, next, body, now, legacyCredential)
   }

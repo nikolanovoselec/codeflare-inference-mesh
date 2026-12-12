@@ -59,6 +59,7 @@ func (s StrataExpertCache) MarshalJSON() ([]byte, error) {
 type strataModel struct { family, build, repo string; pack bool }
 
 const strataQwen4 = "qwen4-35b-a3b"
+const strataMinContext = 262144
 
 var strataName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*$`)
 var strataPathPart = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9_. -]{0,254}$`)
@@ -113,7 +114,7 @@ func validateStrataProfile(p ModelProfile) (strataModel, error) {
  invalid:=func(field string)(strataModel,error){return m,fmt.Errorf("unsupported Strata %s for %s",field,m.build)}
  if s.BindPort<0 || s.BindPort>65535 || (s.BindPort>0 && s.BindPort<1024) {return invalid("bindPort")}
  ctx:=strataContext(p)
- if ctx<0 || ctx>1048576 || (m.family=="qwen" && ctx>262144) {return invalid("contextWindow")}
+ if (ctx != 0 && ctx < strataMinContext) || ctx > 1048576 || (m.family == "qwen" && ctx > 262144) { return invalid("contextWindow") }
  if p.ContextWindow>0 && s.ContextWindow>0 && p.ContextWindow!=s.ContextWindow {return invalid("contextWindow mismatch")}
  if s.Parallel<0 || s.Parallel>16 || (!m.pack && s.Parallel>1) || (m.family=="qwen" && s.Parallel!=0) {return invalid("parallel")}
  if !oneOf(s.KV,"","auto","fp16","int8","fp8","k8v4","q4_0") {return invalid("kv")}

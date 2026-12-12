@@ -1160,13 +1160,45 @@ describe('direct Strata traffic', () => {
     expect((await status()).profileReadiness.find((entry) => entry.profileId === profileId)?.ready).toBe(1)
   })
 
-  it('REQ-SCH-004: Strata Auto context needs a positive live observation for status and routing', async () => {
+  it('REQ-SCH-004: Strata Auto requires an observed context of at least 262,144 for status and routing', async () => {
     const { profileId, contextWindow, request, heartbeat, status } = await setup(undefined, undefined, 'qwen:IQ2_XS')
     expect(contextWindow).toBe(0)
-    await heartbeat('node-a', '100.64.1.10', { strataContextWindow: undefined })
-    expect((await request()).status).toBe(503)
-    expect((await status()).profileReadiness.find((entry) => entry.profileId === profileId)?.ready).toBe(0)
-    await heartbeat('node-a', '100.64.1.10', { strataContextWindow: 32768 })
+    for (const observed of [undefined, 262143, 262144]) {
+      await heartbeat('node-a', '100.64.1.10', { strataContextWindow: observed })
+      const serving = observed === 262144
+      const response = await request()
+      expect.soft(response.status, `observed context: ${observed}`).toBe(serving ? 200 : 503)
+      if (!serving) expect.soft(await response.json()).toMatchObject({ error: 'no_healthy_node' })
+      const fleet = await status()
+      expect.soft(fleet.profileReadiness.find((entry) => entry.profileId === profileId)?.ready).toBe(serving ? 1 : 0)
+      const node = fleet.nodes.find((entry) => (entry as { id: string }).id === 'node-a')
+      expect(node).toBeDefined()
+      if (serving) expect(node).toMatchObject({ displayStatus: 'Serving' })
+      else expect.soft(node).not.toMatchObject({ displayStatus: 'Serving' })
+    }
+  })
+
+  it('REQ-ADM-030: reactivating a stopped Strata node only restores routing after a fresh ready heartbeat', async () => {
+    const { router, profileId, request, heartbeat, status } = await setup()
+    const { token } = await mintKey(router)
+    const operator = (action: 'deactivate' | 'activate') => router(new Request(`https://router.test/api/v1/nodes/node-a/${action}`, {
+      method: 'POST', headers: bearer(token)
+    }))
+    await heartbeat('node-a', '100.64.1.10')
+    expect((await request()).status).toBe(200)
+    expect((await operator('deactivate')).status).toBe(200)
+    // The pre-stop heartbeat causes the agent to stop only after it reads this reply.
+    expect(await heartbeat('node-a', '100.64.1.10')).toMatchObject({ deactivated: true, desiredProfiles: [] })
+    expect((await operator('activate')).status).toBe(200)
+
+    const blocked = await request()
+    expect.soft(blocked.status).toBe(503)
+    expect.soft(await blocked.json()).toMatchObject({ error: 'no_healthy_node' })
+    const fleet = await status()
+    expect.soft(fleet.profileReadiness.find((entry) => entry.profileId === profileId)?.ready).toBe(0)
+    expect.soft(fleet.nodes).not.toContainEqual(expect.objectContaining({ id: 'node-a', displayStatus: 'Serving' }))
+
+    await heartbeat('node-a', '100.64.1.10')
     expect((await request()).status).toBe(200)
     expect((await status()).profileReadiness.find((entry) => entry.profileId === profileId)?.ready).toBe(1)
   })

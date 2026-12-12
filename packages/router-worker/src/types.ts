@@ -482,8 +482,8 @@ export interface Store {
   completeMeshDeparture(nodeId: string, id: string): Promise<void>
   /** One snapshot for final directive authorization; no secrets are decrypted here. */
   readNodeDirectives(nodeId: string, now: number, legacy?: LegacyNodeCredential, bootstrap?: MeshBootstrapFence): Promise<NodeDirectiveSnapshot>
-  /** Check the node verifier and any exact legacy credential used at authentication. */
-  updateNodeHeartbeat(update: NodeHeartbeatUpdate, verifier: string | undefined, legacy?: LegacyNodeCredential): Promise<NodeRecord | undefined>
+  /** Check the authenticated credential at commit; Strata reports also require the authenticated membership. */
+  updateNodeHeartbeat(update: NodeHeartbeatUpdate, verifier: string | undefined, generation: string | undefined, legacy?: LegacyNodeCredential): Promise<NodeRecord | undefined>
   unregisterNode(nodeId: string, now: number, verifier: string | undefined): Promise<boolean>
   getDirectSession(affinityKey: string): Promise<DirectSessionRecord | undefined>
   putDirectSession(session: DirectSessionRecord): Promise<void>

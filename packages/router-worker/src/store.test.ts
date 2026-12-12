@@ -41,7 +41,9 @@ class FakeD1Database {
       if (modifier !== 'subsec') throw new Error('Unsupported test clock modifier')
       return this.statementTimeMs / 1000
     })
-    this.sql.exec(readFileSync(new URL('../migrations/0001_initial.sql', import.meta.url), 'utf8'))
+    for (const migration of ['0001_initial.sql', '0003_direct_sessions.sql']) {
+      this.sql.exec(readFileSync(new URL(`../migrations/${migration}`, import.meta.url), 'utf8'))
+    }
   }
 
   pauseNextProfileWrite() {
@@ -102,7 +104,7 @@ class FakeD1Statement {
       if (String(values[0]).startsWith('mesh_state:')) await this.waitForWrite('beforeMeshWrite')
       return ok(Number(this.db.sql.prepare(q).run(...values as SQLInputValue[]).changes))
     }
-    if (/^(INSERT OR REPLACE INTO tokens|UPDATE tokens|INSERT INTO audit_events|DELETE FROM router_config)\b/.test(q)) {
+    if (/^(INSERT OR REPLACE INTO (?:tokens|direct_sessions)|UPDATE tokens|INSERT INTO audit_events|DELETE FROM router_config)\b/.test(q)) {
       return ok(Number(this.db.sql.prepare(q).run(...values as SQLInputValue[]).changes))
     }
     if (q.includes('model_profiles')) {
@@ -256,6 +258,75 @@ describe('D1 store behavioral contracts', () => {
       }
       return { db, store, router, postAdmin, operator, heartbeat, unregister, nonceFrom, advanceClock, overlap, meshHealth, meshTokenCount }
     }
+
+    async function setupStrata() {
+      const fixture = await setup()
+      const modelRef = 'qwen4-35b-a3b:UD-IQ4_XS'
+      const add = await fixture.postAdmin('profiles/add', { runtime: 'strata', modelRef, mode: 'single' })
+      expect(add.status).toBe(201)
+      const { profileId } = await add.json() as { profileId: string }
+      expect((await fixture.postAdmin('profiles/activate', { profileId })).status).toBe(200)
+      const { version, contextWindow } = (await fixture.store.listProfiles()).find(({ id }) => id === profileId)!
+      const ready = (fields: Record<string, unknown> = {}) => fixture.heartbeat({
+        runtime: 'strata', runtimeModel: modelRef, activeProfileIds: [profileId],
+        metrics: {
+          runtimeKind: 'strata', runtimeState: 'ready', activeRequests: 0, apiReady: true, readyModels: [modelRef],
+          platform: 'linux', cudaAvailable: true, loadedProfileId: profileId, loadedProfileVersion: version,
+          strataContextWindow: contextWindow
+        }, ...fields
+      })
+      const inference = () => fixture.router(new Request('https://router.test/v1/chat/completions', {
+        method: 'POST', headers: { ...bearer('provider-secret'), 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'codeflare-mesh', user: 'user:developer-a|session:editor', messages: [{ role: 'user', content: 'hello' }] })
+      }))
+      expect((await ready()).status).toBe(200)
+      expect((await inference()).status).toBe(200)
+      return { ...fixture, ready, inference }
+    }
+
+    it('REQ-ADM-030: D1 reactivation does not reuse the ready report that received a stop directive', async () => {
+      const { operator, ready, inference } = await setupStrata()
+      expect((await operator('deactivate')).status).toBe(200)
+      const stop = await ready()
+      expect(stop.status).toBe(200)
+      expect(await stop.json()).toMatchObject({ deactivated: true, desiredProfiles: [] })
+      expect((await operator('activate')).status).toBe(200)
+
+      const blocked = await inference()
+      expect.soft(blocked.status).toBe(503)
+      expect.soft(await blocked.json()).toMatchObject({ error: 'no_healthy_node' })
+      expect((await ready()).status).toBe(200)
+      expect((await inference()).status).toBe(200)
+    })
+
+    it.each(['before withdrawal', 'while withdrawn', 'before mesh round-trip'] as const)(
+      'REQ-ADM-030 REQ-SCH-006: D1 keeps the lease but does not restore Strata readiness from a heartbeat started %s', async (timing) => {
+        const { db, store, operator, ready, inference, nonceFrom, advanceClock, overlap } = await setupStrata()
+        const nonce = await nonceFrom(operator('reload'))
+        if (timing === 'while withdrawn') expect((await operator('deactivate')).status).toBe(200)
+        if (timing === 'before mesh round-trip') await addDevelopment(store)
+        advanceClock()
+        const response = await overlap(() => ready({ reloadNonce: nonce, capacity: 7 }), async () => {
+          if (timing === 'before mesh round-trip') {
+            expect((await operator('config', { meshId: 'development' })).status).toBe(200)
+            expect((await operator('config', { meshId: 'default' })).status).toBe(200)
+          } else {
+            if (timing === 'before withdrawal') expect((await operator('deactivate')).status).toBe(200)
+            expect((await operator('activate')).status).toBe(200)
+          }
+        })
+        expect(response.status).toBe(200)
+        expect(await response.json()).not.toHaveProperty('reloadNonce')
+        expect(await store.getNode('node-a')).toMatchObject({
+          status: 'online', inFlight: 3, capacity: 7, lastSeenAt: db.statementTimeMs, reloadNonce: ''
+        })
+        const blocked = await inference()
+        expect.soft(blocked.status).toBe(503)
+        expect.soft(await blocked.json()).toMatchObject({ error: 'no_healthy_node' })
+        expect((await ready()).status).toBe(200)
+        expect((await inference()).status).toBe(200)
+      }
+    )
 
     it('REQ-ADM-032 REQ-NODE-012 delivers a concurrent replacement instead of retiring it on an older echo', async () => {
       const { store, operator, heartbeat, nonceFrom, advanceClock, overlap } = await setup()

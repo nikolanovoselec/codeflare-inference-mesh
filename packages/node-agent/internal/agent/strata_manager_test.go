@@ -109,9 +109,9 @@ func TestREQRUN027StrataLaunchRendersFormatSpecificSettingsAndUsesOfflineLoopbac
 	}{
 		{
 			name: "Qwen4 native pack", model: "qwen4-35b-a3b:Balanced", exe: "component:strata-q4-lite/strata-q4-lite",
-			settings:     `"contextWindow":32768,"parallel":1,"vramReserveMib":4096,"prefill":1024,"drafting":"off","vision":"off"`,
+			settings:     `"contextWindow":262144,"parallel":1,"vramReserveMib":4096,"prefill":1024,"drafting":"off","vision":"off"`,
 			preparedArgs: []string{"--model", "Qwen4-35B-A3B-Balanced.strata", "--ple-gguf", "ple.gguf", "--max-ctx", "8192"},
-			want:         map[string]string{"--max-ctx": "32768", "--vram-reserve": "4096", "--chunk": "1024"},
+			want:         map[string]string{"--max-ctx": "262144", "--vram-reserve": "4096", "--chunk": "1024"},
 			unwanted:     []string{"--vram-reserve-mib", "--prefill", "--kv-resident", "--ple-io", "--expert-cache", "--conversation-cache-mib"},
 		},
 		{
@@ -351,6 +351,47 @@ func awaitStrata(t *testing.T, ctx context.Context, why string, check func() boo
 			t.Fatalf("%s: %v", why, ctx.Err())
 		case <-tick.C:
 		}
+	}
+}
+
+func TestREQRUN027StrataReadinessEnforcesContextFloor(t *testing.T) {
+	const model = "qwen4-35b-a3b:UD-IQ4_XS"
+	const instance = "running-instance"
+	for _, tc := range []struct {
+		name                  string
+		fixed, models, status int
+		ready                 bool
+	}{
+		{"Auto below floor in model list", 0, 262143, 262144, false},
+		{"Auto below floor in status", 0, 262144, 262143, false},
+		{"Auto at floor", 0, 262144, 262144, true},
+		{"fixed at floor", 262144, 262144, 262144, true},
+		{"higher fixed request not met", 327680, 327680, 262144, false},
+		{"higher fixed request met", 327680, 327680, 327680, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			profile := strataProfileFixture(t, model, fmt.Sprintf(`{"modelRef":%q,"contextWindow":%d}`, model, tc.fixed))
+			live := strataLiveFixture{model: model, modelState: "loaded", instanceID: instance, modelContext: tc.models, statusContext: tc.status, loaded: true}
+			server := httptest.NewServer(http.HandlerFunc(live.serve))
+			defer server.Close()
+			manager := NewStrataManager(profile, t.TempDir())
+			result, err := manager.pollStrataLive(context.Background(), server.URL, instance, profile, "")
+			if tc.ready {
+				if err != nil || !result.APIReady || result.StrataContextWindow != min(tc.models, tc.status) {
+					t.Fatalf("qualifying live context did not yield ready metrics: %+v, %v", result, err)
+				}
+			} else if err == nil || result.APIReady {
+				t.Fatalf("undersized live context yielded ready metrics: %+v, %v", result, err)
+			}
+		})
+	}
+}
+
+func TestREQRUN026StrataProfileRejectsFixedContextBelowFloor(t *testing.T) {
+	const model = "qwen4-35b-a3b:Balanced"
+	profile := strataProfileFixture(t, model, fmt.Sprintf(`{"modelRef":%q,"contextWindow":262143}`, model))
+	if _, err := validateStrataProfile(profile); err == nil {
+		t.Fatal("accepted fixed Strata context below 262,144 tokens")
 	}
 }
 

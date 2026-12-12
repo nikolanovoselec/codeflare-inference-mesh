@@ -280,7 +280,7 @@ func (m *StrataManager) pollStrataLive(ctx context.Context,target,instance strin
  if err:=m.strataProbe(ctx,target,"/v1/status",&status);err!=nil{return fail(err.Error())}
  if status.Service!="strata" || !status.Loaded || status.Model!=p.UpstreamModel{return fail("status does not identify the loaded model")}
  ctxMax:=min(model.Max,status.Context.Max)
- if ctxMax<=0 || ctxMax<strataContext(p){return fail("effective context is smaller than requested")}
+ if ctxMax < max(strataMinContext, strataContext(p)) { return fail("effective context is below the Strata minimum or requested window") }
  if p.Strata.Parallel>0 && status.Concurrency.Serving>0 && status.Concurrency.Serving!=p.Strata.Parallel{return fail("effective parallelism differs")}
  var metrics struct {
   Engine struct {Model string `json:"model"`; Drafting string `json:"drafting"`; VisionDevice string `json:"vision_device"`; VisionNote string `json:"vision_note"`} `json:"engine"`

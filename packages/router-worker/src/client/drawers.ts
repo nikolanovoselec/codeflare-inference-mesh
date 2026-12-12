@@ -354,14 +354,14 @@ export const CLIENT_DRAWERS = `\
     const ctxInput = document.createElement('input');
     ctxInput.id = 'model-edit-context';
     ctxInput.type = 'number';
-    ctxInput.min = isStrata || isDirect || isVllm ? '4096' : '0';
-    if (isStrata) ctxInput.max = (strata.modelRef || '').startsWith('qwen:') ? '262144' : '1048576';
+    ctxInput.min = isStrata ? String(config.strataMinContextWindow) : (isDirect || isVllm ? '4096' : '0');
+    if (isStrata) ctxInput.max = (strata.modelRef || '').startsWith('qwen:') ? ctxInput.min : '1048576';
     ctxInput.placeholder = 'Auto';
     // 0 = Auto, shown as a blank field: the runtime sizes the context itself.
     ctxInput.value = effectiveCtx ? String(effectiveCtx) : '';
     ctxInput.dataset.original = ctxInput.value;
     ctxRow.appendChild(ctxInput);
-    ctxRow.appendChild(drawerHint(isStrata ? 'Blank resets to the Strata default for this model format.' : isDirect ? 'Max tokens kept in llama.cpp context. Blank = Auto (llama.cpp loads the native model context). Pin a number (4096 or higher) to cap it; larger uses more GPU memory.' : (isVllm ? 'Max tokens kept in vLLM context (--max-model-len). Blank = Auto (vLLM derives it from the model). Pin a number (4096 or higher) to cap it; larger reserves more KV memory.' : 'Max tokens kept in context. Blank = Auto (mesh-llm sizes it to the GPU). Pin a number (e.g. 262144) to fix it; larger uses more GPU memory and may leave room for fewer lanes.')));
+    ctxRow.appendChild(drawerHint(isStrata ? 'Blank resets to the default for this model format. Serving requires at least ' + Number(ctxInput.min).toLocaleString('en-US') + ' tokens.' : isDirect ? 'Max tokens kept in llama.cpp context. Blank = Auto (llama.cpp loads the native model context). Pin a number (4096 or higher) to cap it; larger uses more GPU memory.' : (isVllm ? 'Max tokens kept in vLLM context (--max-model-len). Blank = Auto (vLLM derives it from the model). Pin a number (4096 or higher) to cap it; larger reserves more KV memory.' : 'Max tokens kept in context. Blank = Auto (mesh-llm sizes it to the GPU). Pin a number (e.g. 262144) to fix it; larger uses more GPU memory and may leave room for fewer lanes.')));
     bodyEl.appendChild(ctxRow);
     const modelRow = document.createElement('label');
     modelRow.className = 'drawer-row';

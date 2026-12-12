@@ -264,14 +264,18 @@ describe('Strata in the existing Models console', () => {
     }
     const reserve = /vram.*reserve/i
     await open(model.id)
-    expect(harness.byId('model-edit-context').value).toBe('327680')
+    const context = harness.byId('model-edit-context')
+    expect(context.value).toBe('327680')
+    expect.soft(context).toHaveProperty('min', '262144')
+    context.value = '262144'
     expect(control(reserve)?.value).toBe(String(model.strata!.vramReserveMib))
     control(reserve)!.value = '0'
-    expect(await save()).toMatchObject({ strata: { vramReserveMib: 0 } })
+    expect(await save()).toMatchObject({ contextWindow: 262144, strata: { contextWindow: 262144, vramReserveMib: 0 } })
     await open(model.id)
     expect(control(reserve)?.value).toBe('0')
     control(reserve)!.value = ''
-    expect(await save()).toMatchObject({ strata: { vramReserveMib: 3072 } })
+    harness.byId('model-edit-context').value = ''
+    expect(await save()).toMatchObject({ contextWindow: 327680, strata: { vramReserveMib: 3072 } })
     await open(model.id)
     expect(control(reserve)?.value).toBe('3072')
 

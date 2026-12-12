@@ -928,6 +928,101 @@ func TestREQRUN027StrataRestartDoesNotLaunchAfterDeactivation(t *testing.T) {
 	}
 }
 
+type strataPausedDrainRuntime struct {
+	*strataWithdrawalRuntime
+	polled, resume chan struct{}
+}
+
+func (r *strataPausedDrainRuntime) Inflight(ctx context.Context) int {
+	close(r.polled)
+	select {
+	case <-r.resume:
+	case <-ctx.Done():
+	}
+	return 0
+}
+
+func TestREQRUN027OutgoingStrataSwitchLosesOwnership(t *testing.T) {
+	for _, pause := range []string{"drain", "stop", "start", "none"} {
+		t.Run(pause, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				strata := agent.ModelProfile{ID: "strata-profile", Version: 1, Runtime: "strata", Active: true}
+				legacy := agent.ModelProfile{ID: "legacy-profile", Version: 1, Runtime: "meshllm", Active: true}
+				cfg := agent.Config{Profiles: []agent.ModelProfile{legacy}, ActiveProfileIDs: []string{legacy.ID}}
+				counter := &agent.ActiveCounter{}
+				drained := make(chan int, 2)
+				base := &strataWithdrawalRuntime{RuntimeManager: newFakeMeshRuntime(counter), counter: counter, drained: drained}
+				var outgoing agent.RuntimeManager = base
+				paused, resume := make(chan struct{}), make(chan struct{})
+				release := sync.OnceFunc(func() { close(resume) })
+				defer release()
+				switch pause {
+				case "drain":
+					outgoing = &strataPausedDrainRuntime{strataWithdrawalRuntime: base, polled: paused, resume: resume}
+				case "stop":
+					outgoing = &strataPausedStopRuntime{strataWithdrawalRuntime: base, stopped: paused, resume: resume}
+				}
+				loop := newLoopForTest(t, cfg, counter, outgoing, nil, nil)
+				loop.loadState.SetStarting(legacy)
+				loop.restartPending = true
+				private := newFakeMeshRuntime(counter)
+				var launched atomic.Bool
+				ctx := context.Background()
+				finished := make(chan struct{})
+				go func() {
+					defer close(finished)
+					loop.finishProfileRestartWithStarter(ctx, cfg, 0, "starting", 0, func(context.Context, agent.Config, agent.ModelProfile, *agent.MeshBootstrap) (agent.RuntimeManager, string, error) {
+						launched.Store(true)
+						if pause == "start" {
+							close(paused)
+							<-resume
+						}
+						return private, "unpublished install error", nil
+					})
+				}()
+				synctest.Wait()
+				if pause == "none" {
+					if manager, problem := loop.managerSnapshot(); manager != private || problem != "unpublished install error" || !launched.Load() || len(drained) != 1 {
+						t.Fatalf("owned switch did not stop Strata and publish the legacy replacement: %T, %q", manager, problem)
+					}
+					return
+				}
+				select {
+				case <-paused:
+				default:
+					t.Fatalf("switch did not reach %s", pause)
+				}
+				if pause == "drain" {
+					loop.handleResponse(ctx, agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{strata}})
+					loop.handleResponse(ctx, agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{legacy}})
+				} else {
+					loop.handleResponse(ctx, agent.HeartbeatResponse{Deactivated: true})
+				}
+				release()
+				synctest.Wait()
+				select {
+				case <-finished:
+				default:
+					t.Fatal("superseded switch did not finish")
+				}
+				if manager, problem := loop.managerSnapshot(); manager != outgoing || problem != "" {
+					t.Fatalf("superseded switch published a replacement: %T, %q", manager, problem)
+				}
+				if pause == "start" {
+					if !slices.Contains(private.eventLog(), "stop") {
+						t.Fatal("unpublished replacement was left running")
+					}
+				} else if launched.Load() {
+					t.Fatal("superseded switch launched a legacy replacement")
+				}
+				if pause == "drain" && len(drained) != 0 {
+					t.Fatal("superseded switch stopped Strata after the assignment changed")
+				}
+			})
+		})
+	}
+}
+
 func TestREQRUN027DashboardStartLeavesOutgoingStrataStoppedDuringSameProfileReload(t *testing.T) {
 	t.Run("REQ-RUN-027: dashboard Start leaves the outgoing runtime stopped during a same-profile reload", func(t *testing.T) {
 		// No native settings are needed: a stray Start will change the state but
