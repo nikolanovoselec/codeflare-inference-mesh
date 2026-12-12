@@ -30,24 +30,44 @@ function profileFromJson(json: string): ModelProfile {
   return profile
 }
 
-// A claim is exclusive when either side involves Strata. The stable alias is
-// deliberately shared, but only when it is the stable alias of both profiles.
-const STRATA_CLAIMS_AVAILABLE = `NOT EXISTS (
-  SELECT 1 FROM model_profiles AS other WHERE other.id <> ?
-    AND (? = 1 OR json_extract(other.profile_json, '$.runtime') = 'strata') AND (
-    ? IN (json_extract(other.profile_json, '$.strata.bindPort'), json_extract(other.profile_json, '$.llamacpp.bindPort'),
-          json_extract(other.profile_json, '$.vllm.bindPort'), json_extract(other.profile_json, '$.meshllm.bindPort'))
-    OR EXISTS (SELECT 1 FROM json_each(other.profile_json, '$.publicAliases') AS alias
-               JOIN json_each(?) AS proposed ON proposed.value = alias.value
-               WHERE alias.value <> ? OR alias.value <> CASE coalesce(json_extract(other.profile_json, '$.meshId'), '${DEFAULT_MESH_ID}')
-                 WHEN '${DEFAULT_MESH_ID}' THEN '${STABLE_PUBLIC_MODEL}'
-                 ELSE '${STABLE_PUBLIC_MODEL}-' || json_extract(other.profile_json, '$.meshId') END)
-  )
+// Strata claims are exclusive, including on an outgoing conversion. For a
+// validated legacy write, reject only competing legacy claims that appeared
+// after validation, not legacy reuse that the caller already saw. The stable
+// alias is deliberately shared when it is the stable alias of both profiles.
+const PROFILE_CLAIMS_AVAILABLE = `NOT EXISTS (
+  SELECT 1 FROM model_profiles AS other
+  LEFT JOIN json_each(?) AS known ON known.key = other.id AND json_extract(other.profile_json, '$.runtime') IS NOT 'strata'
+  WHERE other.id <> ? AND (? = 1 OR json_extract(other.profile_json, '$.runtime') = 'strata')
+    AND EXISTS (SELECT 1 FROM json_each(?) AS proposed
+      WHERE proposed.value NOT IN (SELECT value FROM json_each(known.value))
+        AND CASE WHEN proposed.type = 'text' THEN EXISTS (
+          SELECT 1 FROM json_each(other.profile_json, '$.publicAliases') AS alias
+          WHERE alias.value = proposed.value AND (alias.value <> ? OR alias.value <> CASE coalesce(json_extract(other.profile_json, '$.meshId'), '${DEFAULT_MESH_ID}')
+            WHEN '${DEFAULT_MESH_ID}' THEN '${STABLE_PUBLIC_MODEL}'
+            ELSE '${STABLE_PUBLIC_MODEL}-' || json_extract(other.profile_json, '$.meshId') END)
+        ) ELSE proposed.value IN (json_extract(other.profile_json, '$.strata.bindPort'), json_extract(other.profile_json, '$.llamacpp.bindPort'),
+          json_extract(other.profile_json, '$.vllm.bindPort'), json_extract(other.profile_json, '$.meshllm.bindPort')) END
+    )
 )`
 
-function profileClaims(profile: ModelProfile, expected?: ModelProfile | null) {
-  return [profile.id, profile.runtime === 'strata' || expected?.runtime === 'strata' ? 1 : 0,
-    profile[profile.runtime]?.bindPort ?? null, JSON.stringify(profile.publicAliases), meshAliasFor(profile.meshId)]
+export function overlappingProfileClaims(profile: ModelProfile, other: ModelProfile): (number | string)[] {
+  const claims: (number | string)[] = profile.publicAliases.filter((alias) => other.publicAliases.includes(alias) &&
+    (alias !== meshAliasFor(profile.meshId) || alias !== meshAliasFor(other.meshId)))
+  const port = profile[profile.runtime]?.bindPort
+  if (port !== undefined && [other.strata?.bindPort, other.llamacpp?.bindPort, other.vllm?.bindPort, other.meshllm?.bindPort].includes(port)) claims.push(port)
+  return claims
+}
+
+function profileClaims(profile: ModelProfile, expected?: ModelProfile | null, catalog?: readonly ModelProfile[]) {
+  const exclusive = profile.runtime === 'strata' || expected?.runtime === 'strata'
+  const known = exclusive ? [] : (catalog ?? []).flatMap((other) => {
+    if (other.id === profile.id || other.runtime === 'strata') return []
+    const claims = overlappingProfileClaims(profile, other)
+    return claims.length ? [[other.id, claims] as const] : []
+  })
+  const port = profile[profile.runtime]?.bindPort
+  return [JSON.stringify(Object.fromEntries(known)), profile.id, exclusive || catalog !== undefined ? 1 : 0,
+    JSON.stringify(port === undefined ? profile.publicAliases : [port, ...profile.publicAliases]), meshAliasFor(profile.meshId)]
 }
 
 export class D1Store implements Store {
@@ -87,10 +107,9 @@ export class D1Store implements Store {
 
   async setProfile(profile: ModelProfile): Promise<boolean> {
     const normalized = normalizeModelProfile(profile)
-    // Legacy upserts keep their semantics unless a Strata claim conflicts or
-    // the row being replaced is Strata (possibly converted since the caller read it).
+    // The seed upsert has no validated catalog snapshot and only checks Strata claims.
     const result = await this.db.prepare(`INSERT INTO model_profiles (id, profile_json, active, rollout_percent, version, updated_at)
-      SELECT ?, ?, ?, ?, ?, ? WHERE ${STRATA_CLAIMS_AVAILABLE}
+      SELECT ?, ?, ?, ?, ?, ? WHERE ${PROFILE_CLAIMS_AVAILABLE}
       ON CONFLICT(id) DO UPDATE SET profile_json = json_set(excluded.profile_json, '$._incarnation',
         coalesce(json_extract(model_profiles.profile_json, '$._incarnation'), json_extract(excluded.profile_json, '$._incarnation'))),
         active = excluded.active, rollout_percent = excluded.rollout_percent, version = excluded.version, updated_at = excluded.updated_at
@@ -100,20 +119,20 @@ export class D1Store implements Store {
     return result.meta.changes === 1
   }
 
-  async setProfileIfCurrent(profile: ModelProfile, expected: ModelProfile | null): Promise<boolean> {
+  async setProfileIfCurrent(profile: ModelProfile, expected: ModelProfile | null, catalog?: readonly ModelProfile[]): Promise<boolean> {
     const snapshot = expected ? profileSnapshots.get(expected) : undefined
     if (expected && (!snapshot || expected.id !== profile.id)) return false
     const normalized = normalizeModelProfile(profile)
     const values = [JSON.stringify({ ...normalized, _incarnation: snapshot?.incarnation ?? crypto.randomUUID() }),
       normalized.active ? 1 : 0, normalized.rolloutPercent, normalized.version, this.now()]
-    const claims = profileClaims(normalized, expected)
+    const claims = profileClaims(normalized, expected, catalog)
     // The exact saved bytes include the incarnation (once assigned). Both the row
     // snapshot and the other rows' claims are checked by the write itself.
     const result = snapshot
       ? await this.db.prepare(`UPDATE model_profiles SET profile_json = ?, active = ?, rollout_percent = ?, version = ?, updated_at = ?
-          WHERE id = ? AND profile_json = ? AND ${STRATA_CLAIMS_AVAILABLE}`).bind(...values, profile.id, snapshot.json, ...claims).run()
+          WHERE id = ? AND profile_json = ? AND ${PROFILE_CLAIMS_AVAILABLE}`).bind(...values, profile.id, snapshot.json, ...claims).run()
       : await this.db.prepare(`INSERT INTO model_profiles (id, profile_json, active, rollout_percent, version, updated_at)
-          SELECT ?, ?, ?, ?, ?, ? WHERE ${STRATA_CLAIMS_AVAILABLE} ON CONFLICT(id) DO NOTHING`).bind(profile.id, ...values, ...claims).run()
+          SELECT ?, ?, ?, ?, ?, ? WHERE ${PROFILE_CLAIMS_AVAILABLE} ON CONFLICT(id) DO NOTHING`).bind(profile.id, ...values, ...claims).run()
     return result.meta.changes === 1
   }
 

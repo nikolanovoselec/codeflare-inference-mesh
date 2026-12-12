@@ -434,31 +434,132 @@ func TestREQRUN027HeartbeatStrataRestartRejectsReinstatedAssignment(t *testing.T
 	}
 }
 
+func TestREQRUN027HeartbeatPreservesRestoredLegacyBeforeStrataSwitchStops(t *testing.T) {
+	for _, stage := range []string{"before-drain", "during-drain"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				loop, outgoing, legacy, strata := legacyStrataSwitchFixture(t)
+				ctx := context.Background()
+				if stage == "before-drain" {
+					paused := &strataRestartPause{Context: ctx, resume: make(chan struct{})}
+					loop.handleResponse(paused, strata)
+					synctest.Wait()
+					loop.handleResponse(ctx, legacy)
+					close(paused.resume)
+				} else {
+					finish := loop.activeRequests.Begin()
+					loop.handleResponse(ctx, strata)
+					synctest.Wait()
+					loop.handleResponse(ctx, legacy)
+					finish()
+					time.Sleep(500 * time.Millisecond) // Resume the in-progress drain.
+				}
+				synctest.Wait()
+				events := outgoing.eventLog()
+				if stage == "before-drain" && slices.Contains(events, "drain poll") {
+					t.Error("an already superseded switch polled the legacy runtime for drain")
+				}
+				if loop.currentManager() != outgoing || slices.Contains(events, "stop") || outgoing.restartCount() != 0 {
+					t.Fatalf("superseded switch disrupted the legacy runtime: %v", events)
+				}
+				status := loop.dashboardStatus("test")
+				if status.RuntimeState != "ready" || status.Metrics.LoadedProfileID != legacy.DesiredProfiles[0].ID {
+					t.Errorf("restored legacy runtime is not reported ready without another heartbeat: %+v", status.Metrics)
+				}
+				loop.handleResponse(ctx, legacy)
+				synctest.Wait()
+				if loop.currentManager() != outgoing || outgoing.restartCount() != 0 || slices.Contains(outgoing.eventLog(), "stop") {
+					t.Error("unchanged heartbeat tore down the preserved legacy runtime")
+				}
+			})
+		})
+	}
+}
+
 func TestREQRUN027HeartbeatRecoversLegacyAssignmentAfterSupersededStrataSwitch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		legacy := agent.ModelProfile{ID: "legacy-profile", Version: 1, Runtime: "meshllm", Active: true}
-		strata := agent.ModelProfile{ID: "strata-profile", Version: 1, Runtime: "strata", Active: true}
-		counter := &agent.ActiveCounter{}
-		outgoing := newFakeMeshRuntime(counter)
-		cfg := agent.Config{Profiles: []agent.ModelProfile{legacy}, ActiveProfileIDs: []string{legacy.ID}}
-		loop := newLoopForTest(t, cfg, counter, outgoing, nil, nil)
-		loop.loadState.Set(legacy)
-		paused := &strataRestartPause{Context: context.Background(), resume: make(chan struct{})}
-		loop.handleResponse(paused, agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{strata}})
+		loop, outgoing, legacy, strata := legacyStrataSwitchFixture(t)
+		outgoing.stopped, outgoing.resume = make(chan struct{}), make(chan struct{})
+		ctx := context.Background()
+		loop.handleResponse(ctx, strata)
 		synctest.Wait()
-		legacyAssignment := agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{legacy}}
-		loop.handleResponse(context.Background(), legacyAssignment)
-		close(paused.resume)
+		select {
+		case <-outgoing.stopped:
+		default:
+			close(outgoing.resume)
+			t.Fatal("switch did not begin Stop while it owned the assignment")
+		}
+		loop.handleResponse(ctx, legacy)
+		close(outgoing.resume)
 		synctest.Wait()
-		if loop.currentManager() != outgoing || outgoing.restartCount() != 0 {
+		if loop.currentManager() != outgoing || outgoing.State() != "stopped" || outgoing.restartCount() != 0 {
 			t.Fatal("superseded switch launched a runtime despite the restored legacy assignment")
 		}
-		loop.handleResponse(context.Background(), legacyAssignment)
+		loop.handleResponse(ctx, legacy)
 		synctest.Wait()
 		if loop.currentManager() != outgoing || outgoing.restartCount() != 1 {
 			t.Fatal("fresh heartbeat did not restore the legacy runtime after a superseded Strata switch")
 		}
 	})
+}
+
+func TestREQRUN027HeartbeatStopsStillWithdrawnStrataAfterSupersededRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		loop, outgoing, _ := strataDashboardFixture(t)
+		ctx := context.Background()
+		paused := &strataRestartPause{Context: ctx, resume: make(chan struct{})}
+		loop.handleResponse(paused, agent.HeartbeatResponse{ReloadNonce: "first-restart"})
+		synctest.Wait()
+		loop.handleResponse(ctx, agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{}})
+		close(paused.resume)
+		synctest.Wait()
+		if loop.currentManager() != outgoing || outgoing.State() != "stopping" {
+			t.Fatal("superseded restart stopped or replaced the withdrawn manager")
+		}
+		loop.handleResponse(ctx, agent.HeartbeatResponse{})
+		synctest.Wait()
+		if loop.currentManager() != outgoing || outgoing.State() != "stopped" {
+			t.Fatal("normal reconciliation did not stop the still-withdrawn runtime")
+		}
+	})
+}
+
+func legacyStrataSwitchFixture(t *testing.T) (*serviceLoop, *legacyStrataSwitchRuntime, agent.HeartbeatResponse, agent.HeartbeatResponse) {
+	t.Helper()
+	legacy := agent.ModelProfile{ID: "legacy-profile", Version: 1, Runtime: "meshllm", Active: true}
+	strata := agent.ModelProfile{ID: "strata-profile", Version: 1, Runtime: "strata", Active: true}
+	counter := &agent.ActiveCounter{}
+	outgoing := &legacyStrataSwitchRuntime{fakeMeshRuntime: newFakeMeshRuntime(counter)}
+	cfg := agent.Config{Profiles: []agent.ModelProfile{legacy}, ActiveProfileIDs: []string{legacy.ID}}
+	loop := newLoopForTest(t, cfg, counter, outgoing, nil, nil)
+	loop.loadState.Set(legacy)
+	return loop, outgoing, agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{legacy}}, agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{strata}}
+}
+
+type legacyStrataSwitchRuntime struct {
+	*fakeMeshRuntime
+	stopped, resume chan struct{}
+}
+
+func (r *legacyStrataSwitchRuntime) Inflight(ctx context.Context) int {
+	r.record("drain poll")
+	return r.fakeMeshRuntime.Inflight(ctx)
+}
+
+func (r *legacyStrataSwitchRuntime) Stop(ctx context.Context) error {
+	r.SetState("stopped")
+	if err := r.fakeMeshRuntime.Stop(ctx); err != nil {
+		return err
+	}
+	if r.stopped != nil {
+		close(r.stopped)
+		select {
+		case <-r.resume:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
 }
 
 // A restart's bounded context consults its parent deadline before attempting I/O.

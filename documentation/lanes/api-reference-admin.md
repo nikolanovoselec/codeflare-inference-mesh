@@ -398,7 +398,7 @@ POST /admin/nodes/{nodeId}/deactivate
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | The node is marked `deactivated` (`node_deactivated` audit event); its next heartbeat receives an empty desired-profile set and the `deactivated` signal, so the agent stops (and never relaunches) `mesh-llm` while continuing to heartbeat. | `{ "ok": true, "deactivated": true }` |
+| `200` | The node is marked `deactivated` (`node_deactivated` audit event); its next heartbeat receives an empty desired-profile set and the `deactivated` signal, so the agent stops its managed runtime and does not relaunch while deactivated; heartbeats continue. | `{ "ok": true, "deactivated": true }` |
 | `401` | Admin credential is missing or invalid. | Error object. |
 | `404` | No node with that id exists, or the node is revoked. | `{ "error": "unknown_node", "requestId": string }` |
 
@@ -406,7 +406,7 @@ POST /admin/nodes/{nodeId}/deactivate
 
 ### POST /admin/nodes/:nodeId/activate
 
-Clears a node's deactivation from the node detail drawer so it resumes serving: its next heartbeat carries the active desired profiles again and the agent relaunches `mesh-llm`.
+Clears a node's deactivation from the node detail drawer. Its next heartbeat carries the desired profiles again, so the agent can start the selected managed runtime.
 
 ```http
 POST /admin/nodes/{nodeId}/activate
@@ -424,7 +424,7 @@ POST /admin/nodes/{nodeId}/activate
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | The `deactivated` flag is cleared (`node_activated` audit event) and the node becomes eligible for selection again. | `{ "ok": true, "deactivated": false }` |
+| `200` | The `deactivated` flag is cleared (`node_activated` audit event) but the response does not confirm runtime readiness. | `{ "ok": true, "deactivated": false }` |
 | `401` | Admin credential is missing or invalid. | Error object. |
 | `404` | No node with that id exists, or the node is revoked. | `{ "error": "unknown_node", "requestId": string }` |
 
@@ -810,7 +810,7 @@ Mode `split` builds a MeshLLM layer-package profile and forces `runtime: "meshll
 | `201` | A new inactive profile is created in its mesh carrying that mesh's stable alias (`codeflare-mesh` for the default mesh) with `rolloutPercent` zero, `split` set per mode for MeshLLM, `runtime` set to the selected runtime, and a `profile_added` audit event records the reference and mesh. | `{ "ok": true, "profileId": string, "displayName": string, "split": boolean, "runtime": "meshllm" \| "llamacpp" \| "vllm" \| "strata", "model": ModelProjection }` |
 | `400` | `modelRef` is missing/blank or carries a `:quant` tag with `runtime: "vllm"`, `runtime` is invalid, a direct runtime was requested with `mode: "split"`, or `meshId` named no existing mesh. | `{ "error": "invalid_model_ref" \| "invalid_runtime" \| "split_requires_meshllm" \| "unknown_mesh", "requestId": string }` See [Strata validation errors](api-reference.md#strata-validation-errors). |
 | `401` | Admin credential is missing or invalid. | `{ "error": "unauthorized" }` |
-| `409` | The reference's derived profile id already exists. | `{ "error": "duplicate_profile", "profileId": string, "requestId": string }` A competing bind-port or callable-name claim involving Strata returns `profile_changed`. |
+| `409` | The reference's derived profile id already exists, or a bind-port or callable-name claim involving Strata conflicts at commit. | `{ "error": "duplicate_profile", "profileId": string, "requestId": string }`; commit-time claim conflict: `profile_changed`. |
 | `502` | Could not resolve the immutable revision for a custom Strata source. Nothing was saved. | `strata_revision_unavailable` error body. |
 
 For Strata field defaults and resets, see [Strata settings](api-reference.md#strata-settings-and-resets).
@@ -861,7 +861,7 @@ Every runtime accepts the profile-level `sampling` block — `mode` (`thinking` 
 | `400` | `profileId` is missing, the mesh id named no existing mesh, or the context window, model reference, VRAM budget, display name, call name, runtime, or runtime tunable was invalid — including a launch source that no longer reconstructs from the reference or a quant tag that resolves no file. | One token from the `400` list below the table. See [Strata validation errors](api-reference.md#strata-validation-errors). |
 | `401` | Admin credential is missing or invalid. | Error object. |
 | `404` | No profile with that id exists. | `unknown_profile` error body. |
-| `409` | The call name is a reserved mesh stable alias (`codeflare-mesh` or a `codeflare-mesh-` prefix) or collides with another model. | `call_name_conflict` error body. A stale Strata edit (including conversion away from Strata) or a competing bind-port or callable-name claim involving Strata returns `profile_changed`. Fetch the current profile; retry an edit only if it is still the intended profile. |
+| `409` | The call name fails validation, or the edit conflicts at commit. | `call_name_conflict` for a reserved mesh alias or a name already in use at validation. `profile_changed` for a stale snapshot (including a concurrent conversion to or from Strata) or a competing bind-port or callable-name claim involving Strata at commit. Fetch the current profile and retry only if it is still the intended profile. |
 | `502` | Could not resolve the immutable revision for a custom Strata source. Nothing was saved. | `strata_revision_unavailable` error body. |
 
 The `400` token is one of `invalid_profile_config`, `unknown_mesh`, `invalid_context_window`, `invalid_model_ref`, `invalid_max_vram`, `invalid_display_name`, `invalid_call_name`, `invalid_runtime`, `invalid_parallel`, `invalid_batch`, `invalid_ubatch`, `invalid_maxOutputTokens`, `invalid_cacheTypeK`, `invalid_cacheTypeV`, `invalid_flash_attn`, `invalid_mmproj`, `invalid_kv_unified`, `kv_unified_auto_conflict`, `invalid_reasoning`, `invalid_prefix_cache`, `invalid_llamacpp`, `invalid_contextWindow`, `invalid_bindPort`, `invalid_hfRepo`, `invalid_cachePrompt`, `bind_port_conflict`, `invalid_quant_tag`, `model_source_mismatch`, `invalid_sampling`, `invalid_sampling_mode`, or the failing parameter's `invalid_sampling_<field>`.

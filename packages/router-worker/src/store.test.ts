@@ -274,7 +274,8 @@ describe('D1 store behavioral contracts', () => {
       const add = (body: Record<string, unknown>) => post('/api/v1/models', '/admin/profiles/add', body)
       const config = (id: string, body: Record<string, unknown>) => post(`/api/v1/models/${id}`, '/admin/profiles/config', { profileId: id, ...body })
       const duplicate = (id: string) => post(`/api/v1/models/${id}/duplicate`, '/admin/profiles/duplicate', { profileId: id })
-      return { db, store, add, config, duplicate }
+      const activate = (id: string) => post(`/api/v1/models/${id}/enable`, '/admin/profiles/activate', { profileId: id })
+      return { db, store, add, config, duplicate, activate }
     }
 
     it.each([
@@ -369,6 +370,115 @@ describe('D1 store behavioral contracts', () => {
       expect(await refused.json()).toMatchObject({ error: 'profile_changed' })
       expect(await store.getProfileById(id)).toEqual(original)
       expect((await store.listAudit(30)).filter(({ type, target }) => type === 'profile_configured' && target === id)).toEqual([])
+    })
+
+    it.each([
+      ['add', 'port'], ['add', 'callable name'],
+      ['duplicate', 'port'], ['duplicate', 'callable name'],
+      ['config', 'port'], ['config', 'callable name']
+    ] as const)('REQ-RUN-026: delayed legacy %s loses when an outgoing Strata conversion commits the destination %s first', async (action, claim) => {
+      const { db, store, add, config, duplicate } = await setup()
+      const added = await add({ runtime: 'strata', modelRef: 'org/original-GGUF:IQ4_XS' })
+      expect(added.status).toBe(201)
+      const { model: { id } } = await added.json() as { model: { id: string } }
+      const modelRef = 'org/legacy'
+      const legacy = buildCustomProfile({ modelRef, runtime: 'vllm', split: false, existing: await store.listProfiles() })
+      if (action !== 'add') expect((await add({ modelRef, runtime: 'vllm' })).status).toBe(201)
+      const candidate = action === 'duplicate' ? buildDuplicateProfile(legacy, await store.listProfiles()) : legacy
+      const port = action === 'config' ? 4850 : candidate.vllm!.bindPort
+      const callName = action === 'config' ? 'destination-name' : candidate.publicAliases[1]!
+      const boundary = db.pauseNextProfileWrite()
+      const pending = action === 'add' ? add({ modelRef, runtime: 'vllm' }) : action === 'duplicate' ? duplicate(legacy.id)
+        : config(legacy.id, claim === 'port' ? { vllm: { bindPort: port } } : { callName })
+      await boundary.pending
+      try {
+        const converted = await config(id, {
+          runtime: 'vllm', modelRef: 'org/destination', vllm: { bindPort: claim === 'port' ? port : 5800 },
+          ...(claim === 'callable name' ? { callName } : {})
+        })
+        expect(converted.status).toBe(200)
+        const committed = await store.listProfiles()
+        const audit = await store.listAudit(30)
+        expect(committed.find((profile) => profile.id === id)).toMatchObject({ runtime: 'vllm', vllm: { bindPort: claim === 'port' ? port : 5800 } })
+        if (claim === 'callable name') expect(committed.find((profile) => profile.id === id)?.publicAliases).toContain(callName)
+        boundary.release()
+        const refused = await pending
+        expect(refused.status).toBe(409)
+        expect(await refused.json()).toMatchObject({ error: 'profile_changed' })
+        expect(await store.listProfiles()).toEqual(committed)
+        expect(await store.listAudit(30)).toEqual(audit)
+
+        // The conversion does not reserve a port permanently: a later legacy
+        // edit can explicitly reuse that now-visible legacy port.
+        if (action === 'config' && claim === 'port') {
+          expect((await config(legacy.id, { vllm: { bindPort: port } })).status).toBe(200)
+          expect(await store.getProfileById(legacy.id)).toMatchObject({ vllm: { bindPort: port } })
+        }
+      } finally {
+        boundary.release()
+      }
+    })
+
+    it('REQ-RUN-026: a nonconflicting legacy edit keeps established port reuse across an unrelated outgoing Strata conversion', async () => {
+      const { db, store, add, config } = await setup()
+      const added = await add({ runtime: 'strata', modelRef: 'org/original-GGUF:IQ4_XS' })
+      expect(added.status).toBe(201)
+      const { model: { id } } = await added.json() as { model: { id: string } }
+      const first = DEFAULT_MODEL_PROFILES[0]!
+      const sibling = { ...first, id: 'legacy-sibling', active: false, rolloutPercent: 0, publicAliases: ['codeflare-mesh', 'sibling'] }
+      expect(await store.setProfile(sibling)).toBe(true)
+      const boundary = db.pauseNextProfileWrite()
+      const pending = config(first.id, { name: 'Committed legacy edit' })
+      await boundary.pending
+      try {
+        expect((await config(id, { runtime: 'vllm', modelRef: 'org/destination', vllm: { bindPort: 5800 } })).status).toBe(200)
+      } finally {
+        boundary.release()
+      }
+      expect((await pending).status).toBe(200)
+      expect(await store.getProfileById(first.id)).toMatchObject({ displayName: 'Committed legacy edit', active: true, rolloutPercent: 100, meshllm: { bindPort: first.meshllm!.bindPort } })
+      expect(await store.getProfileById(sibling.id)).toEqual(sibling)
+      expect((await store.listAudit(30)).filter(({ target, type }) => target === first.id && type === 'profile_configured')).toHaveLength(1)
+    })
+
+    it('REQ-RUN-009: delayed legacy settings cannot restore rollout after Strata displaces the active model', async () => {
+      const { db, store, add, config, activate } = await setup()
+      const added = await add({ runtime: 'strata', modelRef: 'org/displacing-GGUF:IQ4_XS' })
+      expect(added.status).toBe(201)
+      const { model: { id } } = await added.json() as { model: { id: string } }
+      const legacy = DEFAULT_MODEL_PROFILES[0]!.id
+      expect(await store.getProfileById(legacy)).toMatchObject({ active: true, rolloutPercent: 100 })
+      const boundary = db.pauseNextProfileWrite()
+      const pending = config(legacy, { name: 'Stale legacy settings' })
+      await boundary.pending
+      try {
+        expect((await activate(id)).status).toBe(200)
+        const committed = await store.listProfiles()
+        const audit = await store.listAudit(30)
+        boundary.release()
+        const refused = await pending
+        expect(refused.status).toBe(409)
+        expect(await refused.json()).toMatchObject({ error: 'profile_changed' })
+        expect(await store.listProfiles()).toEqual(committed)
+        expect(await store.listAudit(30)).toEqual(audit)
+        expect((await store.listProfiles()).filter((profile) => profile.active).map((profile) => profile.id)).toEqual([id])
+        expect(await store.getProfileById(legacy)).toMatchObject({ active: false, rolloutPercent: 0 })
+        expect(await store.getProfileByPublicModel('codeflare-mesh')).toMatchObject({ id, active: true, rolloutPercent: 100 })
+      } finally {
+        boundary.release()
+      }
+    })
+
+    it('REQ-RUN-016: legacy settings can reassign an active model, leaving it inactive in the new mesh', async () => {
+      const { store, config } = await setup()
+      await store.putConfig('meshes', [{ name: 'Development', createdAt: 1 }])
+      const legacy = DEFAULT_MODEL_PROFILES[0]!
+      expect((await config(legacy.id, { meshId: 'development' })).status).toBe(200)
+      expect(await store.getProfileById(legacy.id)).toMatchObject({
+        meshId: 'development', active: false, rolloutPercent: 0, publicAliases: ['codeflare-mesh-development', ...legacy.publicAliases.slice(1)]
+      })
+      expect(await store.getProfileByPublicModel('codeflare-mesh')).toBeUndefined()
+      expect((await store.listAudit(30)).filter(({ target, type }) => target === legacy.id && type === 'model_mesh_assigned')).toHaveLength(1)
     })
   })
 

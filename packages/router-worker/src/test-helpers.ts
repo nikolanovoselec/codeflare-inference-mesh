@@ -1,6 +1,5 @@
-import { meshAliasFor } from './meshes'
 import { normalizeModelProfile } from './profiles'
-import { DEFAULT_PROFILES_SEEDED_KEY, OPERATIONAL_EVENT_CHURN_TYPES, seedDefaultActivation, singleActiveActivation } from './store'
+import { DEFAULT_PROFILES_SEEDED_KEY, OPERATIONAL_EVENT_CHURN_TYPES, overlappingProfileClaims, seedDefaultActivation, singleActiveActivation } from './store'
 import type { AuditEvent, CredentialKind, DirectSessionRecord, ModelProfile, NodeRecord, Store, TokenRecord } from './types'
 
 export class MemoryStore implements Store {
@@ -48,21 +47,23 @@ export class MemoryStore implements Store {
     return this.writeIfClaimsAvailable(profile)
   }
 
-  async setProfileIfCurrent(profile: ModelProfile, expected: ModelProfile | null): Promise<boolean> {
+  async setProfileIfCurrent(profile: ModelProfile, expected: ModelProfile | null, catalog?: readonly ModelProfile[]): Promise<boolean> {
     const current = this.profiles.get(profile.id)
     if (expected ? !current || current.incarnation !== this.profileSnapshots.get(expected)
       || JSON.stringify(current.profile) !== JSON.stringify(expected) : current !== undefined) return false
-    return this.writeIfClaimsAvailable(profile, expected?.runtime === 'strata')
+    return this.writeIfClaimsAvailable(profile, expected?.runtime === 'strata', catalog)
   }
 
-  private writeIfClaimsAvailable(profile: ModelProfile, fromStrata = false): boolean {
+  private writeIfClaimsAvailable(profile: ModelProfile, fromStrata = false, catalog?: readonly ModelProfile[]): boolean {
     const normalized = normalizeModelProfile(profile)
-    const port = normalized[normalized.runtime]?.bindPort
+    const exclusive = fromStrata || normalized.runtime === 'strata'
     for (const { profile: other } of this.profiles.values()) {
-      if (other.id === profile.id || (!fromStrata && normalized.runtime !== 'strata' && other.runtime !== 'strata')) continue
-      if (port !== undefined && [other.strata?.bindPort, other.llamacpp?.bindPort, other.vllm?.bindPort, other.meshllm?.bindPort].includes(port)) return false
-      if (normalized.publicAliases.some((alias) => other.publicAliases.includes(alias) &&
-        (alias !== meshAliasFor(normalized.meshId) || alias !== meshAliasFor(other.meshId)))) return false
+      if (other.id === profile.id) continue
+      const strict = exclusive || other.runtime === 'strata'
+      if (!strict && catalog === undefined) continue
+      const before = !strict ? catalog?.find(({ id, runtime }) => id === other.id && runtime !== 'strata') : undefined
+      const known = before ? overlappingProfileClaims(normalized, before) : []
+      if (overlappingProfileClaims(normalized, other).some((claim) => !known.includes(claim))) return false
     }
     this.writeProfile(normalized)
     return true

@@ -348,6 +348,8 @@ POST /api/runtime/restart
 
 **Notes:** Browser runtime-control requests with an `Origin` header must match the localhost dashboard origin; no-Origin localhost clients are allowed. ([REQ-SEC-008](../../sdd/spec/security.md)) <!-- @impl: packages/node-agent/internal/agent/dashboard.go::dashboardControlAllowed -->
 
+Disconnecting does not cancel an accepted Strata restart. Withdrawal, replacement, or node deactivation invalidates the pending restart, even if the same assignment later returns. ([REQ-RUN-027](../../sdd/spec/runtime-profiles.md#req-run-027-managed-native-strata-lifecycle))
+
 ## Control-plane API (`/api/v1`)
 
 The `/api/v1` surface lets fleet managers and MDM systems orchestrate the mesh programmatically. It authenticates with a scoped, revocable **automation key** presented as a bearer token — no Cloudflare Access session — and the `/api/v1/*` paths are covered by the machine Access-bypass, so automation reaches them from anywhere. Every `/api/v1` request is metered by a dedicated `api` rate-limit bucket keyed by a hash of the automation key, so one caller's burst cannot spend another's budget. Over-limit requests receive the shared `429`, and a malformed JSON body the shared `400` `invalid_json`, both described in [Conventions](#conventions). ([REQ-API-001](../../sdd/spec/control-plane-api.md#req-api-001-automation-credentials), [REQ-API-002](../../sdd/spec/control-plane-api.md#req-api-002-control-plane-access-and-status))
@@ -688,7 +690,7 @@ POST /api/v1/nodes/{id}/deactivate
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | The node is marked `deactivated`; its next heartbeat receives an empty desired-profile set and the `deactivated` signal, so the agent stops (and never relaunches) `mesh-llm`. | `{ "ok": true, "node": NodeProjection }` (the projection includes `deactivated: true`). |
+| `200` | The node is marked `deactivated`; its next heartbeat receives an empty desired-profile set and the `deactivated` signal, so the agent stops its managed runtime and does not relaunch while deactivated. | `{ "ok": true, "node": NodeProjection }` (the projection includes `deactivated: true`). |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
 | `404` | No node with that id exists, or the node is revoked. | `unknown_node` error body. |
 
@@ -696,7 +698,7 @@ POST /api/v1/nodes/{id}/deactivate
 
 ### POST /api/v1/nodes/{id}/activate
 
-Clears a node's deactivation so it resumes serving: its next heartbeat carries the active desired profiles again and the agent relaunches `mesh-llm`. Requires an automation key.
+Clears a node's deactivation. Its next heartbeat carries the desired profiles again, so the agent can start the selected managed runtime. Requires an automation key.
 
 ```http
 POST /api/v1/nodes/{id}/activate
@@ -712,7 +714,7 @@ POST /api/v1/nodes/{id}/activate
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | The `deactivated` flag is cleared and the node becomes eligible again. | `{ "ok": true, "node": NodeProjection }` (the projection includes `deactivated: false`). |
+| `200` | The `deactivated` flag is cleared but the response does not confirm runtime readiness. | `{ "ok": true, "node": NodeProjection }` (the projection includes `deactivated: false`). |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
 | `404` | No node with that id exists, or the node is revoked. | `unknown_node` error body. |
 
@@ -864,7 +866,7 @@ POST /api/v1/models
 | `201` | A new inactive model is created in its mesh carrying that mesh's stable callable name (`codeflare-mesh` for the default mesh); it reaches production only through `POST /api/v1/models/{id}/enable`. | `{ "ok": true, "model": ModelProjection }`. |
 | `400` | `modelRef` is missing/blank or carries a `:quant` tag with `runtime: "vllm"`, `runtime` is invalid, a direct runtime was requested with `mode: "split"`, or `meshId` named no existing mesh. | `invalid_model_ref` / `invalid_runtime` / `split_requires_meshllm` / `unknown_mesh` error body. See [Strata validation errors](#strata-validation-errors). |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
-| `409` | The reference's derived id already exists. | `duplicate_profile` error body. A competing bind-port or callable-name claim involving Strata returns `profile_changed`. |
+| `409` | The reference's derived id already exists, or a bind-port or callable-name claim involving Strata conflicts at commit. | `duplicate_profile` error body; commit-time claim conflict: `profile_changed`. |
 | `502` | Could not resolve the immutable revision for a custom Strata source. Nothing was saved. | `strata_revision_unavailable` error body. |
 
 **Implements:** [REQ-API-007](../../sdd/spec/control-plane-api.md#req-api-007-programmatic-model-onboarding), [REQ-ADM-027](../../sdd/spec/setup-admin.md#req-adm-027-model-naming-and-rename), [REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership), [REQ-RUN-026](../../sdd/spec/runtime-profiles.md#req-run-026-direct-strata-profiles)
@@ -913,7 +915,7 @@ The launch source is carried by the `llamacpp` block's `hfRepo`, `quant`, and op
 | `400` | The context window, model reference, VRAM budget, display name, call name, mesh id, runtime, or runtime tunable was invalid — including a launch source that no longer reconstructs from the reference or a quant tag that resolves no file. | One token from the `400` list below the table. See [Strata validation errors](#strata-validation-errors). |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
 | `404` | No model with that id exists. | `unknown_profile` error body. |
-| `409` | The call name is a reserved mesh stable alias (`codeflare-mesh` or a `codeflare-mesh-` prefix) or collides with another model. | `call_name_conflict` error body. A stale Strata edit (including conversion away from Strata) or a competing bind-port or callable-name claim involving Strata returns `profile_changed`. Fetch the current profile; retry an edit only if it is still the intended profile. |
+| `409` | The call name fails validation, or the edit conflicts at commit. | `call_name_conflict` for a reserved mesh alias or a name already in use at validation. `profile_changed` for a stale snapshot (including a concurrent conversion to or from Strata) or a competing bind-port or callable-name claim involving Strata at commit. Fetch the current profile and retry only if it is still the intended profile. |
 | `502` | Could not resolve the immutable revision for a custom Strata source. Nothing was saved. | `strata_revision_unavailable` error body. |
 
 The `400` token is one of `invalid_context_window`, `invalid_model_ref`, `invalid_max_vram`, `invalid_display_name`, `invalid_call_name`, `unknown_mesh`, `invalid_runtime`, `invalid_parallel`, `invalid_batch`, `invalid_ubatch`, `invalid_maxOutputTokens`, `invalid_cacheTypeK`, `invalid_cacheTypeV`, `invalid_flash_attn`, `invalid_mmproj`, `invalid_kv_unified`, `kv_unified_auto_conflict`, `invalid_reasoning`, `invalid_llamacpp`, `invalid_contextWindow`, `invalid_bindPort`, `invalid_hfRepo`, `invalid_cachePrompt`, `bind_port_conflict`, `invalid_quant_tag`, `model_source_mismatch`, `invalid_model_config`, `invalid_sampling`, `invalid_sampling_mode`, or the failing parameter's `invalid_sampling_<field>`.
@@ -924,11 +926,11 @@ The `400` token is one of `invalid_context_window`, `invalid_model_ref`, `invali
 
 For Strata, the existing add and edit routes accept `runtime: "strata"` and a `strata` settings object. The model reference explicitly selects an upstream catalog build or a compatible Hugging Face split GGUF build. Omitted create values resolve to the applicable [Strata defaults](configuration.md#native-strata-profiles). An omitted edit leaves the current value alone; `null` resets an individual setting or the entire block and explicit `false`, `0`, or `"off"` are retained where valid. The response includes the resolved `strata` settings and effective profile context. See [Strata validation errors](#strata-validation-errors). ([REQ-RUN-026](../../sdd/spec/runtime-profiles.md#req-run-026-direct-strata-profiles))
 
-Custom model responses include the read-only `strata.resolvedRevision` commit. On create, omitting `revision` selects `main`; on edit, omission preserves the saved selection. Sending `main` or resetting `revision` to `null` selects `main` and can change the pin if a different label was saved. If the effective label and model reference are unchanged, the existing commit is retained even if the upstream label moves.
+Custom model responses include the read-only `strata.resolvedRevision` commit. On create, omitting `revision` selects `main`; on edit, omission preserves the saved selection for an unchanged model reference. When changing a model reference with a saved revision override, explicitly supply or reset `revision`; otherwise the edit returns `model_source_mismatch`. Sending `main` or resetting `revision` to `null` selects `main` and can change the pin if a different label was saved. If the effective label and model reference are unchanged, the existing commit is retained even if the upstream label moves. ([REQ-RUN-026](../../sdd/spec/runtime-profiles.md#req-run-026-direct-strata-profiles))
 
 #### Strata validation errors
 
-Invalid references return `invalid_model_ref`; a conflicting reference or carried artifact override returns `model_source_mismatch`. Split mode returns `split_requires_meshllm`; incompatible runtime settings blocks or fields return `invalid_model_config`. Invalid settings return `invalid_strata`, `invalid_strata_shards`, `invalid_strata_artifacts`, or `invalid_<field>`; port conflicts return `bind_port_conflict`. A custom source whose immutable revision cannot be resolved returns `strata_revision_unavailable`; no profile change is saved.
+Invalid references return `invalid_model_ref`; a conflicting reference or carried artifact override returns `model_source_mismatch`. Split mode returns `split_requires_meshllm`; incompatible runtime settings blocks or fields return `invalid_model_config`. Invalid settings return `invalid_strata`, `invalid_strata_shards`, `invalid_strata_artifacts`, or `invalid_<field>`; Strata port conflicts detected during validation return `400 bind_port_conflict`. Conflicts that first arise at commit return `409 profile_changed`. A custom source whose immutable revision cannot be resolved returns `strata_revision_unavailable`; no profile change is saved.
 
 ### POST /api/v1/models/{id}/enable
 

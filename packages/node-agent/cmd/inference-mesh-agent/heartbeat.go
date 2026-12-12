@@ -180,13 +180,15 @@ func (s *serviceLoop) handleResponse(ctx context.Context, response agent.Heartbe
 			// Taint cleared: relaunch the selected profile even though the desired profiles are
 			// unchanged (ApplyDesiredProfiles reports no restart for an unchanged set). REQ-NODE-011.
 			if profile, ok := agent.SelectedProfile(next); ok && beginRestart(&s.restartMu, &s.restartPending) {
-				s.loadState.SetStarting(profile)
+				if profile.Runtime != "strata" || manager.Runtime() == "strata" {
+					s.loadState.SetStarting(profile)
+				}
 				go s.finishProfileRestart(ctx, next, epoch, "starting")
 			}
 		} else if versionErr == nil && err == nil && profilesRestart && s.beginProfileRestart(next) {
 			go s.finishProfileRestart(ctx, next, epoch, "starting")
 		} else if versionErr == nil && err == nil && runtimeVersionsChanged && beginRestart(&s.restartMu, &s.restartPending) {
-			if profile, ok := agent.SelectedProfile(next); ok {
+			if profile, ok := agent.SelectedProfile(next); ok && (profile.Runtime != "strata" || manager.Runtime() == "strata") {
 				s.loadState.SetStarting(profile)
 			}
 			go s.finishProfileRestart(ctx, next, epoch, "downloading")
@@ -200,11 +202,13 @@ func (s *serviceLoop) handleResponse(ctx context.Context, response agent.Heartbe
 			// reports no restart for an unchanged set, so a switch that died mid-flight would
 			// leave actual and desired runtime kinds disagreeing forever. Reconcile them on
 			// every heartbeat and relaunch through the switch path until they agree. REQ-RUN-010.
-			s.loadState.SetStarting(profile)
+			if profile.Runtime != "strata" {
+				s.loadState.SetStarting(profile)
+			}
 			go s.finishProfileRestart(ctx, next, epoch, "starting")
 		} else if target, _ := s.loadState.Snapshot(); versionErr == nil && err == nil && target.Runtime == "strata" && s.beginProfileRestart(next) {
-			// A superseded switch to Strata can leave the legacy manager stopped.
-			// Resume the legacy assignment after that switch releases ownership.
+			// Resume a legacy assignment that still needs a restart after a
+			// superseded switch to Strata releases ownership.
 			go s.finishProfileRestart(ctx, next, epoch, "starting")
 		} else if s.meshWaitSelfHeal(next, response.MeshBootstrap) && beginRestart(&s.restartMu, &s.restartPending) {
 			// MeshLLM can occasionally stay tokenless/peerless until a manual Force Reload. After the

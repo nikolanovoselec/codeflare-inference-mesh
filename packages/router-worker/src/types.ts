@@ -423,8 +423,8 @@ export interface Store {
   listProfiles(): Promise<readonly ModelProfile[]>
   /** Upsert unless blocked by a current Strata row or a Strata claim. */
   setProfile(profile: ModelProfile): Promise<boolean>
-  /** Check the exact store snapshot (null = insert) and any Strata claims before saving. */
-  setProfileIfCurrent(profile: ModelProfile, expected: ModelProfile | null): Promise<boolean>
+  /** Check the row snapshot (null = insert), Strata claims, and competing claims absent from the validation catalog. */
+  setProfileIfCurrent(profile: ModelProfile, expected: ModelProfile | null, catalog?: readonly ModelProfile[]): Promise<boolean>
   /** Patch rollout, returning displaced profile IDs or undefined if the target is missing. */
   setActiveProfile(profileId: string, rolloutPercent: number): Promise<readonly string[] | undefined>
   deleteProfile(profileId: string): Promise<void>
