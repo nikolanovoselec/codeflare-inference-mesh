@@ -138,7 +138,7 @@ POST /node/heartbeat
 | --- | --- | --- |
 | `200` | The lease is renewed and the report is applied, except that an old-membership or deactivated Strata heartbeat leaves the current report unchanged and cannot shorten the lease. | `ok`, `desiredProfiles`, optional `meshBootstrap`, optional `desiredAgentVersion`, `desiredRuntimeVersions`, optional `reloadNonce` (current reload directive), and `deactivated: true` when deactivated. |
 | `400` | `nodeId` is missing. | `{ "error": "invalid_heartbeat" }` |
-| `401` | Node token is invalid. | `{ "error": "unauthorized" }` |
+| `401` | Node credential is invalid or no longer current, including a legacy credential that expires before the write executes. | `{ "error": "unauthorized" }` |
 | `403` | Node is revoked and cannot restore eligibility. | `{ "error": "node_revoked" }` |
 | `404` | Node record does not exist. | `{ "error": "unknown_node" }` |
 
@@ -148,7 +148,7 @@ POST /node/heartbeat
 
 After a membership change, Strata needs a fresh ready heartbeat before routing. ([REQ-ADM-030](../../sdd/spec/setup-admin.md#req-adm-030-node-deactivation-and-activation))
 
-A `reloadNonce` echo acknowledges acceptance, not runtime readiness. The Worker retires only an exact current match, even when it skips the Strata report. Responses to deactivated nodes omit the reload directive. ([REQ-NODE-012](../../sdd/spec/node-agent.md#req-node-012-on-demand-runtime-reload)) `desiredRuntimeVersions` carries runtime selections, not observed installed versions. It may include `meshllm`, `llamacpp`, `vllm`, and `meshllmRepository`. ([REQ-NODE-013](../../sdd/spec/node-agent.md#req-node-013-runtime-binary-bootstrap), [REQ-NODE-014](../../sdd/spec/node-agent.md#req-node-014-configurable-runtime-release-source))
+A `reloadNonce` echo acknowledges acceptance, not runtime readiness. An accepted write retires only an exact current match, even if it skips the Strata report. If the legacy credential expires at write time, the Worker rejects the write and leaves the report, lease, and acknowledgement unchanged. Responses to deactivated nodes omit the reload directive. ([REQ-NODE-012](../../sdd/spec/node-agent.md#req-node-012-on-demand-runtime-reload)) `desiredRuntimeVersions` carries runtime selections, not observed installed versions. It may include `meshllm`, `llamacpp`, `vllm`, and `meshllmRepository`. ([REQ-NODE-013](../../sdd/spec/node-agent.md#req-node-013-runtime-binary-bootstrap), [REQ-NODE-014](../../sdd/spec/node-agent.md#req-node-014-configurable-runtime-release-source))
 
 #### Heartbeat `metrics` fields
 

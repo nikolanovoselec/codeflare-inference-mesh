@@ -17,12 +17,16 @@ import (
 func TestREQRUN027OutgoingStrataCannotLaunchLegacyAfterWithdrawalDuringProvisioning(t *testing.T) {
 	for _, tc := range []struct {
 		name, kind string
+		owned      bool
 		reinstate  bool
 	}{
 		{name: "meshllm", kind: "meshllm"},
 		{name: "llamacpp", kind: "llamacpp"},
 		{name: "vllm", kind: "vllm"},
 		{name: "meshllm-reinstated", kind: "meshllm", reinstate: true},
+		{name: "meshllm-owned", kind: "meshllm", owned: true},
+		{name: "llamacpp-owned", kind: "llamacpp", owned: true},
+		{name: "vllm-owned", kind: "vllm", owned: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			legacy := agent.ModelProfile{ID: "legacy-profile", Version: 1, Runtime: tc.kind, Active: true}
@@ -78,7 +82,7 @@ exec /bin/sleep 30
 			finished := make(chan struct{})
 			var replacement agent.RuntimeManager
 			var provisioningError string
-			var launchObservationErr error
+			var startErr, launchObservationErr error
 			defer func() {
 				cancel()
 				stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -86,7 +90,8 @@ exec /bin/sleep 30
 				select {
 				case <-finished:
 					// If the regression did launch a child, don't leave it behind
-					// even if unpublished-result cleanup regresses too.
+					// even if unpublished-result cleanup regresses too. The
+					// owned controls also leave a child to stop.
 					if replacement != nil {
 						_ = replacement.Stop(stopCtx)
 					}
@@ -116,7 +121,7 @@ exec /bin/sleep 30
 				defer close(finished)
 				loop.finishProfileRestartWithStarter(ctx, cfg, 0, "starting", 0, func(ctx context.Context, cfg agent.Config, profile agent.ModelProfile, bootstrap *agent.MeshBootstrap) (agent.RuntimeManager, string, error) {
 					started, installError, err := startRuntimeForProfile(ctx, cfg, profile, bootstrap)
-					replacement, provisioningError = started, installError
+					replacement, provisioningError, startErr = started, installError, err
 					if started != nil && installError == "" && err == nil {
 						// If Start really spawned a child, let it record the launch
 						// before the reconciler can clean it up as unpublished.
@@ -139,30 +144,33 @@ exec /bin/sleep 30
 			}()
 
 			// Opening the FIFO writer only succeeds once real provisioning has
-			// opened the read end. Hold it there while the assignment is cleared.
+			// opened the read end. Withdraw during this pause, except in controls
+			// that keep the same assignment through the same launch path.
 			writer = waitForLegacyProvisioning(t, ctx, preparation, finished)
-			updated := make(chan struct{})
-			var sawWithdrawal bool
-			go func() {
-				defer close(updated)
-				loop.handleResponse(ctx, agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{}})
-				_, selected := agent.SelectedProfile(loop.currentConfig())
-				sawWithdrawal = !selected
-				if tc.reinstate {
-					loop.handleResponse(ctx, agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{legacy}})
+			if !tc.owned {
+				updated := make(chan struct{})
+				var sawWithdrawal bool
+				go func() {
+					defer close(updated)
+					loop.handleResponse(ctx, agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{}})
+					_, selected := agent.SelectedProfile(loop.currentConfig())
+					sawWithdrawal = !selected
+					if tc.reinstate {
+						loop.handleResponse(ctx, agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{legacy}})
+					}
+				}()
+				select {
+				case <-updated:
+				case <-ctx.Done():
+					t.Fatal("assignment updates could not complete while legacy provisioning was blocked")
 				}
-			}()
-			select {
-			case <-updated:
-			case <-ctx.Done():
-				t.Fatal("assignment updates could not complete while legacy provisioning was blocked")
-			}
-			if !sawWithdrawal {
-				t.Fatal("explicit empty heartbeat did not withdraw the pending switch")
-			}
-			if tc.reinstate {
-				if profile, ok := agent.SelectedProfile(loop.currentConfig()); !ok || profile.ID != legacy.ID {
-					t.Fatal("router did not reinstate the original legacy profile")
+				if !sawWithdrawal {
+					t.Fatal("explicit empty heartbeat did not withdraw the pending switch")
+				}
+				if tc.reinstate {
+					if profile, ok := agent.SelectedProfile(loop.currentConfig()); !ok || profile.ID != legacy.ID {
+						t.Fatal("router did not reinstate the original legacy profile")
+					}
 				}
 			}
 			if err := release(); err != nil {
@@ -178,6 +186,15 @@ exec /bin/sleep 30
 			}
 			if launchObservationErr != nil {
 				t.Error(launchObservationErr)
+			}
+			if tc.owned {
+				if _, err := os.Stat(launched); err != nil {
+					t.Errorf("owned %s replacement did not launch: %v (start error: %v)", tc.kind, err, startErr)
+				}
+				if manager, installError := loop.managerSnapshot(); manager == nil || manager.Runtime() != tc.kind || installError != "" {
+					t.Errorf("owned switch did not publish %s: manager %T, install error %q", tc.kind, manager, installError)
+				}
+				return
 			}
 			if _, err := os.Stat(launched); !errors.Is(err, os.ErrNotExist) {
 				t.Errorf("legacy process launched after withdrawal (launch marker stat: %v)", err)

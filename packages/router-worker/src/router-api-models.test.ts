@@ -550,6 +550,9 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
     const reset = await config(model.id, { contextWindow: null, strata: { contextWindow: null } })
     expect(reset.status).toBe(200)
     expect(await reset.json()).toMatchObject({ model: { contextWindow: 327680, strata: { contextWindow: 327680 } } })
+    expect((await list()).find((entry) => entry.id === model.id)).toMatchObject({
+      contextWindow: 327680, strata: { contextWindow: 327680 }
+    })
   })
 
   it('REQ-RUN-026: applies explicit settings on create and resolves the remaining defaults', async () => {
