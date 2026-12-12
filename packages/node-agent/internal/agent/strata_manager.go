@@ -223,8 +223,20 @@ func (m *StrataManager) run(ctx context.Context,run *strataLifetime,p ModelProfi
  }
  rendered,err:=renderStrataProfile(p,prepared.prepared,prepared.root)
  if err!=nil{runErr=err;return}
- var private struct {Vision struct{GPU bool `json:"gpu"`} `json:"vision"`; Args []string `json:"args"`}
+ var private struct {Exe string `json:"exe"`; Vision struct{GPU bool `json:"gpu"`} `json:"vision"`; Args []string `json:"args"`}
  if err:=json.Unmarshal(rendered,&private);err!=nil{runErr=err;return}
+ // The native batch engine's INFO model is the launched pack's basename,
+ // with spaces replaced by underscores. Control still exposes model_name on its APIs.
+ nativePackName:=""
+ if private.Exe=="component:strata-q4-lite/strata-q4-lite" {
+  for i:=len(private.Args)-2;i>=0;i--{
+   if !oneOf(private.Args[i],"--model","--native"){continue}
+   if pack:=private.Args[i+1];strings.EqualFold(filepath.Ext(pack),".strata") && !strings.HasPrefix(pack,"--"){
+    nativePackName=strings.ReplaceAll(filepath.Base(pack)," ","_")
+   }
+   break
+  }
+ }
  visionHint:=""
  if strings.Contains(string(rendered),`"vision":{`){visionHint="cpu";if private.Vision.GPU{visionHint="gpu"}}
  if device:=strataFlagValue(private.Args,"--vision-device");oneOf(device,"cpu","gpu"){visionHint=device}
@@ -275,7 +287,7 @@ func (m *StrataManager) run(ctx context.Context,run *strataLifetime,p ModelProfi
    if err==nil && instance!="" && id!=instance{err=fmt.Errorf("Strata instance changed outside agent supervision")}
    if err==nil {
     instance=id
-    live,err=m.pollStrataLive(ctx,target,instance,p,visionHint)
+    live,err=m.pollStrataLive(ctx,target,instance,p,visionHint,nativePackName)
    }
    m.mu.Lock()
    if !run.blocked && run.observationEpoch == observationEpoch {
@@ -361,7 +373,7 @@ type strataStatus struct {
  Concurrency struct {Serving int `json:"serving"`} `json:"concurrency"`
 }
 
-func (m *StrataManager) pollStrataLive(ctx context.Context,target,instance string,p ModelProfile,visionHint string)(NodeMetrics,error){
+func (m *StrataManager) pollStrataLive(ctx context.Context,target,instance string,p ModelProfile,visionHint,nativePackName string)(NodeMetrics,error){
  fail:=func(why string)(NodeMetrics,error){return NodeMetrics{},fmt.Errorf("Strata not ready: %s",why)}
  var list struct {Data []struct {
   ID string `json:"id"`
@@ -384,7 +396,9 @@ func (m *StrataManager) pollStrataLive(ctx context.Context,target,instance strin
  if err:=m.strataProbe(ctx,target,"/metrics",&metrics);err!=nil{return fail(err.Error())}
  var telemetry struct{ Instance struct{ID string `json:"id"`; State string `json:"state"`} `json:"instance"` }
  if err:=m.strataProbe(ctx,target,"/v1/telemetry",&telemetry);err!=nil{return fail(err.Error())}
- if metrics.Engine.Model!=p.UpstreamModel || telemetry.Instance.ID!=instance || telemetry.Instance.State!="ready"{return fail("engine telemetry identifies a different process, state or model")}
+ if telemetry.Instance.ID!=instance{return fail("telemetry instance ID does not match the supervised launch")}
+ if telemetry.Instance.State!="ready"{return fail("telemetry instance state is not ready")}
+ if metrics.Engine.Model!=p.UpstreamModel && (nativePackName=="" || metrics.Engine.Model!=nativePackName){return fail("engine model name does not match the profile or its launched native pack")}
  draft:=metrics.Engine.Drafting
  // An explicit choice must match the engine, which may fall back.
  if asked:=p.Strata.Drafting;!oneOf(asked,"","auto") && (draft!=asked && !(asked=="off" && draft=="")){return fail("effective drafter differs from explicit selection")}

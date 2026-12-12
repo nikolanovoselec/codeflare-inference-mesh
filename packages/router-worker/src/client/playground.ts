@@ -201,26 +201,27 @@ export const CLIENT_PLAYGROUND = `\
       const detail = document.createElement('small');
       const ready = readiness.find((item) => item.profileId === profile.id);
       const serving = servingCount(profile);
+      const isStrata = profile.runtime === 'strata';
+      const failures = isStrata && profile.active ? allStatusNodes().filter((node) => {
+        const metrics = node.metrics || {};
+        return node.status === 'online' && !node.deactivated && node.runtime === 'strata'
+          && (node.meshId || 'default') === (profile.meshId || 'default')
+          && Array.isArray(node.activeProfileIds) && node.activeProfileIds.includes(profile.id)
+          && metrics.strataFailedProfileId === profile.id && Number.isSafeInteger(metrics.strataFailedProfileVersion)
+          && metrics.strataFailedProfileVersion === profile.version
+          && (metrics.runtimeState === 'failed' || metrics.runtimeState === 'dependency-missing')
+          && typeof metrics.lastError === 'string' && metrics.lastError.trim() !== '';
+      }) : [];
+      const failedCount = isStrata ? failures.length : ready && ready.failed;
       row.setAttribute('data-serving', String(serving));
-      detail.textContent = 'Alias: ' + (callName(profile) || '—') + ' · ' + serving + ' machine' + (serving === 1 ? '' : 's') + ' serving' + (ready && ready.failed ? ' · ' + ready.failed + ' failed' : '');
+      detail.textContent = 'Alias: ' + (callName(profile) || '—') + ' · ' + serving + ' machine' + (serving === 1 ? '' : 's') + ' serving' + (failedCount ? ' · ' + failedCount + ' failed' : '');
       body.append(nameRow, detail);
-      if (profile.active && profile.runtime === 'strata') {
-        const failed = allStatusNodes().find((node) => {
-          const metrics = node.metrics || {};
-          return node.status === 'online' && !node.deactivated && node.runtime === 'strata'
-            && (node.meshId || 'default') === (profile.meshId || 'default')
-            && Array.isArray(node.activeProfileIds) && node.activeProfileIds.includes(profile.id)
-            && metrics.strataFailedProfileId === profile.id && Number.isSafeInteger(metrics.strataFailedProfileVersion)
-            && metrics.strataFailedProfileVersion === profile.version
-            && (metrics.runtimeState === 'failed' || metrics.runtimeState === 'dependency-missing')
-            && typeof metrics.lastError === 'string' && metrics.lastError.trim() !== '';
-        });
-        if (failed) {
-          const blocker = document.createElement('div');
-          blocker.className = 'mesh-card-note';
-          blocker.textContent = nodeDisplayName(failed) + ': ' + failed.metrics.lastError;
-          body.appendChild(blocker);
-        }
+      if (failures.length) {
+        const failed = failures[0];
+        const blocker = document.createElement('div');
+        blocker.className = 'mesh-card-note';
+        blocker.textContent = nodeDisplayName(failed) + ': ' + failed.metrics.lastError;
+        body.appendChild(blocker);
       }
       row.appendChild(body);
       const toggle = document.createElement('button');

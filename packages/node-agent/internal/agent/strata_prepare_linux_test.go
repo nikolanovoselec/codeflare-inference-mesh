@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -406,9 +407,11 @@ func TestREQNODE018StrataSetupFailureReportsActionableDetail(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(python), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct{ name, output, want string }{
-		{"structured setup failure", `printf '%s\n' '{"event":"error","message":"The model cache is full"}'`, "The model cache is full"},
-		{"no structured error", `printf '%s\n' 'local-only setup output' >&2`, "Check the node agent service log"},
+	for _, tc := range []struct{ name, output, cause, guidance string }{
+		{"structured setup failure", `printf '%s\n' '{"event":"error","message":"The model cache is full"}'`, "exit status 7", "The model cache is full"},
+		{"no structured error", `printf '%s\n' 'local-only setup output' >&2`, "exit status 7", "Check the node agent service log"},
+		{"zero exit with structured error", `printf '%s\n' '{"event":"error","message":"The model cache is full"}'; exit 0`, "did not return a completion record", "The model cache is full"},
+		{"zero exit without completion", `printf '%s\n' 'local-only setup output' >&2; exit 0`, "did not return a completion record", "Check the node agent service log"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := os.WriteFile(python, []byte("#!/bin/sh\n"+tc.output+"\nexit 7\n"), 0o700); err != nil {
@@ -417,8 +420,8 @@ func TestREQNODE018StrataSetupFailureReportsActionableDetail(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			defer cancel()
 			out, err := prepareStrataModel(ctx, profile, model, root, filepath.Join(root, "strata"), root, root, root, nil, nil)
-			if len(out) != 0 || err == nil || !strings.Contains(err.Error(), "exit status 7") ||
-				!strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "local-only setup output") {
+			if len(out) != 0 || err == nil || !strings.Contains(err.Error(), tc.cause) ||
+				!strings.Contains(err.Error(), tc.guidance) || strings.Contains(err.Error(), "local-only setup output") {
 				t.Fatalf("expected setup failure guidance without raw stderr; config=%q err=%v", out, err)
 			}
 		})
@@ -449,15 +452,24 @@ func TestREQNODE018StrataDraftFetchFailurePointsToServiceLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	control := filepath.Join(root, "strata")
-	if err := os.WriteFile(control, []byte("#!/bin/sh\nprintf '%s\\n' 'local-only draft output' >&2\nexit 7\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	defer cancel()
-	out, err := prepareStrataModel(ctx, profile, model, root, control, root, root, root, []string{"STRATA_TEST_DONE=" + string(done)}, nil)
-	if len(out) != 0 || err == nil || !strings.Contains(err.Error(), "fetch pinned Strata DFlash2: exit status 7") ||
-		!strings.Contains(err.Error(), "Check the node agent service log") || strings.Contains(err.Error(), "local-only draft output") {
-		t.Fatalf("expected process failure guidance without raw stderr; config=%q err=%v", out, err)
+	for _, tc := range []struct{ name, script, cause string }{
+		{"nonzero exit", `exit 7`, "exit status 7"},
+		{"malformed result", `printf '%s' '{'`, "unexpected end of JSON input"},
+		{"missing pack", `printf '%s' '{"ok":true}'`, "did not yield its verified pack"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := "#!/bin/sh\nprintf '%s\\n' 'local-only draft output' >&2\n" + tc.script + "\n"
+			if err := os.WriteFile(control, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			out, err := prepareStrataModel(ctx, profile, model, root, control, root, root, root, []string{"STRATA_TEST_DONE=" + string(done)}, nil)
+			if len(out) != 0 || err == nil || !strings.Contains(err.Error(), "Strata DFlash2") || !strings.Contains(err.Error(), tc.cause) ||
+				!strings.Contains(err.Error(), "Check the node agent service log") || strings.Contains(err.Error(), "local-only draft output") {
+				t.Fatalf("expected draft fetch failure guidance without raw stderr; config=%q err=%v", out, err)
+			}
+		})
 	}
 }
 
@@ -465,9 +477,11 @@ func TestREQNODE018StrataSetupRequiresPreparedMTPRuntime(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		missing bool
+		convert bool
 	}{
 		{name: "accepts setup with its required MTP runtime"},
 		{name: "rejects successful setup with a missing MTP runtime file", missing: true},
+		{name: "points to the journal when the MTP converter exits zero without its output", missing: true, convert: true},
 	} {
 		t.Run("REQ-NODE-018: "+tc.name, func(t *testing.T) {
 			profile, prepared, dense, _ := strataPreparedMTPFixture(t)
@@ -490,7 +504,11 @@ func TestREQNODE018StrataSetupRequiresPreparedMTPRuntime(t *testing.T) {
 				t.Fatal(err)
 			}
 			const setup = `#!/bin/sh
-case "$1" in */setup.py) shift;; *) exit 2;; esac
+case "$1" in
+  */setup.py) shift;;
+  */tools/mtp_rt.py) printf '%s\n' 'local-only converter output' >&2; exit 0;;
+  *) exit 2;;
+esac
 while [ "$#" -gt 1 ]; do
   if [ "$1" = --data-dir ] && [ "$2" = "$STRATA_TEST_DATA" ]; then
     printf '%s\n' "$STRATA_TEST_DONE"
@@ -510,8 +528,15 @@ exit 3
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			defer cancel()
 			data := filepath.Dir(filepath.Dir(dense))
+			var files map[string]string
+			if tc.convert {
+				files = map[string]string{"mtpFile": filepath.Join(root, "mtp.gguf")}
+			}
 			out, err := prepareStrataModel(ctx, profile, model, control, filepath.Join(control, "bin", "strata"), root, data, root,
-				[]string{"STRATA_TEST_DONE=" + string(done), "STRATA_TEST_DATA=" + data}, nil)
+				[]string{"STRATA_TEST_DONE=" + string(done), "STRATA_TEST_DATA=" + data}, files)
+			if tc.convert && (err == nil || !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "Check the node agent service log") || strings.Contains(err.Error(), "local-only converter output")) {
+				t.Fatalf("expected MTP output failure and local journal guidance, got %v", err)
+			}
 			if tc.missing {
 				if err == nil || len(out) != 0 {
 					t.Fatalf("incomplete MTP runtime yielded a usable prepared profile: %s, err=%v", out, err)

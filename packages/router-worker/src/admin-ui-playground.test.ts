@@ -116,6 +116,16 @@ describe('dashboard throughput trace and playground contracts', () => {
   })
 
 
+  it('REQ-ADM-019 explains when the direct speed test cannot find a ready machine', async () => {
+    const requestId = 'speed-no-ready-machine'
+    const harness = await dashboardHarness({ respond: (path) => path === ADMIN_UI_PLAYGROUND.speedPath
+      ? Response.json({ error: 'no_healthy_node', requestId }, { status: 503 }) : undefined })
+    await harness.clickAction(ADMIN_UI_PLAYGROUND.speedAction, { out: ADMIN_UI_PLAYGROUND.speedOutputId })
+    const feedback = harness.byId(ADMIN_UI_PLAYGROUND.speedOutputId).textContent
+    expect(feedback).toMatch(/no machine is ready.*machine drawer/i)
+    expect(feedback).toContain(requestId)
+  })
+
   it('REQ-ADM-034 runs a direct router speed test from the playground', async () => {
     const result = {
       model: 'qwen3.6:35b-a3b',

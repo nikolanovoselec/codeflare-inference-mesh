@@ -207,28 +207,32 @@ func prepareStrataModel(ctx context.Context,p ModelProfile,m strataModel,control
   if event.Event=="done" && event.ExitCode!=nil && *event.ExitCode==0{config=event.RunConfig}
  }
  scanErr:=scanner.Err();_ = r.Close()
- if err:=<-run;err!=nil{
-  if diagnostic==""{return nil,fmt.Errorf("build %s: %w. Check the node agent service log for setup output",m.build,err)}
-  return nil,fmt.Errorf("build %s: %w (%s)",m.build,err,diagnostic)
+ setupFailure:=func(cause error)error{
+  if diagnostic==""{return fmt.Errorf("build %s: %w. Check the node agent service log for setup output",m.build,cause)}
+  return fmt.Errorf("build %s: %w (%s)",m.build,cause,diagnostic)
  }
- if scanErr!=nil{return nil,scanErr}
- config,err:=ownedStrataPath(config,install);if err!=nil{return nil,fmt.Errorf("Strata setup did not return an owned run config: %w",err)}
- cfg,err:=readStrataConfig(config);if err!=nil{return nil,err}
+ if err:=<-run;err!=nil{return nil,setupFailure(err)}
+ if scanErr!=nil{return nil,setupFailure(scanErr)}
+ if config==""{return nil,setupFailure(fmt.Errorf("Strata setup did not return a completion record with a run config"))}
+ config,err:=ownedStrataPath(config,install);if err!=nil{return nil,setupFailure(fmt.Errorf("Strata setup did not return an owned run config: %w",err))}
+ cfg,err:=readStrataConfig(config);if err!=nil{return nil,setupFailure(fmt.Errorf("read Strata setup run config: %w",err))}
+ if cfg==nil{return nil,setupFailure(fmt.Errorf("Strata setup returned an empty run config"))}
  if files["mtpFile"]!="" && oneOf(s.Drafting,"","auto","mtp") {
   // Pinned setup maps the GGUF's MTP role, but the CUDA setup route
   // converts either the embedded or stock draft layer itself. Build the
   // explicitly selected companion using the publisher's same runtime tool.
   rt:=filepath.Join(install,"own-mtp-rt")
   if err:=runStrataCommand(ctx,python,[]string{filepath.Join(controlDir,"tools","mtp_rt.py"),"--gguf",files["mtpFile"],"--out",rt},env,io.Discard);err!=nil{return nil,fmt.Errorf("prepare exact Strata MTP companion: %w. Check the node agent service log for MTP converter output",err)}
-  if _,err:=os.Stat(filepath.Join(rt,"dense.bin"));err!=nil{return nil,fmt.Errorf("Strata MTP companion did not produce its runtime: %w",err)}
+  if _,err:=os.Stat(filepath.Join(rt,"dense.bin"));err!=nil{return nil,fmt.Errorf("Strata MTP companion did not produce its runtime: %w. Check the node agent service log for MTP converter output",err)}
   cfg["qwen4_mtp"]=rt;cfg["qwen4_mtp_mode"]="on";delete(cfg,"mtp")
  }
  if s.Drafting=="dflash2" {
   var out bytes.Buffer
   if err:=runStrataCommand(ctx,control,[]string{"drafting","fetch","--config",config,"--mode","dflash2","--data-dir",data,"--output","json"},env,&out);err!=nil{return nil,fmt.Errorf("fetch pinned Strata DFlash2: %w. Check the node agent service log for DFlash2 fetch output",err)}
   var draft struct{OK bool `json:"ok"`; Pack string `json:"pack"`}
-  if err:=json.Unmarshal(out.Bytes(),&draft);err!=nil || !draft.OK || draft.Pack==""{return nil,fmt.Errorf("explicit Strata DFlash2 did not yield its verified pack")}
-  pack,err:=ownedStrataPath(draft.Pack,root);if err!=nil{return nil,err}
+  if err:=json.Unmarshal(out.Bytes(),&draft);err!=nil{return nil,fmt.Errorf("decode Strata DFlash2 fetch result: %w. Check the node agent service log for DFlash2 fetch output",err)}
+  if !draft.OK || draft.Pack==""{return nil,fmt.Errorf("explicit Strata DFlash2 did not yield its verified pack. Check the node agent service log for DFlash2 fetch output")}
+  pack,err:=ownedStrataPath(draft.Pack,root);if err!=nil{return nil,fmt.Errorf("verify Strata DFlash2 pack path: %w. Check the node agent service log for DFlash2 fetch output",err)}
   cfg["draft_model"]=pack
   if m.family==strataQwen4{cfg["draft_tap"]="block-input"}
  }

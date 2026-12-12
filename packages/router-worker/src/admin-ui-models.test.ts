@@ -315,10 +315,11 @@ describe('Strata in the existing Models console', () => {
         failed('unattributed', 'Failure without an attempted profile version'),
         failed('battlestation', error, { displayName: 'Battlestation' }, 2)
       ],
-      profileReadiness: [{ profileId: model.id, version: 1, ready: 0, downloading: 0, failed: 1 }]
+      profileReadiness: [{ profileId: model.id, version: 1, ready: 0, downloading: 0, failed: 7 }]
     }) })
     const row = (id: string) => harness.byId('profile-list').children.find((node) => node.dataset.profileRow === id)!
     const modelText = descendants(row(model.id)).map((node) => node.textContent)
+    expect.soft(modelText.join(' ')).toContain(' · 1 failed')
     expect(modelText).toContain('Battlestation: ' + error)
     expect(modelText.join(' ')).not.toMatch(/another mesh|offline error|paused error|another profile|before the profile edit|without an attempted/)
     expect(descendants(row('copy')).some((node) => node.textContent.includes('another profile'))).toBe(false)
@@ -328,17 +329,29 @@ describe('Strata in the existing Models console', () => {
 
   it('REQ-OBS-012 keeps a last-reported Strata error in machine detail without showing it as current', async () => {
     const error = 'agent update failed: checksum mismatch'
+    const detail = 'engine error: CUDA allocation failed'
     const nodes = [
       { id: 'offline', status: 'offline' }, { id: 'paused', status: 'online', deactivated: true },
       { id: 'draining', status: 'draining' }
-    ].map((node) => ({ ...node, runtime: 'strata', metrics: { runtimeKind: 'strata', runtimeState: 'ready', lastError: error } }))
-    const harness = await dashboardHarness({ status: statusFixture({ nodes }) })
+    ].map((node) => ({ ...node, runtime: 'strata', metrics: { runtimeKind: 'strata', runtimeState: 'ready', runtimeDetail: detail } }))
+    const harness = await dashboardHarness({ status: statusFixture({ nodes: [
+      ...nodes,
+      { id: 'live', status: 'online', runtime: 'strata', metrics: { runtimeKind: 'strata', runtimeState: 'ready', lastError: error, runtimeDetail: detail } },
+      { id: 'install', status: 'online', runtime: 'strata', runtimeInstall: { state: 'failed', error: detail },
+        metrics: { runtimeKind: 'strata', runtimeState: 'dependency-missing', lastError: detail, runtimeDetail: detail } }
+    ] }) })
     for (const { id } of nodes) {
       await harness.clickAction('node-detail', { nodeId: id })
       const fields = descendants(harness.byId(ADMIN_UI_DRAWER.bodyId))
-      expect(fields.filter((node) => node.textContent === error)).toHaveLength(1)
-      expect(fields.some((node) => node.textContent === 'Last reported runtime error')).toBe(true)
+      expect.soft(fields.filter((node) => node.textContent === detail)).toHaveLength(1)
+      expect.soft(fields.some((node) => node.textContent === 'Last reported runtime error')).toBe(true)
     }
+    await harness.clickAction('node-detail', { nodeId: 'live' })
+    const live = descendants(harness.byId(ADMIN_UI_DRAWER.bodyId)).map((node) => node.textContent)
+    expect.soft(live).toContain(error)
+    expect.soft(live).toContain(detail)
+    await harness.clickAction('node-detail', { nodeId: 'install' })
+    expect(descendants(harness.byId(ADMIN_UI_DRAWER.bodyId)).filter((node) => node.tagName === 'code' && node.textContent === detail)).toHaveLength(1)
   })
 
   it('explains and saves the text-only recovery for a custom Strata model with vision settings', async () => {

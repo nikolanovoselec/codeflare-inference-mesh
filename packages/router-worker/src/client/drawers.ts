@@ -73,13 +73,17 @@ export const CLIENT_DRAWERS = `\
     // captured from mesh-llm's own stderr and rides the heartbeat as runtimeDetail; node_state, mesh
     // role, peers, stages, and reachability come from the same metrics. REQ-OBS-011.
     const runtimeError = currentRuntimeError(metrics);
-    const strataError = isStrata && metrics.lastError;
-    if (strataError) {
+    const strataErrors = new Set();
+    if (isStrata) {
       const historical = node.status !== 'online' || node.deactivated;
-      const current = !historical && runtimeError === strataError;
-      const errRow = drawerField('runtime-detail', historical ? 'Last reported runtime error' : current ? 'Runtime error' : 'Recent runtime error', strataError);
-      errRow.setAttribute('data-tone', current ? 'danger' : 'warn');
-      bodyEl.appendChild(errRow);
+      for (const detail of [metrics.lastError, typeof metrics.runtimeDetail === 'string' && !chatterDetail(metrics.runtimeDetail) ? metrics.runtimeDetail : '']) {
+        if (!detail || strataErrors.has(detail)) continue;
+        strataErrors.add(detail);
+        const current = !historical && runtimeError === detail;
+        const errRow = drawerField('runtime-detail', historical ? 'Last reported runtime error' : current ? 'Runtime error' : 'Recent runtime error', detail);
+        errRow.setAttribute('data-tone', current ? 'danger' : 'warn');
+        bodyEl.appendChild(errRow);
+      }
     } else if (metrics.splitReadiness && (splitReadinessBlocksRuntime(metrics.splitReadiness, metrics) || !splitReadinessModelSizeUnknown(metrics.splitReadiness))) {
       const splitBlock = splitReadinessBlock(metrics.splitReadiness, allStatusNodes());
       splitBlock.setAttribute('data-drawer-field', 'split-readiness');
@@ -104,7 +108,7 @@ export const CLIENT_DRAWERS = `\
     if (install.installedVersion) installRow.setAttribute('data-installed-version', install.installedVersion);
     installRow.setAttribute('data-tone', runtimeInstallTone(install));
     bodyEl.appendChild(installRow);
-    if (install.error && install.error !== strataError) {
+    if (install.error && !strataErrors.has(install.error)) {
       const installError = drawerField('runtime-install-error', 'Runtime install error', install.error);
       installError.setAttribute('data-tone', 'danger');
       bodyEl.appendChild(installError);

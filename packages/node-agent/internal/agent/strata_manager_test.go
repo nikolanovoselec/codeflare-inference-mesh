@@ -336,7 +336,8 @@ func waitForStrataLaunch(t *testing.T, ctx context.Context, launches <-chan stra
 
 type strataLiveFixture struct {
 	model, modelState, drafting string
- instanceID string
+	engineModel, instanceState  string
+	instanceID                  string
 	modelContext, statusContext int
 	loaded, vision              bool
 }
@@ -353,9 +354,17 @@ func (f strataLiveFixture) serve(w http.ResponseWriter, r *http.Request) {
 	case "/v1/status":
 		fmt.Fprintf(w, `{"service":"strata","model":%q,"loaded":%t,"context":{"max_positions":%d},"activity":{"in_flight":2},"vision":{"enabled":%t,"available":%t,"error":null}}`, f.model, f.loaded, f.statusContext, f.vision, f.vision)
 	case "/v1/telemetry":
-  fmt.Fprintf(w, `{"instance":{"id":%q,"state":"ready"}}`, f.instanceID)
- case "/metrics":
-		fmt.Fprintf(w, `{"engine":{"model":%q,"drafting":%q,"max_context":%d}}`, f.model, f.drafting, f.modelContext)
+		state := f.instanceState
+		if state == "" {
+			state = "ready"
+		}
+		fmt.Fprintf(w, `{"instance":{"id":%q,"state":%q}}`, f.instanceID, state)
+	case "/metrics":
+		name := f.engineModel
+		if name == "" {
+			name = f.model
+		}
+		fmt.Fprintf(w, `{"engine":{"model":%q,"drafting":%q,"max_context":%d}}`, name, f.drafting, f.modelContext)
 	default:
 		http.NotFound(w, r)
 	}
@@ -460,6 +469,52 @@ func awaitStrata(t *testing.T, ctx context.Context, why string, check func() boo
 	}
 }
 
+func TestREQRUN027StrataNativeBatchReadinessChecksLaunchedPackAndInstance(t *testing.T) {
+	const ref, current = "qwen4-35b-a3b:Compact", "10bf71f2392a46cc95e5f87d068a0a2e"
+	const pack = "Compact_Test.strata"
+	for _, tc := range []struct{ name, engineModel, model, instance, state, wantError string }{
+		{"expected pack", pack, ref, current, "ready", ""},
+		{"wrong pack", "Balanced.strata", ref, current, "ready", "engine model"},
+		{"wrong API model", pack, "qwen4-35b-a3b:Balanced", current, "ready", "served model"},
+		{"wrong instance", pack, ref, "old-instance", "ready", "instance ID"},
+		{"draining instance", pack, ref, current, "draining", "instance state"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			live := strataLiveFixture{model: tc.model, engineModel: tc.engineModel, instanceID: tc.instance, instanceState: tc.state,
+				modelState: "loaded", modelContext: 280576, statusContext: 280576, loaded: true}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/status" {
+					fmt.Fprintf(w, `{"service":"strata","model":%q,"loaded":true,"context":{"max_positions":280576},"concurrency":{"serving":4}}`, tc.model)
+					return
+				}
+				live.serve(w, r)
+			}))
+			t.Cleanup(server.Close)
+			port := server.Listener.Addr().(*net.TCPAddr).Port
+			profile := strataProfileFixture(t, ref, fmt.Sprintf(`{"modelRef":%q,"bindPort":%d,"parallel":4,"contextWindow":280576}`, ref, port))
+			launches := make(chan strataLaunch, 1)
+			manager := managerWithStrataFixture(t, profile, "component:strata-q4-lite/strata-q4-lite", []string{"--model", "Compact Test.strata"}, false, launches)
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			if err := manager.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			publishStrataReadyFixture(t, waitForStrataLaunch(t, ctx, launches), port, ref)
+			if tc.wantError == "" {
+				awaitStrata(t, ctx, "native batch launch did not become ready", manager.APIReady)
+				if got := manager.Metrics(); got.LoadedModel != ref || got.LoadedProfileID != profile.ID || got.StrataContextWindow != 280576 {
+					t.Fatalf("native batch launch reported the wrong ready model: %+v", got)
+				}
+			} else {
+				awaitStrata(t, ctx, "did not report the mismatched readiness evidence", func() bool { return strings.Contains(manager.LastError(), tc.wantError) })
+				if manager.APIReady() || manager.TargetURL() != "" {
+					t.Fatal("mismatched readiness evidence opened the inference target")
+				}
+			}
+		})
+	}
+}
+
 func TestREQRUN027StrataReadinessEnforcesContextFloor(t *testing.T) {
 	const model = "qwen4-35b-a3b:UD-IQ4_XS"
 	const instance = "running-instance"
@@ -481,7 +536,7 @@ func TestREQRUN027StrataReadinessEnforcesContextFloor(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(live.serve))
 			defer server.Close()
 			manager := NewStrataManager(profile, t.TempDir())
-			result, err := manager.pollStrataLive(context.Background(), server.URL, instance, profile, "")
+			result, err := manager.pollStrataLive(context.Background(), server.URL, instance, profile, "", "")
 			if tc.ready {
 				if err != nil || !result.APIReady || result.StrataContextWindow != min(tc.models, tc.status) {
 					t.Fatalf("qualifying live context did not yield ready metrics: %+v, %v", result, err)

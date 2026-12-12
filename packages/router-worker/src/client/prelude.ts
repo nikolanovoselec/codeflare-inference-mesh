@@ -57,6 +57,7 @@ export const CLIENT_PRELUDE = `\
     if (action === 'first-run-setup' && error.status === config.setupLockedFeedback.status) return 'Setup is already complete for this router. Sign in with the existing admin token instead.';
     if (error.status === 401) return 'Admin token missing or invalid. Sign in again, then retry this action.' + requestId;
     if (error.body && error.body.error === 'strata_revision_unavailable') return 'Could not resolve the Hugging Face revision. Check the repository and revision, or enter the full commit SHA.' + requestId;
+    if (action === config.playground.speedAction && error.status === 503 && error.body && error.body.error === 'no_healthy_node') return 'No machine is ready for this model. Check its deployment status and open the machine drawer for details.' + requestId;
     if (error.status >= 500) return 'The router hit a temporary error. Give it a moment and try again.' + requestId;
     return ((error.body && error.body.error) || error.message || 'Request failed') + requestId;
   };

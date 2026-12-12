@@ -143,6 +143,11 @@ func TestREQNODE018StrataResolvesImmutableHubArtifacts(t *testing.T) {
 			siblings: []sibling{correct[0], correct[1]}, override: `,"vision":"cpu"`,
 			wantErrorParts: []string{"CPU vision", "no projector", "Vision projector GGUF", "Vision reader to Off", "Max image tokens"},
 		},
+		{
+			name: "explains an unverifiable sole CPU vision projector", sha: commit,
+			siblings: []sibling{correct[0], correct[1], {Name: projector.Name, Size: projector.Size}}, override: `,"vision":"cpu"`,
+			wantErrorParts: []string{"Vision projector GGUF", projector.Name, "publisher length and SHA-256", "Vision reader to Off", "Max image tokens"},
+		},
 		{name: "rejects a selected shard without a publisher hash", sha: commit, siblings: []sibling{correct[0], noHash}},
 		{name: "rejects a selected shard without a publisher size", sha: commit, siblings: []sibling{correct[0], noSize}},
 		{name: "rejects metadata without a commit SHA", siblings: correct},

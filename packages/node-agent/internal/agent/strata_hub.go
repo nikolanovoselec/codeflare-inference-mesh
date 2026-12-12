@@ -80,11 +80,12 @@ func resolveStrataHubArtifacts(metadata io.Reader, profile ModelProfile)(strataH
  const textOnly = "For text only, set Vision reader to Off and clear Vision projector GGUF and Max image tokens if set."
  companion:=func(role,explicit,prefix string,allowed bool)error{
   cpuProjector:=role=="projector" && s.Vision=="cpu"
-  if explicit!=""{
-   err:=add(role,explicit)
-   if err!=nil && cpuProjector{return fmt.Errorf("CPU vision cannot use Vision projector GGUF %q: %w. Set it to the exact path of a compatible projector in the pinned revision. %s",explicit,err,textOnly)}
+  selectFile:=func(name string)error{
+   err:=add(role,name)
+   if err!=nil && cpuProjector{return fmt.Errorf("CPU vision cannot use Vision projector GGUF %q: %w. Set it to the exact path of a compatible projector in the pinned revision. %s",name,err,textOnly)}
    return err
   }
+  if explicit!=""{return selectFile(explicit)}
   if !allowed{return nil}
   // Keep the first two paths in lexical order for deterministic, bounded help.
   var name, second string
@@ -96,7 +97,7 @@ func resolveStrataHubArtifacts(metadata io.Reader, profile ModelProfile)(strataH
    if second!=""{return fmt.Errorf("CPU vision found multiple projectors in the pinned revision. Set Vision projector GGUF to the exact repository-relative path, for example %q or %q. %s",name,second,textOnly)}
    if name==""{return fmt.Errorf("CPU vision found no projector in the pinned revision. Set Vision projector GGUF to the exact path of a compatible projector in that revision, if present. %s",textOnly)}
   }
-  if name!="" && second==""{return add(role,name)};return nil
+  if name!="" && second==""{return selectFile(name)};return nil
  }
  if err:=companion("projector",s.Projector,"mmproj",s.Vision!="off");err!=nil{return strataHubPlan{},err}
  // With explicit MTP, the selected build may instead carry its draft layer in
