@@ -1,4 +1,5 @@
 import type { CustomDomainProvisionResult } from './cloudflare-api'
+import type { EncryptedEnvelope } from './mesh-crypto'
 
 /** A custom-domain provisioning result as persisted under the `custom_domain` config key. */
 export interface StoredCustomDomain extends CustomDomainProvisionResult {
@@ -427,6 +428,8 @@ export type NodeHeartbeatUpdate = Pick<NodeRecord,
   readonly reloadNonceEcho?: string
 }
 
+export type MeshStateReporter = Pick<NodeRecord, 'id' | 'nodeTokenVerifier' | 'lastSeenAt'> & { readonly meshId: string }
+
 export interface Store {
   seedDefaultProfiles(profiles: readonly ModelProfile[]): Promise<void>
   getProfileByPublicModel(publicModel: string): Promise<ModelProfile | undefined>
@@ -441,8 +444,8 @@ export interface Store {
   listNodes(now: number): Promise<readonly NodeRecord[]>
   getNode(nodeId: string): Promise<NodeRecord | undefined>
   upsertNode(node: NodeRecord): Promise<void>
-  /** Patch existing non-revoked rows only; return the state committed by the write. */
-  patchNodeOperator(nodeId: string, patch: NodeOperatorPatch): Promise<NodeRecord | undefined>
+  /** Patch an existing non-revoked row, optionally only from the expected mesh. */
+  patchNodeOperator(nodeId: string, patch: NodeOperatorPatch, expectedMeshId?: string): Promise<NodeRecord | undefined>
   /** Agent writes must still match the verifier observed during authentication. */
   updateNodeHeartbeat(update: NodeHeartbeatUpdate, verifier: string | undefined): Promise<NodeRecord | undefined>
   unregisterNode(nodeId: string, now: number, verifier: string | undefined): Promise<boolean>
@@ -454,6 +457,8 @@ export interface Store {
   putToken(token: TokenRecord): Promise<void>
   revokeToken(kind: CredentialKind, id: string, now: number): Promise<void>
   listTokens(kind?: CredentialKind): Promise<readonly TokenRecord[]>
+  /** Compare the encrypted snapshot and, for node-driven writes, check live eligibility at commit. */
+  putMeshStateIfCurrent(profileId: string, value: EncryptedEnvelope, expected: EncryptedEnvelope | undefined, reporter?: MeshStateReporter): Promise<boolean>
   putConfig(key: string, value: unknown): Promise<void>
   getConfig<T>(key: string): Promise<T | undefined>
   appendAudit(event: AuditEvent): Promise<void>

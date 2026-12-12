@@ -69,21 +69,26 @@ async function reconfigureNode(deps: RouterDeps, node: NodeRecord, body: NodeCon
   let patch = nodeConfigPatch(body)
   if (patch === INVALID_MAX_VRAM) return json({ error: 'invalid_max_vram', requestId }, 400, requestId)
   if (patch === INVALID_NODE_NAME) return json({ error: 'invalid_display_name', requestId }, 400, requestId)
-  const fromMesh = nodeMeshId(node)
-  let meshChanged = false
+  let fromMesh: string | undefined
   if (body?.meshId !== undefined) {
     if (typeof body.meshId !== 'string' || !(await listMeshes(deps.store)).some((mesh) => mesh.id === body.meshId)) {
       return json({ error: 'unknown_mesh', requestId }, 400, requestId)
     }
-    if (body.meshId !== fromMesh) {
-      patch = { ...patch, meshId: body.meshId }
-      meshChanged = true
-    }
+    patch = { ...patch, meshId: body.meshId }
+    fromMesh = nodeMeshId(node)
   }
-  const updated = await deps.store.patchNodeOperator(node.id, patch)
+  let updated = await deps.store.patchNodeOperator(node.id, patch, fromMesh)
+  while (!updated && fromMesh !== undefined) {
+    // An explicit choice is still a write when it matches the earlier read. Only
+    // a successful comparison tells us which mesh the update actually left.
+    const current = await deps.store.getNode(node.id)
+    if (!current || current.status === 'revoked') break
+    fromMesh = nodeMeshId(current)
+    updated = await deps.store.patchNodeOperator(node.id, patch, fromMesh)
+  }
   if (!updated) return json({ error: 'unknown_node', requestId }, 404, requestId)
-  if (meshChanged) {
-    await removeNodeMeshTokens(deps.store, deps.env, node.id, now)
+  if (fromMesh !== undefined && fromMesh !== nodeMeshId(updated)) {
+    await removeNodeMeshTokens(deps.store, deps.env, node.id, now, fromMesh)
     await deps.store.appendAudit({ id: crypto.randomUUID(), type: 'node_mesh_assigned', at: now, actor, target: node.id, detail: { from: fromMesh, to: nodeMeshId(updated) } })
   }
   await deps.store.appendAudit({ id: requestId, type: 'node_reconfigured', at: now, actor, target: node.id, detail: { displayName: updated.displayName, maxVramGbOverride: updated.maxVramGbOverride ?? null, meshId: nodeMeshId(updated) } })

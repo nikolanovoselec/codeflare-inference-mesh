@@ -1,6 +1,7 @@
 import { DEFAULT_MESH_ID, meshAliasFor } from './meshes'
 import { normalizeModelProfile, STABLE_PUBLIC_MODEL } from './profiles'
-import type { AuditEvent, CredentialKind, DirectSessionRecord, ModelProfile, NodeHeartbeatUpdate, NodeOperatorPatch, NodeRecord, Store, TokenRecord } from './types'
+import type { EncryptedEnvelope } from './mesh-crypto'
+import type { AuditEvent, CredentialKind, DirectSessionRecord, MeshStateReporter, ModelProfile, NodeHeartbeatUpdate, NodeOperatorPatch, NodeRecord, Store, TokenRecord } from './types'
 
 // The host gate reads these two config keys on every request; cache them
 // per D1 binding with a short TTL so the hot path avoids two D1 round-trips.
@@ -190,10 +191,12 @@ export class D1Store implements Store {
       .run()
   }
 
-  async patchNodeOperator(nodeId: string, patch: NodeOperatorPatch): Promise<NodeRecord | undefined> {
+  async patchNodeOperator(nodeId: string, patch: NodeOperatorPatch, expectedMeshId?: string): Promise<NodeRecord | undefined> {
     const row = await this.db.prepare(`UPDATE nodes SET node_json = json_patch(node_json, ?), updated_at = ?
-      WHERE id = ? AND status <> 'revoked' RETURNING node_json, in_flight`)
-      .bind(JSON.stringify(patch), this.now(), nodeId).first<NodeRow>()
+      WHERE id = ? AND status <> 'revoked'
+        AND (? IS NULL OR coalesce(json_extract(node_json, '$.meshId'), '${DEFAULT_MESH_ID}') = ?)
+      RETURNING node_json, in_flight`)
+      .bind(JSON.stringify(patch), this.now(), nodeId, expectedMeshId ?? null, expectedMeshId ?? null).first<NodeRow>()
     return row ? nodeFromRow(row) : undefined
   }
 
@@ -273,6 +276,26 @@ export class D1Store implements Store {
       : this.db.prepare('SELECT id, kind, verifier, active, node_id, created_at, expires_at FROM tokens ORDER BY created_at DESC')
     const rows = await stmt.all<TokenRow>()
     return (rows.results ?? []).map(tokenFromRow)
+  }
+
+  async putMeshStateIfCurrent(profileId: string, value: EncryptedEnvelope, expected: EncryptedEnvelope | undefined, reporter?: MeshStateReporter): Promise<boolean> {
+    const key = `mesh_state:${profileId}`
+    const eligibility = reporter ? `AND EXISTS (SELECT 1 FROM nodes
+      WHERE id = ? AND status <> 'revoked' AND last_seen_at = ?
+        AND json_extract(node_json, '$.deactivated') IS NOT 1
+        AND json_extract(node_json, '$.nodeTokenVerifier') IS ?
+        AND json_extract(node_json, '$.runtime') = 'meshllm'
+        AND coalesce(json_extract(node_json, '$.meshId'), '${DEFAULT_MESH_ID}') = ?
+        AND EXISTS (SELECT 1 FROM json_each(node_json, '$.activeProfileIds') WHERE value = ?))` : ''
+    // Encryption can yield between reading and writing. Compare its original envelope and
+    // the reporting node in the same statement that publishes the replacement.
+    const result = await this.db.prepare(`INSERT INTO router_config (key, value_json, updated_at)
+      SELECT ?, ?, ? WHERE (SELECT value_json FROM router_config WHERE key = ?) IS ? ${eligibility}
+      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`)
+      .bind(key, JSON.stringify(value), this.now(), key, expected === undefined ? null : JSON.stringify(expected),
+        ...(reporter ? [reporter.id, reporter.lastSeenAt, reporter.nodeTokenVerifier ?? null, reporter.meshId, profileId] : []))
+      .run()
+    return result.meta.changes === 1
   }
 
   async putConfig(key: string, value: unknown): Promise<void> {

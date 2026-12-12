@@ -70,7 +70,7 @@ export async function handleNodeHeartbeat(request: Request, deps: RouterDeps, re
   const presented = bearerToken(request)
   const tokenOk = node.nodeTokenVerifier ? await verifyPlainOrHashed(node.nodeTokenVerifier, presented) : Boolean(await authenticateTokenByNode(request, deps.store, 'node', body.nodeId, now))
   if (!tokenOk) return json({ error: 'unauthorized' }, 401, requestId)
-  const next = await deps.store.updateNodeHeartbeat({
+  let next = await deps.store.updateNodeHeartbeat({
     id: body.nodeId,
     displayName: body.displayName,
     meshIp: body.meshIp,
@@ -88,10 +88,14 @@ export async function handleNodeHeartbeat(request: Request, deps: RouterDeps, re
     ...(body.reloadNonce !== undefined ? { reloadNonceEcho: body.reloadNonce } : {})
   }, node.nodeTokenVerifier)
   if (!next) return rejectedNodeWrite(deps.store, body.nodeId, requestId)
-  // A deactivated node runs no mesh-llm, so its now-dead invite token must not be re-added to mesh
-  // state; skip mesh-state application while it is tainted. REQ-ADM-030 / REQ-NODE-011.
-  if (next.deactivated !== true && next.runtime === 'meshllm') {
-    await applyHeartbeatMeshState(deps.store, deps.env, next, body, now)
+  if (next.deactivated !== true && next.runtime === 'meshllm' &&
+    !await applyHeartbeatMeshState(deps.store, deps.env, next, body, now)) {
+    // The publication was superseded. Do not retry the old report; reply using
+    // current operator settings and reject a removed or replaced enrollment.
+    next = await deps.store.getNode(body.nodeId)
+    if (!next || next.status === 'revoked' || next.nodeTokenVerifier !== node.nodeTokenVerifier) {
+      return rejectedNodeWrite(deps.store, body.nodeId, requestId)
+    }
   }
   const desiredVersion = await desiredAgentVersion(deps.store)
   // A deactivated node is tainted: it keeps heartbeating but must run no model, so it receives no

@@ -1,6 +1,7 @@
-import { normalizeModelProfile } from './profiles'
+import { nodeMeshId, normalizeModelProfile } from './profiles'
+import type { EncryptedEnvelope } from './mesh-crypto'
 import { DEFAULT_PROFILES_SEEDED_KEY, OPERATIONAL_EVENT_CHURN_TYPES, overlappingProfileClaims, seedDefaultActivation, singleActiveActivation } from './store'
-import type { AuditEvent, CredentialKind, DirectSessionRecord, ModelProfile, NodeHeartbeatUpdate, NodeOperatorPatch, NodeRecord, Store, TokenRecord } from './types'
+import type { AuditEvent, CredentialKind, DirectSessionRecord, MeshStateReporter, ModelProfile, NodeHeartbeatUpdate, NodeOperatorPatch, NodeRecord, Store, TokenRecord } from './types'
 
 export class MemoryStore implements Store {
   private readonly profiles = new Map<string, { readonly profile: ModelProfile; readonly incarnation: string }>()
@@ -103,9 +104,9 @@ export class MemoryStore implements Store {
     this.directSessions.set(session.affinityKey, session)
   }
 
-  async patchNodeOperator(nodeId: string, patch: NodeOperatorPatch): Promise<NodeRecord | undefined> {
+  async patchNodeOperator(nodeId: string, patch: NodeOperatorPatch, expectedMeshId?: string): Promise<NodeRecord | undefined> {
     const existing = this.nodes.get(nodeId)
-    if (!existing || existing.status === 'revoked') return undefined
+    if (!existing || existing.status === 'revoked' || (expectedMeshId !== undefined && nodeMeshId(existing) !== expectedMeshId)) return undefined
     const { maxVramGbOverride: priorOverride, ...prior } = existing
     const { maxVramGbOverride = priorOverride, ...fields } = patch
     const next = { ...prior, ...fields,
@@ -164,6 +165,19 @@ export class MemoryStore implements Store {
 
   async listTokens(kind?: CredentialKind): Promise<readonly TokenRecord[]> {
     return kind ? this.tokens.filter((token) => token.kind === kind) : [...this.tokens]
+  }
+
+  async putMeshStateIfCurrent(profileId: string, value: EncryptedEnvelope, expected: EncryptedEnvelope | undefined, reporter?: MeshStateReporter): Promise<boolean> {
+    const key = `mesh_state:${profileId}`
+    if (JSON.stringify(this.config.get(key)) !== JSON.stringify(expected)) return false
+    if (reporter) {
+      const node = this.nodes.get(reporter.id)
+      if (!node || node.status === 'revoked' || node.deactivated === true || node.runtime !== 'meshllm' ||
+        node.lastSeenAt !== reporter.lastSeenAt || node.nodeTokenVerifier !== reporter.nodeTokenVerifier ||
+        nodeMeshId(node) !== reporter.meshId || !node.activeProfileIds.includes(profileId)) return false
+    }
+    this.config.set(key, value)
+    return true
   }
 
   async putConfig(key: string, value: unknown): Promise<void> {
