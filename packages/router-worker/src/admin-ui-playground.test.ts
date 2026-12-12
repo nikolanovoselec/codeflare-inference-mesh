@@ -122,7 +122,7 @@ describe('dashboard throughput trace and playground contracts', () => {
       ? Response.json({ error: 'no_healthy_node', requestId }, { status: 503 }) : undefined })
     await harness.clickAction(ADMIN_UI_PLAYGROUND.speedAction, { out: ADMIN_UI_PLAYGROUND.speedOutputId })
     const feedback = harness.byId(ADMIN_UI_PLAYGROUND.speedOutputId).textContent
-    expect(feedback).toMatch(/no machine is ready.*machine drawer/i)
+    expect(feedback).toMatch(/no machine is ready.*deployment status.*machine drawer/i)
     expect(feedback).toContain(requestId)
   })
 

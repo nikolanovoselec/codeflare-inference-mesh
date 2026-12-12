@@ -541,8 +541,12 @@ exit 3
 			out, err := prepareStrataModel(ctx, profile, model, control, filepath.Join(control, "bin", "strata"), root, data, root,
 				[]string{"STRATA_TEST_DONE=" + string(done), "STRATA_TEST_DATA=" + data, "STRATA_TEST_CONVERTER_OUTPUT=" + tc.converterOutput}, files)
 			if tc.cause != "" {
+				logHint := "Check the node agent service log for setup output"
+				if tc.convert {
+					logHint = "Check the node agent service log for MTP converter output"
+				}
 				if len(out) != 0 || err == nil || !strings.Contains(err.Error(), tc.cause) ||
-					!strings.Contains(err.Error(), "Check the node agent service log") || strings.Contains(err.Error(), "local-only") {
+					!strings.Contains(err.Error(), logHint) || strings.Contains(err.Error(), "local-only") {
 					t.Fatalf("expected unusable MTP result to retain its cause and journal guidance without raw output: %s, err=%v", out, err)
 				}
 				if tc.converterOutput == "" && !errors.Is(err, os.ErrNotExist) {

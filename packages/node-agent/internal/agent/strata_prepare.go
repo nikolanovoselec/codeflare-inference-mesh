@@ -223,7 +223,11 @@ func prepareStrataModel(ctx context.Context,p ModelProfile,m strataModel,control
   // explicitly selected companion using the publisher's same runtime tool.
   rt:=filepath.Join(install,"own-mtp-rt")
   if err:=runStrataCommand(ctx,python,[]string{filepath.Join(controlDir,"tools","mtp_rt.py"),"--gguf",files["mtpFile"],"--out",rt},env,io.Discard);err!=nil{return nil,fmt.Errorf("prepare exact Strata MTP companion: %w. Check the node agent service log for MTP converter output",err)}
-  if _,err:=os.Stat(filepath.Join(rt,"dense.bin"));err!=nil{return nil,fmt.Errorf("Strata MTP companion did not produce its runtime: %w. Check the node agent service log for MTP converter output",err)}
+  dense,err:=ownedStrataPath(filepath.Join(rt,"dense.bin"),root)
+  if err!=nil{return nil,fmt.Errorf("Strata MTP companion did not produce its runtime: %w. Check the node agent service log for MTP converter output",err)}
+  info,err:=os.Stat(dense)
+  if err!=nil{return nil,fmt.Errorf("read Strata MTP converter output: %w. Check the node agent service log for MTP converter output",err)}
+  if !info.Mode().IsRegular() || info.Size()==0{return nil,fmt.Errorf("prepared Strata MTP payload is not a nonempty file. Check the node agent service log for MTP converter output")}
   cfg["qwen4_mtp"]=rt;cfg["qwen4_mtp_mode"]="on";delete(cfg,"mtp")
  }
  if s.Drafting=="dflash2" {
