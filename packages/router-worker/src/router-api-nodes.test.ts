@@ -54,19 +54,25 @@ describe('control-plane API: node listing and lifecycle', () => {
     expect(await node.json()).toMatchObject({ node: { id: 'node-a', runtimeInstall: expectedInstall, metrics: observed } })
   })
 
-  it('REQ-OBS-014 projects Strata recovery in authenticated status', async () => {
+  it('REQ-OBS-015 projects Strata recovery in authenticated status', async () => {
     const { router, store } = routerFixture()
     const key = await mintKey(router)
     await store.upsertNode(nodeFixture({ nodeTokenVerifier: await hashToken('node-secret') }))
-    const heartbeat = async (strataRecovery: string) => router(new Request('https://router.test/node/heartbeat', {
+    const heartbeat = async (strataRecovery: string, apiReady = false) => router(new Request('https://router.test/node/heartbeat', {
       method: 'POST', headers: { ...bearer('node-secret'), 'content-type': 'application/json' },
-      body: heartbeatBody({ runtime: 'strata', activeProfileIds: [], metrics: { runtimeKind: 'strata', runtimeState: 'starting', activeRequests: 0, apiReady: false, strataRecovery } })
+      body: heartbeatBody({ runtime: 'strata', activeProfileIds: [], metrics: { runtimeKind: 'strata', runtimeState: 'starting', activeRequests: 0, apiReady, strataRecovery } })
     }))
     expect((await heartbeat('restarting')).status).toBe(200)
     expect((await heartbeat('assumed-cuda-fault')).status).toBe(400)
     const status = await router(new Request('https://router.test/api/v1/status?detail=full', { headers: bearer(key.token) }))
     expect(status.status).toBe(200)
     expect(await status.json()).toMatchObject({ details: { nodes: [{ id: 'node-a', metrics: { apiReady: false, strataRecovery: 'restarting' } }] } })
+    for (const strataRecovery of ['unloaded', 'failed', 'recovered']) {
+      const apiReady = strataRecovery === 'recovered'
+      expect((await heartbeat(strataRecovery, apiReady)).status).toBe(200)
+      const detail = await router(new Request('https://router.test/api/v1/status?detail=full', { headers: bearer(key.token) }))
+      expect(await detail.json()).toMatchObject({ details: { nodes: [{ id: 'node-a', metrics: { apiReady, strataRecovery } }] } })
+    }
   })
 
   it('REQ-API-002 REQ-ADM-030 deactivates and reactivates a node over the automation API', async () => {

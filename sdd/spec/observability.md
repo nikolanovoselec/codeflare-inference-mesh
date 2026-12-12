@@ -357,8 +357,6 @@ This domain covers response metadata, admin status, node metrics, mesh health, a
 5. A current non-chatter runtime error appears on the node row and drawer even when the runtime still serves. <!-- @impl: packages/router-worker/src/client/nodes-table.ts::renderNodesTable --> <!-- @impl: packages/router-worker/src/client/drawers.ts::openNodeDrawer --> <!-- @test: packages/router-worker/src/admin-ui-nodes.test.ts (REQ-OBS-014 surfaces current runtime errors after readiness and filters chatter) -->
 6. The console applies equivalent level gating to forwarded details, preventing warning and information chatter from escalating node status. <!-- @impl: packages/router-worker/src/client/node-state.ts::chatterDetail --> <!-- @impl: packages/router-worker/src/client/node-state.ts::degradedRuntimeError --> <!-- @test: packages/router-worker/src/admin-ui-nodes.test.ts (REQ-OBS-014 surfaces current runtime errors after readiness and filters chatter) -->
 7. When a direct runtime reports the relevant multimodal cache information, the drawer distinguishes unavailable cross-divergence reuse from ordinary prefix caching. <!-- @impl: packages/router-worker/src/client/drawers.ts::openNodeDrawer --> <!-- @test: packages/router-worker/src/admin-ui-nodes.test.ts (REQ-OBS-014 direct node drawer reports only observed fields and effective cache behavior) -->
-8. Strata's current unloaded or restarting state, failed recovery, and last successful recovery are distinct from API readiness in the machine drawer and authenticated status metrics. An unloaded engine does not assert a CUDA or OOM cause. <!-- @impl: packages/router-worker/src/client/drawers.ts::openNodeDrawer --> <!-- @impl: packages/router-worker/src/handlers/node-protocol.ts::validNodeMetrics --> <!-- @test: packages/router-worker/src/admin-ui-nodes.test.ts (REQ-OBS-014 distinguishes Strata recovery from API readiness) --> <!-- @test: packages/router-worker/src/router-api-nodes.test.ts (REQ-OBS-014 projects Strata recovery in authenticated status) -->
-
 
 **Constraints:** [CON-CF-002](constraints.md#con-cf-002-worker-runtime-compatibility)
 
@@ -367,6 +365,29 @@ This domain covers response metadata, admin status, node metrics, mesh health, a
 **Dependencies:** [REQ-OBS-011](#req-obs-011-runtime-error-surface), [REQ-OBS-013](#req-obs-013-direct-runtime-capability-reporting)
 
 **Verification:** Automated test
+
+**Status:** Implemented
+
+---
+
+### REQ-OBS-015: Strata recovery diagnostics
+
+**Intent:** Distinguish an unloaded Strata engine and its recovery from HTTP reachability.
+
+**Applies To:** Admin, Automation
+
+**Acceptance Criteria:**
+
+1. The machine drawer and authenticated status report observed unload, restart, failure, or recovery separately from inference readiness, without asserting a CUDA or OOM cause. <!-- @impl: packages/router-worker/src/client/drawers.ts::openNodeDrawer --> <!-- @impl: packages/router-worker/src/handlers/node-protocol.ts::validNodeMetrics --> <!-- @test: packages/router-worker/src/admin-ui-nodes.test.ts (REQ-OBS-015 distinguishes Strata recovery from inference readiness (%s)) --> <!-- @test: packages/router-worker/src/router-api-nodes.test.ts (REQ-OBS-015 projects Strata recovery in authenticated status) -->
+2. A stopped Control process no longer reports a current unloaded, reachable state. <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::run --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS015StrataExitClearsUnloadedObservation) -->
+
+**Constraints:** [CON-CF-002](constraints.md#con-cf-002-worker-runtime-compatibility)
+
+**Priority:** P1
+
+**Dependencies:** [REQ-OBS-014](#req-obs-014-admin-runtime-diagnostics), [REQ-RUN-028](runtime-profiles.md#req-run-028-bounded-strata-engine-recovery)
+
+**Verification:** Automated: [Machine drawer](../../packages/router-worker/src/admin-ui-nodes.test.ts), [Status API](../../packages/router-worker/src/router-api-nodes.test.ts), [Native manager](../../packages/node-agent/internal/agent/strata_manager_test.go)
 
 **Status:** Implemented
 

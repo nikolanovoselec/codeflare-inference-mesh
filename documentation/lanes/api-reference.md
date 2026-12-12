@@ -521,6 +521,8 @@ GET /api/v1/status
 
 **Notes:** `lastSpeedTest`, when present, carries `{ at, requestId, model, nodeId?, requestedPromptTokens, requestedMaxTokens, promptTokens, completionTokens, promptTokensEstimated, completionTokensEstimated, promptTokensPerSecond, generationTokensPerSecond, timeToFirstTokenMs, generationMs, totalMs, cacheTokens? }`; `lastSpeedTests` maps each resolved profile id to its own latest summary of the same shape, and `lastSpeedTest` is the newest entry (a record stored before the per-model map existed surfaces as the seed entry). Add `?detail=full` or `?include=details` to include the same redacted operational details the console needs for automation: per-node runtime installs/metrics, profile readiness, profile metadata, mesh health, and stage/layer ownership. The detailed shape still excludes secrets.
 
+Detailed status includes `details.nodes[].metrics.strataRecovery` when reported, with the [same values as the node list](#get-apiv1nodes).
+
 **Implements:** [REQ-API-002](../../sdd/spec/control-plane-api.md#req-api-002-control-plane-access-and-status)
 
 ### POST /api/v1/speed-test
@@ -590,7 +592,7 @@ GET /api/v1/nodes?status={status}&q={search}&limit={n}&cursor={id}
 
 `NodeProjection.runtimeInstall` reports the node runtime binary state for automation and UI parity: `{ "runtime": "meshllm" | "llamacpp" | "vllm" | "strata", "desiredVersion"?: string, "installedVersion": string | null, "state": "pending" | "installing" | "installed" | "failed", "error": string | null }`. For Strata, `desiredVersion` and `installedVersion` are bundle tags; the installed tag is unknown until reported by the agent. `metrics` keeps the separately observed Control and engine versions.
 
-When reported, `metrics.strataRecovery` distinguishes `unloaded` (Control reachable with no loaded engine), `restarting`, `recovered` (last recovery succeeded), and `failed`. This is separate from inference readiness and does not identify a CUDA or OOM cause. ([REQ-OBS-014](../../sdd/spec/observability.md#req-obs-014-admin-runtime-diagnostics))
+When reported, `metrics.strataRecovery` distinguishes `unloaded` (Control reachable with no loaded engine), `restarting`, `recovered` (last recovery succeeded), and `failed`. This is separate from inference readiness and does not identify a CUDA or OOM cause. ([REQ-OBS-015](../../sdd/spec/observability.md#req-obs-015-strata-recovery-diagnostics))
 
 `NodeProjection.meshId` is the machine group the node serves; a newly claimed node joins the default mesh, and reassignment goes through `POST /api/v1/nodes/{id}/reconfigure`. ([REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership))
 

@@ -2,6 +2,7 @@
 
 ## 2026-12-12
 
+- The node agent attempts bounded recovery when a ready Strata engine unloads. The machine drawer and status API show recovery separately from readiness. New Compact profiles and explicit KV resets use `int8` without rewriting existing choices. ([REQ-RUN-028](runtime-profiles.md#req-run-028-bounded-strata-engine-recovery), [REQ-OBS-015](observability.md#req-obs-015-strata-recovery-diagnostics), [REQ-RUN-026](runtime-profiles.md#req-run-026-direct-strata-profiles))
 - Native Strata CPU vision can pass readiness when the supervised engine reports an active image reader but Control advertises text only. ([REQ-RUN-027](runtime-profiles.md#req-run-027-managed-native-strata-lifecycle))
 - Native Strata packs can become ready when engine metrics report the exact launched pack filename rather than the public model name. The Speed Test distinguishes no ready machine from a generic router error. ([REQ-RUN-027](runtime-profiles.md#req-run-027-managed-native-strata-lifecycle), [REQ-ADM-019](setup-admin.md#req-adm-019-console-error-affordances))
 - Strata deployment errors appear beside the affected model with the reporting machine’s name. Projector errors explain what to select, and setup errors give the reported cause or direct operators to the agent service log. ([REQ-OBS-012](observability.md#req-obs-012-runtime-status-detail-surface), [REQ-NODE-018](node-agent.md#req-node-018-strata-native-provisioning))

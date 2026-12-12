@@ -824,6 +824,27 @@ func TestREQRUN027UnchangedHeartbeatPreservesDashboardStrataStop(t *testing.T) {
 	})
 }
 
+type exhaustedStrataRuntime struct{ *agent.StrataManager }
+
+func (exhaustedStrataRuntime) RecoveryFailed() bool { return true }
+
+func TestREQRUN028UnchangedHeartbeatPreservesFailedStrataRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		loop, outgoing, _ := strataDashboardFixture(t)
+		outgoing.SetFailure(io.ErrUnexpectedEOF)
+		failed := &exhaustedStrataRuntime{StrataManager: outgoing}
+		loop.manager = failed
+		profile, _ := agent.SelectedProfile(loop.currentConfig())
+		for range 2 {
+			loop.handleResponse(context.Background(), agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{profile}})
+			synctest.Wait()
+			if loop.currentManager() != failed || failed.State() != "failed" || failed.TargetURL() != "" {
+				t.Fatal("unchanged heartbeat restarted a runtime that exhausted automatic recovery")
+			}
+		}
+	})
+}
+
 func strataDashboardFixture(t *testing.T) (*serviceLoop, *agent.StrataManager, http.Handler) {
 	t.Helper()
 	// Missing Strata settings fail provisioning before hardware or network I/O,

@@ -432,7 +432,11 @@ func (s *serviceLoop) reconcileStrata(ctx context.Context, cfg agent.Config, epo
 	if manager != nil {
 		state = manager.State()
 		desired := profileKey(profile)
-		needsRestart = needsRestart || profile.Runtime != "strata" || desired != s.loadState.TargetKey() || state == "failed" || state == "dependency-missing" || state == "stopping" || state == "deactivated"
+		failed := state == "failed"
+		if recovery, ok := manager.(interface{ RecoveryFailed() bool }); ok && recovery.RecoveryFailed() {
+			failed = false
+		}
+		needsRestart = needsRestart || profile.Runtime != "strata" || desired != s.loadState.TargetKey() || failed || state == "dependency-missing" || state == "stopping" || state == "deactivated"
 		if direct, ok := manager.(*agent.StrataManager); ok && (!direct.MatchesProfile(profile) || !direct.MatchesRelease(cfg.RuntimeVersions.Strata)) {
 			needsRestart = true
 		}

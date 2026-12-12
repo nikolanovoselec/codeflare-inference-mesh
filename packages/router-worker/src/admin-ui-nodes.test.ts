@@ -481,15 +481,23 @@ describe('nodes table and node drawer contracts', () => {
     expect(fieldValue(fields.find((node) => node.dataset.drawerField === 'strataEngineVersion')!)).toBe('0.1.77')
   })
 
-  it('REQ-OBS-014 distinguishes Strata recovery from API readiness', async () => {
+  it.each([
+    ['unloaded', false, 'Engine unloaded; Control is reachable'],
+    ['restarting', false, 'Restarting after the engine unloaded'],
+    ['recovered', true, 'Last recovery: engine returned to service'],
+    ['failed', false, 'Recovery failed; inspect the runtime error or reload the model']
+  ] as const)('REQ-OBS-015 distinguishes Strata recovery from inference readiness (%s)', async (strataRecovery, apiReady, label) => {
     const nodes = [{
       id: 'strata-node', status: 'online', runtime: 'strata',
-      metrics: { runtimeKind: 'strata', runtimeState: 'starting', activeRequests: 0, apiReady: false, strataRecovery: 'restarting' }
+      metrics: { runtimeKind: 'strata', runtimeState: apiReady ? 'ready' : 'starting', activeRequests: 0, apiReady, strataRecovery }
     }]
     const harness = await dashboardHarness({ status: statusFixture({ nodes }) })
     await harness.clickAction('node-detail', { nodeId: 'strata-node' })
     const fields = descendants(harness.byId(ADMIN_UI_DRAWER.bodyId))
-    expect(fieldValue(fields.find((node) => node.dataset.drawerField === 'strata-recovery')!)).toBe('Restarting after the engine unloaded')
+    const readiness = fields.find((node) => node.dataset.drawerField === 'reachability')!
+    expect(descendants(readiness).find((node) => node.tagName === 'strong')?.textContent).toBe('Inference readiness')
+    expect(fieldValue(readiness)).toBe(apiReady ? 'ready' : 'not ready')
+    expect(fieldValue(fields.find((node) => node.dataset.drawerField === 'strata-recovery')!)).toBe(label)
   })
 
   it('REQ-ADM-007 revoking and reloading a machine reach that machine\'s endpoints', async () => {

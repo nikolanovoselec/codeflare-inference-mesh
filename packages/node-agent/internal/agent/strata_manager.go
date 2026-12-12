@@ -86,6 +86,13 @@ func (m *StrataManager) State()string{m.mu.Lock();defer m.mu.Unlock();return m.s
 func (m *StrataManager) LastError()string{m.mu.Lock();defer m.mu.Unlock();return m.lastError}
 func (m *StrataManager) RuntimeErrorDetail()string{return m.log.Detail()}
 
+// RecoveryFailed keeps ordinary reconciliation from resetting the restart budget.
+func (m *StrataManager) RecoveryFailed() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.state == "failed" && m.live.StrataRecovery == "failed"
+}
+
 func (m *StrataManager) SetState(state string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -203,6 +210,7 @@ func (m *StrataManager) run(ctx context.Context,run *strataLifetime,p ModelProfi
   run.cancel()
   m.mu.Lock();defer m.mu.Unlock()
   m.clearReady();m.lifetime=nil
+  if m.live.StrataRecovery == "unloaded" { m.live.StrataRecovery = "" }
   switch {
   case run.stopping:m.state="stopped"
   case run.blocked: // Preserve the lifecycle state set by withdrawal.
@@ -320,7 +328,7 @@ func (m *StrataManager) serveStrata(ctx context.Context,run *strataLifetime,p Mo
      readySince=time.Time{}
      if run.served && errors.Is(err,errStrataEngineUnloaded) {
       m.live.StrataRecovery="unloaded"
-      if unloadSamples==0 { unloadSince=time.Now() }
+      if unloadSamples==0 { unloadedSince=time.Now() }
       unloadSamples++
       if unloadSamples>=3 && time.Since(unloadedSince)>=strataUnloadBackoff {
        // Serialize teardown authorization against withdrawal and release changes.

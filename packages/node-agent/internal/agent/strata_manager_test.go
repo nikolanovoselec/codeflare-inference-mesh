@@ -343,11 +343,17 @@ type strataLiveFixture struct {
 	engineImages                json.RawMessage
 	modelContext, statusContext int
 	loaded, vision, empty       bool
+	inference                   *atomic.Int32
 }
 
 func (f strataLiveFixture) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	switch r.URL.Path {
+	case "/v1/chat/completions":
+		if f.inference != nil {
+			f.inference.Add(1)
+		}
+		http.NotFound(w, r)
 	case "/v1/models":
 		if f.empty {
 			fmt.Fprint(w, `{"object":"list","data":[]}`)
@@ -862,10 +868,14 @@ func TestREQRUN027StrataManagerClearsTargetOnExitAndCanRestart(t *testing.T) {
 	}
 }
 
-func TestREQRUN027StrataRecoversUnloadedEngineWithoutInference(t *testing.T) {
+func TestREQRUN028StrataRecoversUnloadedEngineWithoutInference(t *testing.T) {
 	manager, live, launches, port, model := startStrataLiveFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+	initial := *live.Load()
+	var inference atomic.Int32
+	initial.inference = &inference
+	live.Store(&initial)
 	if err := manager.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -893,6 +903,9 @@ func TestREQRUN027StrataRecoversUnloadedEngineWithoutInference(t *testing.T) {
 	awaitStrata(t, ctx, "failed recovery does not settle out of rotation", func() bool {
 		return manager.State() == "failed" && !manager.APIReady() && manager.TargetURL() == ""
 	})
+	if got := inference.Load(); got != 0 {
+		t.Errorf("recovery sent %d inference requests", got)
+	}
 	select {
 	case <-launches:
 		t.Fatal("restarted after exhausting recovery")
@@ -900,7 +913,7 @@ func TestREQRUN027StrataRecoversUnloadedEngineWithoutInference(t *testing.T) {
 	}
 }
 
-func TestREQRUN027StrataCancelsUnloadedRecoveryDuringWithdrawal(t *testing.T) {
+func TestREQRUN028StrataCancelsUnloadedRecoveryDuringWithdrawal(t *testing.T) {
 	manager, live, launches, port, model := startStrataLiveFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -923,5 +936,27 @@ func TestREQRUN027StrataCancelsUnloadedRecoveryDuringWithdrawal(t *testing.T) {
 	}
 	if err := manager.Stop(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestREQOBS015StrataExitClearsUnloadedObservation(t *testing.T) {
+	manager, live, launches, port, model := startStrataLiveFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if err := manager.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	first := waitForStrataLaunch(t, ctx, launches)
+	publishStrataReadyFixture(t, first, port, model)
+	awaitStrata(t, ctx, "first launch not ready", manager.APIReady)
+	failed := *live.Load()
+	failed.empty, failed.loaded = true, false
+	live.Store(&failed)
+	metrics := manager.(*StrataManager).Metrics
+	awaitStrata(t, ctx, "unload not observed", func() bool { return metrics().StrataRecovery == "unloaded" })
+	first.proc.exitNow(errors.New("unexpected Control exit"))
+	awaitStrata(t, ctx, "Control exit not observed", func() bool { return manager.State() == "failed" })
+	if got := metrics(); got.StrataRecovery != "" || got.APIReady || got.LastError == "" {
+		t.Errorf("Control exit still reports live recovery evidence: %+v", got)
 	}
 }

@@ -132,7 +132,9 @@ export const CLIENT_DRAWERS = `\
     if (nodeStages.length) bodyEl.appendChild(drawerField('stage-ownership', 'Stage ownership', nodeStages.map((stage) => stageDetailText(stage, allStatusNodes(), true)).join('; '), nodeStages.map((stage) => stageDataValue(stage, allStatusNodes())).join('|')));
     else if (metrics.splitEnabled || metrics.stageCount) bodyEl.appendChild(drawerField('stages', 'Stages', reportedText(metrics.stageCount), metrics.stageCount == null ? '' : String(metrics.stageCount)));
     const apiState = readinessText(metrics.apiReady);
-    if (isDirectRuntime && typeof metrics.consoleReady !== 'boolean') {
+    if (isStrata) {
+      bodyEl.appendChild(drawerField('reachability', 'Inference readiness', metrics.apiReady === false ? 'not ready' : apiState));
+    } else if (isDirectRuntime && typeof metrics.consoleReady !== 'boolean') {
       bodyEl.appendChild(drawerField('reachability', 'Runtime API', apiState, 'api:' + apiState));
     } else {
       const consoleState = readinessText(metrics.consoleReady);
