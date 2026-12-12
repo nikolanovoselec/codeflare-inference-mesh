@@ -999,7 +999,7 @@ POST /admin/agent-version
 | Status | Outcome | Body |
 | --- | --- | --- |
 | `200` | The validated version becomes the fleet’s desired version and records an `agent_version_selected` audit event. A subsequent successful heartbeat includes `desiredAgentVersion`. | `{ "ok": true, "desired": string }` |
-| `400` | `version` is missing, or the tag is still absent from the release-tag list after refresh. | `{ "error": "invalid_version" }` or `{ "error": "unknown_version", "version": string }` |
+| `400` | The version is missing or is neither the deployed installer tag nor present in the release list after refresh. | `{ "error": "invalid_version" }` or `{ "error": "unknown_version", "version": string }` |
 | `401` | Admin credential is missing or invalid. | `{ "error": "unauthorized" }` |
 
 **Implements:** [REQ-ADM-008](../../sdd/spec/setup-admin.md)

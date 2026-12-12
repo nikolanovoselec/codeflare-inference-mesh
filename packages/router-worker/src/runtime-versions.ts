@@ -220,7 +220,9 @@ async function currentTags(kind: SelectableRuntime, store: Store, fetcher: typeo
   const repository = repositoryFor(kind, overrides)
   const cachedRaw = await store.getConfig<RuntimeVersionsCache>(source.cacheKey)
   const cached = cacheMatchesRepository(cachedRaw, repository, source.repository) ? cachedRaw : undefined
-  const fresh = isCacheFresh(cached, now) ? cached : await refreshCache(kind, store, fetcher, now, repository)
+  // Strata may be checked after other releases were fetched in the same write.
+  const checkedAt = kind === 'strata' ? Date.now() : now
+  const fresh = isCacheFresh(cached, checkedAt) ? cached : await refreshCache(kind, store, fetcher, checkedAt, repository)
   // Expired Strata data can populate the picker but cannot authorize a rollout.
   const current = fresh ?? (kind === 'strata' ? undefined : cached)
   return current?.tags ?? [source.defaultVersion]

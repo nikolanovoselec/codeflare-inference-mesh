@@ -58,7 +58,7 @@ function jsonWrite(path: string, method: 'POST' | 'PUT', token: string, body: un
 describe('Strata release bundle parity', () => {
   afterEach(() => { vi.restoreAllMocks() })
 
-  async function warmReleaseCache(path: string, method: 'POST' | 'PUT', unavailable: (url: URL) => boolean) {
+  async function warmReleaseCache(path: string, method: 'POST' | 'PUT', unavailable: (url: URL) => boolean, status = 503) {
     const fetchedAt = Date.UTC(2026, 11, 6)
     let now = fetchedAt
     vi.spyOn(Date, 'now').mockImplementation(() => now)
@@ -67,7 +67,7 @@ describe('Strata release bundle parity', () => {
       now: () => now,
       releasesFetcher: async (input, init) => {
         const url = new URL(input instanceof Request ? input.url : input)
-        if (now !== fetchedAt && unavailable(url)) return new Response(null, { status: 503 })
+        if (now !== fetchedAt && unavailable(url)) return new Response(null, { status })
         return healthy(input, init)
       }
     })
@@ -121,6 +121,51 @@ describe('Strata release bundle parity', () => {
       llamacpp: { desired: 'b9912' },
       strata: { tags: [baseline, published], desired: baseline, stale: true, fetchedAt }
     })
+    expect((await store.listAudit(20)).filter(({ type }) => type === 'runtime_versions_selected')).toEqual([])
+  })
+
+  it.each(versionRoutes)('REQ-ADM-033 REQ-API-010 rejects a Strata cache that expires during mixed validation at $path', async ({ path, method }) => {
+    const fetchedAt = Date.UTC(2026, 11, 6)
+    let now = fetchedAt
+    let writing = false
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const healthy = strataReleaseFetcher()
+    const { router, store } = routerFixture({
+      now: () => now,
+      releasesFetcher: async (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : input)
+        if (url.pathname === '/repos/ggml-org/llama.cpp/releases') {
+          if (!writing) return new Response(null, { status: 503 })
+          now += 2_000
+        }
+        if (writing && url.pathname === `/repos/${publisher}/releases`) return new Response(null, { status: 503 })
+        return healthy(input, init)
+      }
+    })
+    const token = method === 'POST' ? 'admin-secret' : (await mintKey(router)).token
+    const list = async () => {
+      const response = await router(new Request(`https://router.test${path}`, { headers: bearer(token) }))
+      expect(response.status).toBe(200)
+      return await response.json()
+    }
+    expect(await list()).toMatchObject({ strata: { tags: [baseline, published], stale: false, fetchedAt } })
+    now += 10 * 60 * 1000 - 1_000
+    writing = true
+    const rejected = await router(jsonWrite(path, method, token, { llamacpp: 'b9900', strata: published }))
+    expect.soft(rejected.status).toBe(400)
+    expect.soft(await rejected.json()).toMatchObject({ error: 'unknown_strata_version', version: published })
+    expect.soft(await list()).toMatchObject({ llamacpp: { desired: 'b9912' }, strata: { desired: baseline, stale: true, fetchedAt } })
+    expect((await store.listAudit(20)).filter(({ type }) => type === 'runtime_versions_selected')).toEqual([])
+  })
+
+  it('REQ-ADM-033 removes a previously verified alternate when the refreshed feed is definitively missing', async () => {
+    const { list, write, store } = await warmReleaseCache('/admin/runtime-versions', 'POST', (url) =>
+      url.href === `https://github.com/${publisher}/releases/download/${published}/${feedName}`, 404)
+
+    expect(await list()).toMatchObject({ strata: { tags: [baseline], desired: baseline, stale: false } })
+    const rejected = await write({ strata: published })
+    expect(rejected.status).toBe(400)
+    expect(await rejected.json()).toMatchObject({ error: 'unknown_strata_version', version: published })
     expect((await store.listAudit(20)).filter(({ type }) => type === 'runtime_versions_selected')).toEqual([])
   })
 

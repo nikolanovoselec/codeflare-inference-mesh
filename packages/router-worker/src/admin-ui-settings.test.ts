@@ -157,6 +157,41 @@ describe('settings, API keys and version control contracts', () => {
     expect(JSON.parse(String(saved?.init?.body))).not.toHaveProperty('strata')
   })
 
+  it('REQ-ADM-033 keeps stale Strata alternatives visible without applying them', async () => {
+    const baseline = 'v0.2.29'
+    const desired = 'v0.2.28'
+    const alternate = 'v0.2.27'
+    const harness = await dashboardHarness({ respond: (path, init) => {
+      if (path !== '/admin/runtime-versions') return undefined
+      if (init?.method === 'POST') {
+        const body = JSON.parse(String(init.body))
+        return body.strata === undefined || body.strata === baseline
+          ? Response.json({ ok: true }) : Response.json({ error: 'unknown_strata_version' }, { status: 400 })
+      }
+      return Response.json({
+        llamacpp: { tags: ['b9912', 'b9900'], desired: 'b9912', stale: false },
+        strata: { tags: [baseline, desired, alternate], desired, stale: true }
+      })
+    } })
+    const select = harness.byId(ADMIN_UI_RUNTIME_VERSION.strataSelectId)
+    const selected = select.children.find((option) => option.value === select.value)
+    expect.soft(selected?.textContent).toContain(desired)
+    expect.soft(selected?.disabled).toBe(true)
+    expect.soft(select.children.find((option) => option.textContent.includes(alternate))?.disabled).toBe(true)
+    expect.soft(select.children.find((option) => option.value === baseline)?.disabled).toBe(false)
+    expect.soft(select.disabled).toBe(false)
+
+    harness.byId(ADMIN_UI_RUNTIME_VERSION.llamacppSelectId).value = 'b9900'
+    await harness.clickAction('runtime-versions-set', { out: 'runtime-version-output' })
+    expect.soft(harness.byId('runtime-version-output').textContent).toBe('Runtime versions saved.')
+    select.value = baseline
+    await harness.clickAction('runtime-versions-set', { out: 'runtime-version-output' })
+    const writes = harness.fetchCalls.filter((entry) => entry.path === '/admin/runtime-versions' && entry.init?.method === 'POST')
+    expect(writes.map((entry) => JSON.parse(String(entry.init?.body)))).toEqual([
+      { llamacpp: 'b9900' }, { llamacpp: 'b9900', strata: baseline }
+    ])
+  })
+
   it('REQ-ADM-033 shows off-page desired legacy versions and applies Strata without submitting them', async () => {
     const harness = await dashboardHarness({ respond: (path, init) => {
       if (path !== '/admin/runtime-versions') return undefined

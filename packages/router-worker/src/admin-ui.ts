@@ -21,6 +21,7 @@ import { ADMIN_UI_CLIENT_SCRIPT } from './admin-ui-client'
 import { adminUiCss } from './admin-ui-css'
 import { dashboardView, setupWizardView } from './admin-ui-views'
 import { STRATA_EDITOR_FIELDS, STRATA_MIN_CONTEXT_WINDOW } from './strata-profile'
+import { DEFAULT_STRATA_VERSION } from './strata-releases'
 import { SETUP_TOKEN_PLACEHOLDER } from './installers'
 import type { AdminUiStateView } from './admin-ui-contract'
 
@@ -70,7 +71,7 @@ export function adminUiHtml(workerOrigin: string, state: AdminUiState): string {
     setupLockedFeedback: ADMIN_UI_SETUP_LOCKED_FEEDBACK,
     meshHealth: ADMIN_UI_MESH_HEALTH,
     agentVersion: ADMIN_UI_AGENT_VERSION,
-    runtimeVersion: ADMIN_UI_RUNTIME_VERSION,
+    runtimeVersion: { ...ADMIN_UI_RUNTIME_VERSION, strataBaseline: DEFAULT_STRATA_VERSION },
     profileActivation: ADMIN_UI_PROFILE_ACTIVATION,
     topology: ADMIN_UI_TOPOLOGY,
     drawer: ADMIN_UI_DRAWER,

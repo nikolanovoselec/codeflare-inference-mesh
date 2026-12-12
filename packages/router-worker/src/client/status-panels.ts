@@ -306,15 +306,18 @@ export const CLIENT_STATUS_PANELS = `\
       select.setAttribute('data-runtime-version-select', kind);
       select.setAttribute(config.runtimeVersion.staleAttribute, info.stale ? 'true' : 'false');
       const tags = info.tags || [];
+      const canApply = (tag) => kind !== 'strata' || !info.stale || tag === config.runtimeVersion.strataBaseline;
+      const unavailable = info.desired && (!tags.includes(info.desired) || !canApply(info.desired));
       tags.forEach((tag) => {
+        if (unavailable && tag === info.desired) return;
         const option = document.createElement('option');
         option.value = tag;
+        option.disabled = !canApply(tag);
         option.setAttribute('data-runtime-version-option', kind + ':' + tag);
         if (info.desired === tag) { option.selected = true; option.setAttribute('data-desired', 'true'); }
-        option.textContent = tag;
+        option.textContent = option.disabled ? tag + ' (stale)' : tag;
         select.appendChild(option);
       });
-      const unavailable = info.desired && !tags.includes(info.desired);
       if (unavailable) {
         const option = document.createElement('option');
         option.value = '';
@@ -323,8 +326,9 @@ export const CLIENT_STATUS_PANELS = `\
         option.textContent = info.desired + ' (unavailable)';
         select.appendChild(option);
       }
-      select.disabled = tags.length === 0;
-      select.value = unavailable ? '' : (info.desired || (tags[0] || ''));
+      const firstAvailable = tags.find(canApply);
+      select.disabled = !firstAvailable;
+      select.value = unavailable ? '' : (info.desired || firstAvailable || '');
       return true;
     };
     // The mesh-llm source selector: two options (official upstream, configured fork)
