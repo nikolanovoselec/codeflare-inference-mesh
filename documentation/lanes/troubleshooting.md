@@ -239,7 +239,7 @@ srv  llama_server: exiting due to model loading error
 
 **Cause:** Either the downloaded archive fails its `checksums.txt` check before extraction, or the binary bytes written to staging do not match the digest computed from the extracted binary.
 
-**Fix:** Check the agent log to identify which step failed. For an archive mismatch, verify the platform archive against `checksums.txt` from the same release tag. The agent leaves the running version in place on either failure. ([REQ-NODE-005](../../sdd/spec/node-agent.md#req-node-005-agent-update-staging))
+**Fix:** Check the node’s reported `metrics.lastError` when no runtime error takes precedence. `checksum mismatch for <archive>` identifies archive verification; check the platform archive against `checksums.txt` from the same release tag. `stage update: checksum mismatch` identifies the write to staging. Either failure leaves the running version in place. The agent retries on a heartbeat after one hour for the same desired version, or sooner if the desired version changes. ([REQ-NODE-005](../../sdd/spec/node-agent.md#req-node-005-agent-update-staging), [REQ-NODE-009](../../sdd/spec/node-agent.md))
 
 ## Source anchors and specification backlinks
 
