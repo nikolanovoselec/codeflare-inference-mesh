@@ -25,7 +25,8 @@ export function makeMesh(capture: { request?: Request } = {}): Fetcher {
 }
 
 export function routerFixture(overrides: Partial<Parameters<typeof createRouter>[0]> = {}) {
-  const store = overrides.store ?? new MemoryStore()
+  const now = overrides.now ?? (() => 1_700_000_000_000)
+  const store = overrides.store ?? new MemoryStore(now)
   const scheduler = overrides.scheduler ?? new StoreScheduler(store)
   const mesh = overrides.mesh ?? makeMesh()
   return {
@@ -34,7 +35,7 @@ export function routerFixture(overrides: Partial<Parameters<typeof createRouter>
       store,
       scheduler,
       mesh,
-      now: overrides.now ?? (() => 1_700_000_000_000),
+      now,
       requestId: overrides.requestId ?? (() => 'request-a'),
       env: {
         ROUTER_PROVIDER_TOKEN: 'provider-secret',
@@ -47,6 +48,7 @@ export function routerFixture(overrides: Partial<Parameters<typeof createRouter>
       },
       ...(overrides.cloudflareClient !== undefined ? { cloudflareClient: overrides.cloudflareClient } : {}),
       ...(overrides.releasesFetcher !== undefined ? { releasesFetcher: overrides.releasesFetcher } : {}),
+      ...(overrides.strataHubFetcher !== undefined ? { strataHubFetcher: overrides.strataHubFetcher } : {}),
       ...(overrides.accessClient !== undefined ? { accessClient: overrides.accessClient } : {}),
       ...(overrides.jwksFetcher !== undefined ? { jwksFetcher: overrides.jwksFetcher } : {}),
       ...(overrides.identityFetcher !== undefined ? { identityFetcher: overrides.identityFetcher } : {}),

@@ -258,6 +258,7 @@ main{width:min(1120px,100%);max-width:100%;overflow:hidden;margin:0 auto;padding
 .model-sources[data-model-sources="single"] .command-row[data-command-row="model-source-layers"],.model-sources[data-model-sources="single"] .command-row[data-command-row="model-source-split-guide"],.model-sources[data-model-sources="single"] .command-row[data-command-row="model-source-vllm"],.model-sources[data-model-sources="single"] [data-source-format="vllm"]{display:none}
 .model-sources[data-model-sources="split"] .command-row[data-command-row="model-source-gguf"],.model-sources[data-model-sources="split"] .command-row[data-command-row="model-source-vllm"],.model-sources[data-model-sources="split"] [data-source-format="vllm"]{display:none}
 .model-sources[data-model-sources="vllm"] .command-row[data-command-row="model-source-gguf"],.model-sources[data-model-sources="vllm"] .command-row[data-command-row="model-source-layers"],.model-sources[data-model-sources="vllm"] .command-row[data-command-row="model-source-split-guide"],.model-sources[data-model-sources="vllm"] [data-source-format="gguf"]{display:none}
+.model-sources:not([data-model-sources="strata"]) [data-source-format="strata"],.model-sources[data-model-sources="strata"] :is(.command-row,[data-source-format="gguf"],[data-source-format="vllm"]){display:none}
 .command-copy{display:grid;gap:.35rem;min-width:0}
 .command-copy strong{color:var(--text);font-weight:800;letter-spacing:-.02em}
 .command-copy span{color:var(--muted);font-size:var(--fs-sm)}

@@ -2,7 +2,8 @@ import { bearerToken, verifyPlainOrHashed, verifyToken } from './auth'
 import { InvalidJsonBodyError } from './errors'
 import { decryptJson, encryptJson, importMeshStateKey, type EncryptedEnvelope } from './mesh-crypto'
 import { nodeMeshId, profileMeshId } from './profiles'
-import type { HeartbeatRequest, MeshBootstrap, ModelProfile, NodeRecord, RouterEnv, SplitReadinessReport, StageAssignment, Store } from './types'
+import { membershipGeneration } from './types'
+import type { AuditEvent, DepartedMembership, HeartbeatRequest, LegacyNodeCredential, MeshBootstrap, MeshBootstrapFence, MeshStateReporter, ModelProfile, NodeRecord, RouterEnv, SplitReadinessReport, StageAssignment, Store } from './types'
 
 export type MeshStateEnv = Pick<Partial<RouterEnv>, 'REGISTRY' | 'MESH_STATE_KEY' | 'ADMIN_TOKEN'>
 
@@ -17,6 +18,7 @@ export interface MeshTokenEntry {
   readonly nodeId: string
   readonly token: string
   readonly updatedAt: number
+  readonly generation?: string
 }
 
 export interface MeshStateRecord {
@@ -24,6 +26,7 @@ export interface MeshStateRecord {
   readonly meshId: string | null
   readonly seedNodeId: string | null
   readonly seedElectedAt: number | null
+  readonly seedGeneration?: string
   readonly tokens: readonly MeshTokenEntry[]
 }
 
@@ -56,46 +59,34 @@ export async function handleMeshRotate(request: Request, store: Store, env: Mesh
   if (!key) return meshJson({ error: MESH_STATE_KEY_MISSING }, 500)
   const profile = (await store.listProfiles()).find((item) => item.id === profileId)
   if (!profile) return meshJson({ error: 'unknown_profile' }, 404)
-  const stored = (await loadMeshState(store, key, profileId)) ?? emptyMeshState(0)
-  const next = emptyMeshState(stored.rotation + 1)
-  await saveMeshState(store, key, profileId, next)
+  let snapshot = await loadMeshStateSnapshot(store, key, profileId)
+  let next = emptyMeshState(snapshot.stored.rotation + 1)
+  while (!await saveMeshStateIfCurrent(store, key, profileId, next, snapshot.envelope)) {
+    snapshot = await loadMeshStateSnapshot(store, key, profileId)
+    next = emptyMeshState(snapshot.stored.rotation + 1)
+  }
   await appendMeshAudit(store, 'mesh_token_rotated', preauthorizedActor ?? 'admin', profileId, now, {
     profileId,
     rotation: next.rotation,
-    ...(stored.meshId !== null ? { meshId: stored.meshId } : {})
+    ...(snapshot.stored.meshId !== null ? { meshId: snapshot.stored.meshId } : {})
   })
   return meshJson({ ok: true, profileId, rotation: next.rotation }, 200)
 }
 
-export async function applyHeartbeatMeshState(store: Store, env: MeshStateEnv, node: NodeRecord, heartbeat: HeartbeatRequest, now: number): Promise<void> {
+/** Returns false when the report lost the publication comparison. */
+export async function applyHeartbeatMeshState(store: Store, env: MeshStateEnv, node: NodeRecord, heartbeat: HeartbeatRequest, now: number, legacyCredential?: LegacyNodeCredential): Promise<boolean> {
   const key = await meshKeyFor(env)
-  if (!key || node.status === 'revoked') return
+  if (!key || node.status === 'revoked' || node.deactivated === true) return true
   const profile = selectedMeshProfile(await store.listProfiles(), node, heartbeat.activeProfileIds)
-  if (!profile) return
-  const stored = (await loadMeshState(store, key, profile.id)) ?? emptyMeshState(0)
-  const pruned = stored.tokens.length > 0
-    ? pruneDeadTokens(stored, await store.listNodes(now), now)
-    : { state: stored, removed: [] as readonly MeshTokenEntry[] }
+  if (!profile) return true
+  const { stored, envelope } = await loadMeshStateSnapshot(store, key, profile.id)
+  const pruned = await pruneMeshMembers(store, stored, profile, now, true)
   const swept = sweepMeshState(pruned.state, now)
-  const reported = heartbeat.meshToken !== undefined ? upsertToken(swept, node.id, heartbeat.meshToken, now) : swept
+  const reported = heartbeat.meshToken !== undefined ? upsertToken(swept, node, heartbeat.meshToken, now) : swept
   const next = captureMeshId(reported, node.id, heartbeat.meshId)
-  if (next === stored) return
-  await saveMeshState(store, key, profile.id, next)
-  for (const entry of pruned.removed) {
-    await appendMeshAudit(store, 'mesh_token_removed', 'system', entry.nodeId, now, {
-      profileId: profile.id,
-      nodeId: entry.nodeId,
-      rotation: next.rotation,
-      ...(stored.meshId !== null ? { meshId: stored.meshId } : {})
-    })
-  }
-  if (swept !== pruned.state) {
-    await appendMeshAudit(store, 'mesh_state_cleared', 'system', profile.id, now, {
-      profileId: profile.id,
-      rotation: next.rotation,
-      ...clearedDetail(pruned.state)
-    })
-  }
+  if (next === stored) return true
+  if (!await saveMeshStateIfCurrent(store, key, profile.id, next, envelope, { ...node, meshId: nodeMeshId(node), ...(legacyCredential && { legacyCredential }) })) return false
+  for (const event of meshPruneAudits(profile.id, now, stored, pruned, swept)) await store.appendAudit(event)
   if (next !== swept) {
     await appendMeshAudit(store, 'mesh_state_stored', 'system', profile.id, now, {
       profileId: profile.id,
@@ -104,23 +95,36 @@ export async function applyHeartbeatMeshState(store: Store, env: MeshStateEnv, n
       ...(next.meshId !== null ? { meshId: next.meshId } : {})
     })
   }
+  return true
 }
 
-export async function meshBootstrapFor(store: Store, env: MeshStateEnv, node: NodeRecord, profile: ModelProfile, now: number): Promise<MeshBootstrap | undefined> {
+export interface MeshBootstrapCandidate extends MeshBootstrapFence {
+  readonly bootstrap: MeshBootstrap
+}
+
+export async function meshBootstrapFor(store: Store, env: MeshStateEnv, node: NodeRecord, profile: ModelProfile, now: number, legacyCredential?: LegacyNodeCredential): Promise<MeshBootstrapCandidate | undefined> {
   const key = await meshKeyFor(env)
   if (!key) return undefined
-  if (node.status !== 'online' || node.runtime !== 'meshllm' || !profile.active || !node.activeProfileIds.includes(profile.id)) return undefined
-  const state = sweepMeshState((await loadMeshState(store, key, profile.id)) ?? emptyMeshState(0), now)
-  // Re-elect when this node has no seed and no OTHER node's token to join. A leftover
-  // self-token (a seed that expired into a token island) must not block election, or the
-  // node is handed its own token as a phantom join forever. REQ-RUN-008.
-  const joinable = state.tokens.filter((entry) => entry.nodeId !== node.id)
-  if (joinable.length === 0 && state.seedNodeId === null && isSeedEligible(node, profile, now)) {
-    await runElection(store, env, profile.id, node.id, now)
-    const elected = sweepMeshState((await loadMeshState(store, key, profile.id)) ?? emptyMeshState(state.rotation), now)
-    return bootstrapFromState(elected, node.id)
+  if (node.status !== 'online' || node.deactivated === true || node.runtime !== 'meshllm' || !profile.active || !node.activeProfileIds.includes(profile.id)) return undefined
+  let snapshot = await bootstrapState(store, key, profile, now)
+  // A leftover self-token must not block election or become the node's join target.
+  if (snapshot.state.tokens.every((entry) => entry.nodeId === node.id) && snapshot.state.seedNodeId === null && isSeedEligible(node, profile, now)) {
+    await runElection(store, env, profile.id, node, now, legacyCredential)
+    snapshot = await bootstrapState(store, key, profile, now)
   }
-  return bootstrapFromState(state, node.id)
+  const { state, envelope } = snapshot
+  const bootstrap = bootstrapFromState(state, node.id)
+  const members: MeshBootstrapFence['members'][number][] = bootstrap.action === 'join' ? state.tokens
+    .filter((entry) => entry.nodeId !== node.id)
+    .map(({ nodeId, generation }) => ({ nodeId, generation })) : []
+  // A seed can account for the selected mesh ID or for a create/wait decision.
+  if (state.seedNodeId !== null) members.push({ nodeId: state.seedNodeId, generation: state.seedGeneration })
+  return { bootstrap, profile, envelope, members }
+}
+
+async function bootstrapState(store: Store, key: CryptoKey, profile: ModelProfile, now: number) {
+  const { stored, envelope } = await loadMeshStateSnapshot(store, key, profile.id)
+  return { state: sweepMeshState((await pruneMeshMembers(store, stored, profile, now)).state, now), envelope }
 }
 
 export async function meshHealth(store: Store, env: MeshStateEnv, profiles: readonly ModelProfile[], nodes: readonly NodeRecord[], now: number): Promise<readonly MeshHealthEntry[]> {
@@ -138,66 +142,73 @@ export async function meshHealth(store: Store, env: MeshStateEnv, profiles: read
   return entries
 }
 
-export async function removeNodeMeshTokens(store: Store, env: MeshStateEnv, nodeId: string, now: number): Promise<void> {
+/** Returns false when no key is available to attempt the exact cleanup. */
+export async function removeNodeMeshTokens(store: Store, env: MeshStateEnv, nodeId: string, now: number, departed: DepartedMembership): Promise<boolean> {
   const key = await meshKeyFor(env)
-  if (!key) return
+  if (!key) return false
   for (const profile of await store.listProfiles()) {
-    if (profile.runtime !== 'meshllm') continue
-    const stored = await loadMeshState(store, key, profile.id)
-    if (!stored) continue
-    const removed = removeNodeFromState(stored, nodeId)
-    if (removed === stored) continue
-    const next = sweepMeshState(removed, now)
-    await saveMeshState(store, key, profile.id, next)
-    if (removed.tokens.length !== stored.tokens.length) {
-      await appendMeshAudit(store, 'mesh_token_removed', 'admin', nodeId, now, {
-        profileId: profile.id,
-        nodeId,
-        rotation: next.rotation,
-        ...(stored.meshId !== null ? { meshId: stored.meshId } : {})
-      })
-    }
-    if (next !== removed || stored.seedNodeId === nodeId) {
-      await appendMeshAudit(store, 'mesh_state_cleared', 'admin', profile.id, now, {
-        profileId: profile.id,
-        rotation: next.rotation,
-        ...clearedDetail(stored)
-      })
+    if (profile.runtime !== 'meshllm' || (departed.meshId !== undefined && profileMeshId(profile) !== departed.meshId)) continue
+    for (;;) {
+      const { stored, envelope } = await loadMeshStateSnapshot(store, key, profile.id)
+      const removed = removeNodeFromState(stored, nodeId, departed.generation)
+      if (removed === stored) break
+      const next = normalizeEmptyMeshState(removed)
+      if (!await saveMeshStateIfCurrent(store, key, profile.id, next, envelope)) continue
+      if (removed.tokens.length !== stored.tokens.length) {
+        await appendMeshAudit(store, 'mesh_token_removed', 'admin', nodeId, now, {
+          profileId: profile.id,
+          nodeId,
+          rotation: next.rotation,
+          ...(stored.meshId !== null ? { meshId: stored.meshId } : {})
+        })
+      }
+      // Losing the seed is not a reset while peer invites survive.
+      if (next.tokens.length === 0 && (next !== removed || stored.seedNodeId !== removed.seedNodeId)) {
+        await appendMeshAudit(store, 'mesh_state_cleared', 'admin', profile.id, now, {
+          profileId: profile.id,
+          rotation: next.rotation,
+          ...clearedDetail(stored)
+        })
+      }
+      break
     }
   }
+  return true
 }
 
-export async function electSeedIfAbsent(store: Store, env: MeshStateEnv, profileId: string, nodeId: string, now: number): Promise<{ seedNodeId: string | null; rotation: number }> {
+export async function electSeedIfAbsent(store: Store, env: MeshStateEnv, profileId: string, nodeId: string, now: number, expectedGeneration?: string | null, legacyCredential?: LegacyNodeCredential): Promise<{ seedNodeId: string | null; rotation: number }> {
   const key = await meshKeyFor(env)
   if (!key) return { seedNodeId: null, rotation: 0 }
-  const stored = (await loadMeshState(store, key, profileId)) ?? emptyMeshState(0)
-  const swept = sweepMeshState(stored, now)
+  const { stored, envelope } = await loadMeshStateSnapshot(store, key, profileId)
+  const profile = (await store.listProfiles()).find((item) => item.id === profileId)
+  if (!profile) return { seedNodeId: null, rotation: stored.rotation }
+  const pruned = await pruneMeshMembers(store, stored, profile, now)
+  const swept = sweepMeshState(pruned.state, now)
   // A leftover token that belongs to this node is a stale self-island, not a joinable
   // peer, so it must not block election. Only a live seed or another node's token defers
   // election here. REQ-RUN-008.
   const joinable = swept.tokens.filter((entry) => entry.nodeId !== nodeId)
   if (swept.seedNodeId !== null || joinable.length > 0) {
-    await persistSweep(store, key, profileId, stored, swept, now)
+    await persistSweep(store, key, profileId, stored, pruned, swept, now, envelope)
     return { seedNodeId: swept.seedNodeId, rotation: swept.rotation }
   }
   const node = await store.getNode(nodeId)
-  const profile = (await store.listProfiles()).find((item) => item.id === profileId)
-  if (!node || !profile || !isSeedEligible(node, profile, now)) {
-    await persistSweep(store, key, profileId, stored, swept, now)
+  if (!node || !isSeedEligible(node, profile, now) ||
+    (expectedGeneration !== undefined && (node[membershipGeneration] ?? null) !== expectedGeneration)) {
+    await persistSweep(store, key, profileId, stored, pruned, swept, now, envelope)
     return { seedNodeId: null, rotation: swept.rotation }
   }
   // Elect this node as seed. Its own leftover token stays: a seed is never handed its own
   // token as a join, so it creates its mesh and re-reports a fresh token and mesh id that
   // overwrite any stale ones. Clearing the token here would drop a token a healthy node just
   // reported in the same heartbeat, before it is recorded as seed. REQ-RUN-008.
-  const next: MeshStateRecord = { ...swept, seedNodeId: nodeId, seedElectedAt: now }
-  await saveMeshState(store, key, profileId, next)
-  if (swept !== stored) {
-    await appendMeshAudit(store, 'mesh_state_cleared', 'system', profileId, now, {
-      profileId,
-      rotation: swept.rotation,
-      ...clearedDetail(stored)
-    })
+  const generation = node[membershipGeneration]
+  const next: MeshStateRecord = { ...swept, seedNodeId: nodeId, seedElectedAt: now,
+    ...(generation !== undefined ? { seedGeneration: generation } : {}) }
+  const reporter = { ...node, meshId: nodeMeshId(node), ...(legacyCredential && { legacyCredential }) }
+  if (!await saveMeshStateIfCurrent(store, key, profileId, next, envelope, reporter, meshPruneAudits(profileId, now, stored, pruned, swept))) {
+    const current = sweepMeshState((await loadMeshState(store, key, profileId)) ?? emptyMeshState(0), now)
+    return { seedNodeId: current.seedNodeId, rotation: current.rotation }
   }
   await appendMeshAudit(store, 'mesh_state_stored', 'system', profileId, now, {
     profileId,
@@ -245,15 +256,20 @@ function sweepMeshState(state: MeshStateRecord, now: number): MeshStateRecord {
   // survives for the router to replay as a phantom join; the next eligible heartbeat
   // re-elects. Rotation is preserved so the mesh name keeps advancing. REQ-RUN-008.
   if (seedExpired(state, now)) return emptyMeshState(state.rotation)
+  return normalizeEmptyMeshState(state)
+}
+
+function normalizeEmptyMeshState(state: MeshStateRecord): MeshStateRecord {
   if (state.tokens.length === 0 && state.seedNodeId === null && state.meshId !== null) return emptyMeshState(state.rotation)
   return state
 }
 
-function upsertToken(state: MeshStateRecord, nodeId: string, token: string, now: number): MeshStateRecord {
-  const existing = state.tokens.find((entry) => entry.nodeId === nodeId)
-  if (existing?.token === token) return state
-  const others = state.tokens.filter((entry) => entry.nodeId !== nodeId)
-  return { ...state, tokens: [...others, { nodeId, token, updatedAt: now }] }
+function upsertToken(state: MeshStateRecord, node: NodeRecord, token: string, now: number): MeshStateRecord {
+  const generation = node[membershipGeneration]
+  const existing = state.tokens.find((entry) => entry.nodeId === node.id)
+  if (existing?.token === token && existing.generation === generation) return state
+  const others = state.tokens.filter((entry) => entry.nodeId !== node.id)
+  return { ...state, tokens: [...others, { nodeId: node.id, token, updatedAt: now, ...(generation !== undefined ? { generation } : {}) }] }
 }
 
 function captureMeshId(state: MeshStateRecord, reporterNodeId: string, meshId: string | undefined): MeshStateRecord {
@@ -262,27 +278,39 @@ function captureMeshId(state: MeshStateRecord, reporterNodeId: string, meshId: s
   return { ...state, meshId }
 }
 
-function pruneDeadTokens(state: MeshStateRecord, nodes: readonly NodeRecord[], now: number): { state: MeshStateRecord; removed: readonly MeshTokenEntry[] } {
-  const nodesById = new Map(nodes.map((node) => [node.id, node]))
-  const removed = state.tokens.filter((entry) => !tokenNodeAlive(nodesById.get(entry.nodeId), now))
-  if (removed.length === 0) return { state, removed }
-  const kept = state.tokens.filter((entry) => tokenNodeAlive(nodesById.get(entry.nodeId), now))
-  return { state: { ...state, tokens: kept }, removed }
+// A committed withdrawal takes effect even while its encrypted-state cleanup is
+// still pending. Missing generation marks both the legacy row and its legacy entries.
+async function pruneMeshMembers(store: Store, state: MeshStateRecord, profile: ModelProfile, now: number, expireOfflineTokens = false): Promise<{ state: MeshStateRecord; removed: readonly MeshTokenEntry[] }> {
+  if (state.tokens.length === 0 && state.seedNodeId === null) return { state, removed: [] }
+  const nodes = new Map((await store.listNodes(now)).map((node) => [node.id, node]))
+  const meshId = profileMeshId(profile)
+  const current = (node: NodeRecord | undefined, generation: string | undefined): node is NodeRecord => node !== undefined &&
+    node.deactivated !== true && nodeMeshId(node) === meshId && node[membershipGeneration] === generation
+  const removed: MeshTokenEntry[] = []
+  const tokens = state.tokens.filter((entry) => {
+    const node = nodes.get(entry.nodeId)
+    if (current(node, entry.generation) && (!expireOfflineTokens || now - node.lastSeenAt <= TOKEN_OFFLINE_TTL_MS)) return true
+    removed.push(entry)
+    return false
+  })
+  const withoutSeed = state.seedNodeId !== null && !current(nodes.get(state.seedNodeId), state.seedGeneration) ? clearSeed(state) : state
+  return { state: removed.length > 0 ? { ...withoutSeed, tokens } : withoutSeed, removed }
 }
 
-function tokenNodeAlive(node: NodeRecord | undefined, now: number): boolean {
-  return node !== undefined && node.status !== 'revoked' && now - node.lastSeenAt <= TOKEN_OFFLINE_TTL_MS
+function clearSeed(state: MeshStateRecord): MeshStateRecord {
+  const { seedGeneration: _generation, ...rest } = state
+  return { ...rest, seedNodeId: null, seedElectedAt: null }
 }
 
-function removeNodeFromState(state: MeshStateRecord, nodeId: string): MeshStateRecord {
-  const tokens = state.tokens.filter((entry) => entry.nodeId !== nodeId)
-  const wasSeed = state.seedNodeId === nodeId
-  if (tokens.length === state.tokens.length && !wasSeed) return state
-  return { ...state, tokens, ...(wasSeed ? { seedNodeId: null, seedElectedAt: null } : {}) }
+function removeNodeFromState(state: MeshStateRecord, nodeId: string, generation: string | undefined): MeshStateRecord {
+  const tokens = state.tokens.filter((entry) => entry.nodeId !== nodeId || entry.generation !== generation)
+  const withoutSeed = state.seedNodeId === nodeId && state.seedGeneration === generation ? clearSeed(state) : state
+  return tokens.length === state.tokens.length ? withoutSeed : { ...withoutSeed, tokens }
 }
 
 function isSeedEligible(node: NodeRecord, profile: ModelProfile, now: number): boolean {
   return node.status === 'online'
+    && node.deactivated !== true
     && now - node.lastSeenAt <= SEED_FRESHNESS_MS
     && node.runtime === 'meshllm'
     && nodeMeshId(node) === profileMeshId(profile)
@@ -414,28 +442,40 @@ function splitReadinessWithDisplayNames(report: SplitReadinessReport, stages: re
   }
 }
 
-async function runElection(store: Store, env: MeshStateEnv, profileId: string, nodeId: string, now: number): Promise<void> {
+async function runElection(store: Store, env: MeshStateEnv, profileId: string, node: NodeRecord, now: number, legacyCredential?: LegacyNodeCredential): Promise<void> {
+  const generation = node[membershipGeneration] ?? null
   const registry: DurableObjectNamespace | undefined = env.REGISTRY
   if (!registry) {
-    await electSeedIfAbsent(store, env, profileId, nodeId, now)
+    await electSeedIfAbsent(store, env, profileId, node.id, now, generation, legacyCredential)
     return
   }
   const stub = registry.get(registry.idFromName('global'))
   await stub.fetch('https://registry/mesh-election', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ profileId, nodeId, now })
+    body: JSON.stringify({ profileId, nodeId: node.id, now, generation, legacyCredential })
   })
 }
 
-async function persistSweep(store: Store, key: CryptoKey, profileId: string, stored: MeshStateRecord, swept: MeshStateRecord, now: number): Promise<void> {
+type MeshPrune = Awaited<ReturnType<typeof pruneMeshMembers>>
+
+async function persistSweep(store: Store, key: CryptoKey, profileId: string, stored: MeshStateRecord, pruned: MeshPrune, swept: MeshStateRecord, now: number, envelope: EncryptedEnvelope | undefined): Promise<void> {
   if (swept === stored) return
-  await saveMeshState(store, key, profileId, swept)
-  await appendMeshAudit(store, 'mesh_state_cleared', 'system', profileId, now, {
-    profileId,
-    rotation: swept.rotation,
-    ...clearedDetail(stored)
-  })
+  await saveMeshStateIfCurrent(store, key, profileId, swept, envelope, undefined, meshPruneAudits(profileId, now, stored, pruned, swept))
+}
+
+function meshPruneAudits(profileId: string, at: number, stored: MeshStateRecord, pruned: MeshPrune, swept: MeshStateRecord): readonly AuditEvent[] {
+  const events: AuditEvent[] = pruned.removed.map((entry) => ({
+    id: crypto.randomUUID(), type: 'mesh_token_removed', actor: 'system', target: entry.nodeId, at,
+    detail: { profileId, nodeId: entry.nodeId, rotation: swept.rotation,
+      ...(stored.meshId !== null ? { meshId: stored.meshId } : {}) }
+  }))
+  // Losing the seed designation doesn't reset a rotation that still has a peer invite.
+  if (swept !== pruned.state || (swept.tokens.length === 0 && stored.seedNodeId !== pruned.state.seedNodeId)) {
+    events.push({ id: crypto.randomUUID(), type: 'mesh_state_cleared', actor: 'system', target: profileId, at,
+      detail: { profileId, rotation: swept.rotation, ...clearedDetail(stored) } })
+  }
+  return events
 }
 
 function clearedDetail(previous: MeshStateRecord): Record<string, unknown> {
@@ -454,8 +494,14 @@ async function loadMeshState(store: Store, key: CryptoKey, profileId: string): P
   return envelope ? await decryptJson<MeshStateRecord>(key, envelope) : undefined
 }
 
-async function saveMeshState(store: Store, key: CryptoKey, profileId: string, state: MeshStateRecord): Promise<void> {
-  await store.putConfig(meshStateConfigKey(profileId), await encryptJson(key, state))
+async function loadMeshStateSnapshot(store: Store, key: CryptoKey, profileId: string) {
+  const envelope = await store.getConfig<EncryptedEnvelope>(meshStateConfigKey(profileId))
+  const stored = envelope ? await decryptJson<MeshStateRecord>(key, envelope) : emptyMeshState(0)
+  return { stored, envelope }
+}
+
+async function saveMeshStateIfCurrent(store: Store, key: CryptoKey, profileId: string, state: MeshStateRecord, envelope: EncryptedEnvelope | undefined, reporter?: MeshStateReporter, pruneAudit?: readonly AuditEvent[]): Promise<boolean> {
+  return store.putMeshStateIfCurrent(profileId, await encryptJson(key, state), envelope, reporter, pruneAudit)
 }
 
 async function meshKeyFor(env: MeshStateEnv): Promise<CryptoKey | undefined> {

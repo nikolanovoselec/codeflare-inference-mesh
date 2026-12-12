@@ -23,6 +23,8 @@ type LlamaCppInput struct {
 	UpstreamModel  string
 	Settings       LlamaCppSettings
 	BinaryPath     string
+	// InstalledVersion is the release confirmed by provisioning this binary.
+	InstalledVersion string
 	// Backend is the verified managed backend family, or unknown for a custom or
 	// host-selected binary whose build cannot be inferred reliably.
 	Backend string
@@ -165,10 +167,15 @@ func (m *LlamaCppManager) Start(ctx context.Context) error {
 		return fmt.Errorf("%w: %s", ErrRuntimeDependencyMissing, m.input.BinaryPath)
 	}
 	args := RenderLlamaCppArgs(m.input)
+	env := llamaCppRuntimeEnvFor(os.Environ(), m.input.BinaryPath, m.input.DataDir)
+	if err := authorizeRuntimeLaunch(ctx); err != nil {
+		m.mu.Unlock()
+		return err
+	}
 	processCtx, cancel := context.WithCancel(context.Background())
 	m.state = "starting"
 	m.lastError = ""
-	proc, err := m.launch(processCtx, m.input.BinaryPath, args, llamaCppRuntimeEnvFor(os.Environ(), m.input.BinaryPath, m.input.DataDir), m.stderrLog)
+	proc, err := m.launch(processCtx, m.input.BinaryPath, args, env, m.stderrLog)
 	if err != nil {
 		cancel()
 		m.state = "failed"
@@ -436,6 +443,7 @@ func (m *LlamaCppManager) Metrics() NodeMetrics {
 		TokensPerSecond:           m.generationRate,
 		PromptTokensPerSecond:     m.promptRate,
 		GenerationTokensPerSecond: m.generationRate,
+		LlamaCppVersion:           m.input.InstalledVersion,
 		LlamaCppBackend:           m.input.Backend,
 		LastError:                 m.lastError,
 		RuntimeDetail:             m.RuntimeErrorDetail(),

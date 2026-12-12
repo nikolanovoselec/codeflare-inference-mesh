@@ -1,15 +1,16 @@
 /**
  * Validation and normalisation for model-profile and node configuration.
  *
- * These resolvers turn untrusted request bodies into profile and node records,
+ * These resolvers turn untrusted request bodies into profile records and node settings,
  * or into an error the caller renders. They return plain results rather than
  * responses, so they carry no HTTP concern and the route handlers stay thin.
  * Lifted out of router.ts, where they were the single largest block.
  */
 import { listMeshes, meshAliasFor } from './meshes'
-import { buildCustomProfile, llamaCppQuantError, parseLlamaCppModelRef, profileMeshId, slugify, STABLE_PUBLIC_MODEL } from './profiles'
+import { buildCustomProfile, llamaCppQuantError, nextProfileBindPort, parseLlamaCppModelRef, profileMeshId, RESERVED_NODE_PORTS, slugify, STABLE_PUBLIC_MODEL } from './profiles'
+import { resolveStrataSettings } from './strata-profile'
 import { RUNTIME_KINDS } from './types'
-import type { LlamaCppProfileSettings, ModelProfile, NodeRecord, RuntimeKind, Store, VllmProfileSettings } from './types'
+import type { LlamaCppProfileSettings, ModelProfile, NodeOperatorPatch, RuntimeKind, Store, StrataProfileSettings, VllmProfileSettings } from './types'
 
 /** The slice of the router's dependencies these resolvers use. RouterDeps satisfies it. */
 export interface ProfileConfigDeps {
@@ -206,26 +207,16 @@ function normalizeNodeDisplayName(value: unknown): string | undefined | typeof I
   return trimmed.length > 0 && trimmed.length <= 80 ? trimmed : INVALID_NODE_NAME
 }
 
-// A node's VRAM override replaces the model's global maxVramGb for that node. `null` clears the
-// override (revert to the model default); a finite number >= 0 sets it (0 = uncapped on this node).
-function nodeWithVramOverride(node: NodeRecord, value: number | null | undefined): NodeRecord | typeof INVALID_MAX_VRAM {
-  if (value === undefined) return node
-  if (value === null) {
-    const { maxVramGbOverride, ...rest } = node
-    void maxVramGbOverride
-    return rest
+// A null override clears it (follow the model default); zero means uncapped.
+export function nodeConfigPatch(body: NodeConfigBody | undefined): NodeOperatorPatch | typeof INVALID_MAX_VRAM | typeof INVALID_NODE_NAME {
+  const maxVramGbOverride = body?.maxVramGbOverride
+  if (maxVramGbOverride !== null && resolveMaxVram(maxVramGbOverride) === INVALID_MAX_VRAM) return INVALID_MAX_VRAM
+  const displayName = normalizeNodeDisplayName(body?.displayName ?? body?.name)
+  if (displayName === INVALID_NODE_NAME) return displayName
+  return {
+    ...(displayName !== undefined ? { displayName } : {}),
+    ...(maxVramGbOverride !== undefined ? { maxVramGbOverride } : {})
   }
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return INVALID_MAX_VRAM
-  return { ...node, maxVramGbOverride: value }
-}
-
-export function nodeWithConfig(node: NodeRecord, body: NodeConfigBody | undefined): NodeRecord | typeof INVALID_MAX_VRAM | typeof INVALID_NODE_NAME {
-  let updated: NodeRecord | typeof INVALID_MAX_VRAM = nodeWithVramOverride(node, body?.maxVramGbOverride)
-  if (updated === INVALID_MAX_VRAM) return updated
-  const nextName = normalizeNodeDisplayName(body?.displayName ?? body?.name)
-  if (nextName === INVALID_NODE_NAME) return nextName
-  if (nextName !== undefined) updated = { ...updated, displayName: nextName }
-  return updated
 }
 
 // Apply a node's VRAM override to the profile set it will run, so the agent renders --max-vram
@@ -321,7 +312,7 @@ function resolvePrefixCache(existing: PrefixCacheBlock | undefined, value: unkno
 // cache type, or a boolean sets it; null / 0 / "" clears it back to Auto by removing
 // the key (never assigning undefined, which JSON.stringify would silently strip from
 // the stored blob). An invalid value yields an error code the caller returns as 400.
-export type ModelConfigBody = { profileId?: string; contextWindow?: number; modelRef?: string; maxVramGb?: number; name?: string; callName?: string; runtime?: unknown; llamacpp?: unknown; vllm?: unknown; sampling?: unknown; meshId?: unknown } & MeshllmTunablesBody
+export type ModelConfigBody = { profileId?: string; contextWindow?: number | null; modelRef?: string; maxVramGb?: number; name?: string; callName?: string; mode?: unknown; split?: unknown; runtime?: unknown; llamacpp?: unknown; vllm?: unknown; strata?: unknown; sampling?: unknown; meshId?: unknown } & MeshllmTunablesBody
 
 export function resolveMeshllmTunables(existing: NonNullable<ModelProfile['meshllm']>, body: MeshllmTunablesBody): { meshllm: NonNullable<ModelProfile['meshllm']> } | { error: string } {
   const next: Record<string, unknown> = { ...existing }
@@ -448,9 +439,10 @@ export function configureLlamaCppProfile(existing: ModelProfile, profiles: reado
     if (!Array.isArray(resolved)) return resolved as { error: string; status: number }
     publicAliases = resolved
   }
-  const { meshllm: _meshllm, vllm: _vllm, ...withoutOthers } = existing
+  const { meshllm: _meshllm, vllm: _vllm, strata: _strata, ...withoutOthers } = existing
   void _meshllm
   void _vllm
+  void _strata
   return {
     settings,
     profile: {
@@ -467,10 +459,45 @@ export function configureLlamaCppProfile(existing: ModelProfile, profiles: reado
   }
 }
 
-// Ports the node agent reserves for the managed mesh runtime (inference 9337,
-// console 3131): a direct profile bound there would collide with mesh-llm.
-// Shared by every direct-runtime resolver so the reservation stays one edit.
-const RESERVED_NODE_PORTS: ReadonlySet<number> = new Set([9337, 3131])
+export function resolveStrataProfileSettings(modelRef: string, profiles: readonly ModelProfile[], body: { strata?: unknown; contextWindow?: unknown }, existing?: ModelProfile): { settings: StrataProfileSettings } | { error: string } {
+  const result = resolveStrataSettings({ modelRef, bindPort: nextProfileBindPort(profiles.filter((profile) => profile.id !== existing?.id)), ...(existing?.strata ? { existing: existing.strata } : {}), value: body.strata, contextWindow: body.contextWindow })
+  if ('error' in result) return result
+  const port = result.settings.bindPort
+  if (RESERVED_NODE_PORTS.has(port) || profiles.some((profile) => profile.id !== existing?.id &&
+    [profile.strata?.bindPort, profile.llamacpp?.bindPort, profile.meshllm?.bindPort, profile.vllm?.bindPort].includes(port))) return { error: 'bind_port_conflict' }
+  return result
+}
+
+export function configureStrataProfile(existing: ModelProfile, profiles: readonly ModelProfile[], body: ModelConfigBody): { profile: ModelProfile; settings: StrataProfileSettings } | { error: string; status: number } {
+  if (existing.meshllm?.split || body.mode === 'split' || body.split === true) return { error: 'split_requires_meshllm', status: 400 }
+  if (body.maxVramGb !== undefined) return { error: 'invalid_model_config', status: 400 }
+  const block = typeof body.strata === 'object' && body.strata !== null ? body.strata as { modelRef?: unknown } : undefined
+  const rawRef = body.modelRef !== undefined ? body.modelRef : block?.modelRef !== undefined ? block.modelRef : existing.upstreamModel
+  const modelRef = typeof rawRef === 'string' ? rawRef.trim() : ''
+  const result = resolveStrataProfileSettings(modelRef, profiles, body, existing)
+  if ('error' in result) return { ...result, status: 400 }
+  let displayName = existing.displayName
+  if (body.name !== undefined) {
+    displayName = typeof body.name === 'string' ? body.name.trim() : ''
+    if (!displayName) return { error: 'invalid_display_name', status: 400 }
+  }
+  let publicAliases = existing.publicAliases
+  if (body.callName !== undefined) {
+    const resolved = resolveCallNameAliases(existing, body.callName, profiles)
+    if (!Array.isArray(resolved)) return resolved as { error: string; status: number }
+    publicAliases = resolved
+  }
+  const { meshllm: _meshllm, llamacpp: _llamacpp, vllm: _vllm, ...direct } = existing
+  void _meshllm
+  void _llamacpp
+  void _vllm
+  const { settings } = result
+  return {
+    settings,
+    profile: { ...direct, displayName, publicAliases, upstreamModel: modelRef, contextWindow: settings.contextWindow ?? 0,
+      runtime: 'strata', sourceMode: 'strata-native', strata: settings, version: existing.version + 1 }
+  }
+}
 
 // vLLM dtype vocabulary (`--dtype`); quantization stays an open string because
 // vLLM's method registry is wide and auto-detected from the checkpoint anyway.
@@ -576,9 +603,10 @@ export function configureVllmProfile(existing: ModelProfile, profiles: readonly 
     if (!Array.isArray(resolved)) return resolved as { error: string; status: number }
     publicAliases = resolved
   }
-  const { meshllm: _meshllm, llamacpp: _llamacpp, ...withoutOthers } = existing
+  const { meshllm: _meshllm, llamacpp: _llamacpp, strata: _strata, ...withoutOthers } = existing
   void _meshllm
   void _llamacpp
+  void _strata
   return {
     settings,
     profile: {

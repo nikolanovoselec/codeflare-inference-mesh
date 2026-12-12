@@ -58,7 +58,7 @@ async function dashboardHarness(status: Record<string, unknown> = statusFixture(
   const html = adminUiHtml('https://router.test', { view: 'dashboard', phase: 'complete', customDomain: 'router.test', recovery: false })
   const harness = adminUiHarness(html, async (path) => {
     if (path === '/admin/status') return Response.json(status)
-    if (path === '/admin/agent-versions') return Response.json(versions)
+    if (path === '/admin/agent-versions' || path === '/admin/agent-versions?refresh=1') return Response.json(versions)
     if (path === '/admin/runtime-versions') return Response.json({ meshllm: { tags: [], desired: 'v0.72.2', stale: false }, llamacpp: { tags: [], desired: 'b9912', stale: false } })
     if (path === '/admin/mesh/rotate') return Response.json({ ok: true, rotation: 4 })
     if (path === '/admin/profiles/activate') return Response.json({ ok: true })
@@ -164,6 +164,25 @@ describe('admin UI mesh operations contracts', () => {
     const off = harness.fetchCalls.find((item) => item.path === '/admin/profiles/rollout')
     expect(off).toBeDefined()
     expect(JSON.parse(String(off!.init?.body))).toEqual({ profileId: 'mesh-default-qwen36-35b', rolloutPercent: 0 })
+  })
+
+  it('REQ-ADM-008 loads a newly published tag on explicit refresh without applying it', async () => {
+    const html = adminUiHtml('https://router.test', { view: 'dashboard', phase: 'complete', customDomain: 'router.test', recovery: false })
+    const desired = 'v0.1.0-dev.136'
+    const deployed = 'v0.1.0-dev.150'
+    const harness = adminUiHarness(html, async (path) => {
+      if (path === '/admin/status') return Response.json(statusFixture())
+      if (path === '/admin/agent-versions') return Response.json({ tags: [desired], desired, stale: false })
+      if (path === '/admin/agent-versions?refresh=1') return Response.json({ tags: [deployed, desired], desired, stale: false })
+      return Response.json({})
+    }, { sessionToken: 'admin-secret' })
+    harness.run()
+    await harness.flush(10)
+    await harness.clickAction('agent-versions-refresh')
+    const select = harness.byId(ADMIN_UI_AGENT_VERSION.slotId).children[0]!
+    expect(select.children.map((option) => option.value)).toEqual([deployed, desired])
+    expect(select.value).toBe(desired)
+    expect(harness.fetchCalls.some((call) => call.path === '/admin/agent-version')).toBe(false)
   })
 
   it('REQ-ADM-008 renders the agent-version dropdown and per-node reported-versus-desired view', async () => {

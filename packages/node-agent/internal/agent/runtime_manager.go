@@ -16,6 +16,22 @@ import (
 // retries, instead of swapping render input over a process that never relaunched.
 var ErrStopInProgress = errors.New("runtime stop already in progress")
 
+type runtimeLaunchGuardKey struct{}
+
+// WithRuntimeLaunchGuard supplies a launch commitment check for Start on a
+// private legacy replacement manager. Start calls the guard after preparation,
+// with the manager locked. The guard must release any caller locks before returning.
+func WithRuntimeLaunchGuard(ctx context.Context, guard func() error) context.Context {
+	return context.WithValue(ctx, runtimeLaunchGuardKey{}, guard)
+}
+
+func authorizeRuntimeLaunch(ctx context.Context) error {
+	if guard, _ := ctx.Value(runtimeLaunchGuardKey{}).(func() error); guard != nil {
+		return guard()
+	}
+	return nil
+}
+
 // RuntimeManager is what the agent service loop needs from any managed runtime.
 // Mesh coordination deliberately stays out of this contract: it lives on
 // MeshCoordinator, which consumers assert for only where mesh behavior applies,

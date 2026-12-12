@@ -1,0 +1,456 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestREQNODE018StrataUsesModelStorageOutsideSystemState(t *testing.T) {
+	state := "/var/lib/inference-mesh/strata"
+	root := strataProvisionRoot(state, strataServiceStorage)
+	if parent := filepath.Dir(root); parent != "/srv/inference-mesh-strata" || filepath.Base(root) == "." {
+		t.Fatalf("system service model root must be private storage beneath /srv/inference-mesh-strata, got %q", root)
+	}
+	if other := strataProvisionRoot("/var/lib/other-agent/strata", strataServiceStorage); other == root {
+		t.Fatal("different agents share a model storage root")
+	}
+	for _, state := range []string{"/mnt/models/strata", "/var/library/strata", "/run/media/user/drive/strata"} {
+		if got := strataProvisionRoot(state, strataServiceStorage); got != state {
+			t.Errorf("compatible model root %q was relocated to %q", state, got)
+		}
+	}
+}
+
+func TestREQNODE018StrataRejectsUnsafeServiceStorage(t *testing.T) {
+	parent := t.TempDir()
+	private := filepath.Join(parent, "private")
+	if err := ensurePrivateStrataDirectory(private); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePrivateStrataDirectory(private); err != nil {
+		t.Fatalf("cannot reuse private storage: %v", err)
+	}
+	alias := filepath.Join(parent, "alias")
+	if err := os.Symlink(private, alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePrivateStrataDirectory(alias); err == nil {
+		t.Fatal("accepted a symlink as the service storage directory")
+	}
+	if err := os.Chmod(private, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePrivateStrataDirectory(private); err == nil {
+		t.Fatal("accepted service storage writable by other users")
+	}
+}
+
+func TestREQNODE018StrataReusesVerifiedServiceArchivesAfterRelocation(t *testing.T) {
+	ctx := context.Background()
+	const trusted = "abc"
+	pin := strataPackage{name: "control.tar.gz", size: int64(len(trusted)), sha256: fmt.Sprintf("%x", sha256.Sum256([]byte(trusted)))}
+	for _, tc := range []struct{ name, legacy string }{{"offline reuse", trusted}, {"corrupt cache fallback", "bad"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, root := t.TempDir(), t.TempDir()
+			relative := filepath.Join("downloads", pin.sha256, pin.name)
+			old, private := filepath.Join(state, relative), filepath.Join(root, relative)
+			if err := os.MkdirAll(filepath.Dir(old), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(old, []byte(tc.legacy), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			download := func(context.Context, string) (io.ReadCloser, error) {
+				if tc.legacy == trusted {
+					return nil, fmt.Errorf("publisher unavailable")
+				}
+				return io.NopCloser(strings.NewReader(trusted)), nil
+			}
+			got, err := pin.archive(ctx, root, state, download)
+			if err != nil || got != private {
+				t.Fatalf("expected verified private archive: path=%q err=%v", got, err)
+			}
+			if got, err := os.ReadFile(old); err != nil || string(got) != tc.legacy {
+				t.Fatalf("legacy archive was modified: %q, err=%v", got, err)
+			}
+			if err := os.WriteFile(old, []byte("new"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if content, err := os.ReadFile(got); err != nil || string(content) != trusted {
+				t.Fatalf("consumed archive changed with legacy cache: %q, err=%v", content, err)
+			}
+		})
+	}
+}
+
+func TestREQNODE018StrataProvisioningUsesRelocatedSetupAndLaunchPaths(t *testing.T) {
+	isolated := t.TempDir()
+	// Use a canonical system path as input to provisioning, but only create
+	// files in the isolated service storage directory.
+	state := filepath.Join("/var/lib", "inference-mesh-ci-"+filepath.Base(isolated), "strata")
+	service := filepath.Join(isolated, "service")
+	const modelRef = "qwen4-35b-a3b:UD-IQ4_XS"
+	profile := strataProfileFixture(t, modelRef, `{"modelRef":"qwen4-35b-a3b:UD-IQ4_XS","contextWindow":327680,"drafting":"off"}`)
+	model, err := validateStrataProfile(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const engine = "engine"
+	manifest := fmt.Sprintf(`{"files":[{"path":"strata","bytes":%d,"sha256":"%x"},{"path":"strata-q4-lite","bytes":%d,"sha256":"%x"}]}`,
+		len(engine), sha256.Sum256([]byte(engine)), len(engine), sha256.Sum256([]byte(engine)))
+	installer := `#!/bin/sh
+set -eu
+[ "$1" = components ] && [ "$2" = install-file ] || exit 2
+engine_dir="$STRATA_COMPONENTS_DIR/shapes/q4_lite/engine/0.0.1-linux-x86_64-cuda-cuda13"
+mkdir -p "$engine_dir"
+for name in strata strata-q4-lite; do
+  printf '%s' engine > "$engine_dir/$name"
+  chmod 700 "$engine_dir/$name"
+done
+printf '%s' '` + manifest + `' > "$engine_dir/engine-component.json"
+`
+	const setup = `#!/bin/sh
+set -eu
+setup_dir="${1%/*}"
+shift
+while [ "$#" -gt 1 ]; do
+  if [ "$1" = --data-dir ]; then data="$2"; break; fi
+  shift
+done
+# Never write outside the isolated execution tree, even if --data-dir regresses.
+root="${setup_dir%/*}"
+case "$data" in "$root"/models/*) ;; *) exit 3;; esac
+# If setup runs again, fail: the prepared launch files should be reusable.
+[ ! -e "$data/weights.gguf" ] || exit 4
+printf '%s' fixture > "$data/weights.gguf"
+printf '{}' > "$data/tokenizer.json"
+config="$STRATA_INSTALL_DIR/fixture.json"
+printf '{"exe":"component:strata-q4-lite","cwd":"%s","tokenizer":"%s/tokenizer.json","args":["--model","%s/weights.gguf"]}\n' "$setup_dir" "$data" "$data" > "$config"
+printf '{"event":"done","exit_code":0,"run_config":"%s"}\n' "$config"
+`
+	archive := buildFakeMeshLLMTarGz(t, []fakeArchiveEntry{
+		{name: "bin/strata", body: []byte(installer), mode: 0o700},
+		{name: "python/bin/python3.12", body: []byte(setup), mode: 0o700},
+		{name: "setup.py", body: []byte("fixture"), mode: 0o600},
+		{name: "strata.py", body: []byte("fixture"), mode: 0o600},
+	})
+	controlPin := strataPackage{version: "0.0.1", name: "control.tar.gz", size: int64(len(archive)), unpacked: 1 << 20,
+		sha256: fmt.Sprintf("%x", sha256.Sum256(archive))}
+	enginePin := strataPackage{version: "0.0.1", name: "engine.tar.gz", size: int64(len(engine)),
+		sha256: fmt.Sprintf("%x", sha256.Sum256([]byte(engine))), manifest: fmt.Sprintf("%x", sha256.Sum256([]byte(manifest)))}
+	download := func(_ context.Context, url string) (io.ReadCloser, error) {
+		switch filepath.Base(url) {
+		case controlPin.name:
+			return io.NopCloser(bytes.NewReader(archive)), nil
+		case enginePin.name:
+			return io.NopCloser(strings.NewReader(engine)), nil
+		default:
+			return nil, fmt.Errorf("unexpected package request: %s", url)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	prepared, err := provisionStrataAt(ctx, state, service, uint32(os.Geteuid()), profile, model, strataBaselineRelease, controlPin, enginePin, download)
+	if err != nil {
+		t.Fatal(err)
+	}
+	controlDir := filepath.Dir(filepath.Dir(prepared.control))
+	if filepath.Dir(prepared.root) != service || filepath.Dir(controlDir) != prepared.root {
+		t.Fatalf("expected relocated execution root and Control, got %q and %q", prepared.root, prepared.control)
+	}
+	rendered, err := renderStrataProfile(profile, prepared.prepared, prepared.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type launchPaths struct {
+		Cwd, Tokenizer string
+		Args           []string
+	}
+	var launch launchPaths
+	if err := json.Unmarshal(rendered, &launch); err != nil {
+		t.Fatal(err)
+	}
+	data := filepath.Dir(launch.Tokenizer)
+	if filepath.Dir(data) != filepath.Join(prepared.root, "models") || launch.Cwd != controlDir ||
+		strataFlagValue(launch.Args, "--model") != filepath.Join(data, "weights.gguf") || !strings.HasPrefix(prepared.prepared, filepath.Join(data, "setup")+"/") {
+		t.Fatalf("setup and launch did not use consistent relocated paths: %s", rendered)
+	}
+	reused, err := provisionStrataAt(ctx, state, service, uint32(os.Geteuid()), profile, model, strataBaselineRelease, controlPin, enginePin, download)
+	if err != nil {
+		t.Fatalf("relocated preparation was not reusable: %v", err)
+	}
+	cached, err := renderStrataProfile(profile, reused.prepared, reused.root)
+	if err != nil {
+		t.Fatalf("reused preparation did not render a launch config: %v", err)
+	}
+	var cachedLaunch launchPaths
+	if err := json.Unmarshal(cached, &cachedLaunch); err != nil {
+		t.Fatal(err)
+	}
+	if reused.root != prepared.root || reused.prepared != prepared.prepared || cachedLaunch.Cwd != launch.Cwd ||
+		cachedLaunch.Tokenizer != launch.Tokenizer || strataFlagValue(cachedLaunch.Args, "--model") != strataFlagValue(launch.Args, "--model") {
+		t.Fatalf("reused preparation changed relocated launch paths: first=%s cached=%s", rendered, cached)
+	}
+}
+
+func strataPreparedMTPFixture(t *testing.T) (ModelProfile, string, string, string) {
+	t.Helper()
+	const model = "qwen4-35b-a3b:UD-Q4_K_XL"
+	profile := strataProfileFixture(t, model, `{"modelRef":"qwen4-35b-a3b:UD-Q4_K_XL","drafting":"mtp","vision":"off"}`)
+	root := t.TempDir()
+	cwd := filepath.Join(root, "run")
+	tokenizer := filepath.Join(cwd, "tokenizer")
+	mtp := filepath.Join(cwd, "mtp-rt")
+	shard := filepath.Join(cwd, "shard1.gguf")
+	dense := filepath.Join(mtp, "dense.bin")
+	for _, dir := range []string{tokenizer, mtp} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, content := range map[string]string{
+		filepath.Join(tokenizer, "tokenizer.json"): `{}`,
+		shard:                                    "GOOD",
+		filepath.Join(cwd, "shard2.gguf"):         "weights",
+		dense:                                    "GOOD",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prepared := filepath.Join(root, "setup-run.json")
+	if err := writeStrataFixtureJSON(prepared, map[string]any{
+		"exe":       "component:strata-q4-lite",
+		"arch":      "qwen4exp_q4_lite",
+		"cwd":       cwd,
+		"tokenizer": tokenizer,
+		"qwen4_mtp": mtp,
+		"args":      []string{"--native", "shard1.gguf", "--native-dense-gguf", "shard1.gguf", "--ple-gguf", "shard2.gguf"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return profile, prepared, dense, shard
+}
+
+func TestREQNODE018StrataPreparedCacheRejectsMissingAndSameSizeChangedArtifacts(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		shard  bool
+		remove bool
+	}{
+		{name: "rejects a missing generated MTP runtime file", remove: true},
+		{name: "rejects same-size changed MTP runtime bytes"},
+		{name: "rejects same-size changed relative shard bytes", shard: true},
+	} {
+		t.Run("REQ-NODE-018: "+tc.name, func(t *testing.T) {
+			profile, prepared, dense, shard := strataPreparedMTPFixture(t)
+			root := filepath.Dir(prepared)
+			ctx := context.Background()
+			rendered, err := renderStrataProfile(profile, prepared, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			verification, err := snapshotStrataPreparation(ctx, rendered, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stamp, err := json.Marshal(verification)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := writeStrataPrivateFile(prepared+".verified", stamp); err != nil {
+				t.Fatal(err)
+			}
+			if usable, err := reuseStrataPreparation(ctx, profile, prepared, root, root); err != nil || !usable {
+				t.Fatalf("unchanged preparation is not reusable: %v", err)
+			}
+			changed := dense
+			if tc.shard {
+				changed = shard
+			}
+			if tc.remove {
+				err = os.Remove(changed)
+			} else {
+				err = os.WriteFile(changed, []byte("EVIL"), 0o600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stale, err := staleStrataPreparedFiles(ctx, root, verification.Files); err != nil || !slices.Equal(stale, []string{changed}) {
+				t.Fatalf("invalidated paths = %q, err=%v; want %q", stale, err, changed)
+			}
+			if usable, err := reuseStrataPreparation(ctx, profile, prepared, root, root); err != nil || usable {
+				t.Fatalf("damaged preparation counted as usable: usable=%t err=%v", usable, err)
+			}
+			if _, err := os.Stat(changed); !os.IsNotExist(err) {
+				t.Fatalf("damaged input not cleared for preparation: %v", err)
+			}
+			if err := os.WriteFile(changed, []byte("GOOD"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if usable, err := reuseStrataPreparation(ctx, profile, prepared, root, root); err != nil || !usable {
+				t.Fatalf("regenerated preparation is not reusable: %v", err)
+			}
+		})
+	}
+}
+
+func TestREQNODE018StrataPreparedCacheRejectsChangedInputBindings(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		retarget bool
+	}{
+		{name: "rejects a retargeted relative engine input with identical bytes", retarget: true},
+		{name: "rejects a vanished directory member even when its target survives"},
+	} {
+		t.Run("REQ-NODE-018: "+tc.name, func(t *testing.T) {
+			profile, prepared, dense, shard := strataPreparedMTPFixture(t)
+			root := filepath.Dir(prepared)
+			cwd := filepath.Dir(shard)
+			original := filepath.Join(cwd, "original-artifact")
+			const data = "unchanged artifact bytes"
+			if err := os.WriteFile(original, []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			artifacts := []string{original}
+			replacement := filepath.Join(cwd, "replacement-artifact")
+			link := filepath.Join(filepath.Dir(dense), "manifest.json")
+			if tc.retarget {
+				if err := os.WriteFile(replacement, []byte(data), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				artifacts = append(artifacts, replacement)
+				// The config already refers to shard1.gguf relative to the engine cwd.
+				link = shard
+				if err := os.Remove(link); err != nil {
+					t.Fatal(err)
+				}
+			}
+			target, err := filepath.Rel(filepath.Dir(link), original)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+
+			ctx := context.Background()
+			rendered, err := renderStrataProfile(profile, prepared, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stamp, err := snapshotStrataPreparation(ctx, rendered, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			encoded, err := json.Marshal(stamp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := writeStrataPrivateFile(prepared+".verified", encoded); err != nil {
+				t.Fatal(err)
+			}
+			if usable, err := reuseStrataPreparation(ctx, profile, prepared, root, root); err != nil || !usable {
+				t.Fatalf("unchanged preparation is not reusable: usable=%t err=%v", usable, err)
+			}
+
+			if err := os.Remove(link); err != nil {
+				t.Fatal(err)
+			}
+			if tc.retarget {
+				if err := os.Symlink(filepath.Base(replacement), link); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if usable, err := reuseStrataPreparation(ctx, profile, prepared, root, root); err != nil || usable {
+				t.Fatalf("changed binding must cause a cache miss: usable=%t err=%v", usable, err)
+			}
+			for _, artifact := range artifacts {
+				if got, err := os.ReadFile(artifact); err != nil || string(got) != data {
+					t.Errorf("cache miss damaged intact artifact %s: contents=%q err=%v", artifact, got, err)
+				}
+			}
+		})
+	}
+}
+
+func TestREQNODE018StrataSetupRequiresPreparedMTPRuntime(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		missing bool
+	}{
+		{name: "accepts setup with its required MTP runtime"},
+		{name: "rejects successful setup with a missing MTP runtime file", missing: true},
+	} {
+		t.Run("REQ-NODE-018: "+tc.name, func(t *testing.T) {
+			profile, prepared, dense, _ := strataPreparedMTPFixture(t)
+			root := filepath.Dir(prepared)
+			model, err := validateStrataProfile(profile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.missing {
+				if err := os.Remove(dense); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Run the real setup protocol and validation with a controlled stand-in
+			// for the publisher executable. No CUDA, package download or Hub needed.
+			control := filepath.Join(root, "control")
+			python := filepath.Join(control, "python", "bin", "python3.12")
+			if err := os.MkdirAll(filepath.Dir(python), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			const setup = `#!/bin/sh
+case "$1" in */setup.py) shift;; *) exit 2;; esac
+while [ "$#" -gt 1 ]; do
+  if [ "$1" = --data-dir ] && [ "$2" = "$STRATA_TEST_DATA" ]; then
+    printf '%s\n' "$STRATA_TEST_DONE"
+    exit 0
+  fi
+  shift
+done
+exit 3
+`
+			if err := os.WriteFile(python, []byte(setup), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			done, err := json.Marshal(map[string]any{"event": "done", "exit_code": 0, "run_config": prepared})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			data := filepath.Dir(filepath.Dir(dense))
+			out, err := prepareStrataModel(ctx, profile, model, control, filepath.Join(control, "bin", "strata"), root, data, root,
+				[]string{"STRATA_TEST_DONE=" + string(done), "STRATA_TEST_DATA=" + data}, nil)
+			if tc.missing {
+				if err == nil || len(out) != 0 {
+					t.Fatalf("incomplete MTP runtime yielded a usable prepared profile: %s, err=%v", out, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var config map[string]any
+			if err := json.Unmarshal(out, &config); err != nil {
+				t.Fatal(err)
+			}
+			if config["qwen4_mtp"] != filepath.Dir(dense) {
+				t.Fatalf("prepared profile did not preserve the selected runtime: %s", out)
+			}
+		})
+	}
+}

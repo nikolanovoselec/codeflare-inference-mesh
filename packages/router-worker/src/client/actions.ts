@@ -289,6 +289,18 @@ export const CLIENT_ACTIONS = `\
     numeric('model-edit-sampling-repetition-penalty', 'repetitionPenalty');
     return block;
   };
+  const strataTunables = (source) => {
+    const block = {};
+    for (const { key, kind } of config.strataEditorFields[source]) {
+      const field = byId('model-edit-strata-' + key);
+      const raw = (field.value || '').trim();
+      if (raw === field.dataset.original) continue;
+      const numeric = kind === 'int' || kind === 'number' || (kind === 'expert' && raw !== 'auto');
+      block[key] = raw === '' ? null : kind === 'boolean' ? raw === 'on' : numeric ? Number(raw) : raw;
+      if (numeric && raw !== '' && !Number.isFinite(block[key])) block[key] = raw;
+    }
+    return block;
+  };
   const modelSavePayload = (button) => {
     const runtime = button.dataset.runtime || 'meshllm';
     const payload = { profileId: button.dataset.profileId || '', runtime: runtime };
@@ -298,13 +310,14 @@ export const CLIENT_ACTIONS = `\
     // Blank = Auto for both runtimes: 0 lets mesh-llm auto-plan and renders
     // --ctx-size 0 for llama.cpp (the model's native context).
     const ctxRaw = readInput('model-edit-context');
-    payload.contextWindow = ctxRaw === '' ? 0 : Number(ctxRaw);
+    if (runtime !== 'strata') payload.contextWindow = ctxRaw === '' ? 0 : Number(ctxRaw);
+    else if (ctxRaw !== byId('model-edit-context').dataset.original) payload.contextWindow = ctxRaw === '' ? null : Number(ctxRaw);
     const modelRaw = readInput('model-edit-model');
-    if (modelRaw !== '') payload.modelRef = modelRaw;
+    if (runtime === 'strata' ? modelRaw !== byId('model-edit-model').dataset.original : modelRaw !== '') payload.modelRef = modelRaw;
     // Empty means "leave as-is"; 0 explicitly clears the mesh-llm cap. Direct runtimes
     // (llama.cpp, vLLM) do not use this mesh-only VRAM budget.
     const vramRaw = readInput('model-edit-vram');
-    if (runtime !== 'llamacpp' && runtime !== 'vllm' && vramRaw !== '') payload.maxVramGb = Number(vramRaw);
+    if (runtime !== 'llamacpp' && runtime !== 'vllm' && runtime !== 'strata' && vramRaw !== '') payload.maxVramGb = Number(vramRaw);
     // Only send name / call name when the operator actually changed them, so saving
     // an unrelated setting never rewrites a default model's extra canonical aliases.
     const nameEl = byId('model-edit-name');
@@ -313,6 +326,7 @@ export const CLIENT_ACTIONS = `\
     if (callEl && callEl.value.trim() && callEl.value !== callEl.dataset.original) payload.callName = callEl.value.trim();
     if (runtime === 'llamacpp') payload.llamacpp = llamaCppTunables();
     else if (runtime === 'vllm') payload.vllm = vllmTunables();
+    else if (runtime === 'strata') payload.strata = strataTunables(button.dataset.strataSource);
     else Object.assign(payload, meshllmTunables());
     // Sampling rides every runtime's save: the block is profile-level.
     payload.sampling = samplingSettings();
@@ -376,7 +390,7 @@ export const CLIENT_ACTIONS = `\
       await loadApiKeys().catch(() => undefined);
   });
   bindAction('agent-versions-refresh', async ({ action, button, prefix, out }) => {
-      await loadVersions();
+      await loadVersions(true);
   });
   bindAction('agent-version-set', async ({ action, button, prefix, out }) => {
       const select = byId(config.agentVersion.selectId);
@@ -390,12 +404,21 @@ export const CLIENT_ACTIONS = `\
       const meshllm = byId(config.runtimeVersion.meshllmSelectId);
       const llamacpp = byId(config.runtimeVersion.llamacppSelectId);
       const vllm = byId(config.runtimeVersion.vllmSelectId);
-      // The vllm key rides only when a version is actually selected: an empty
-      // select (list response without vllm) must mean "leave as-is", not a 400.
-      const versionsBody = { meshllm: meshllm ? meshllm.value : '', llamacpp: llamacpp ? llamacpp.value : '' };
+      const strata = byId(config.runtimeVersion.strataSelectId);
+      // Keep versions with unavailable or unloaded options unchanged.
+      const versionsBody = {};
+      if (meshllm && meshllm.value) versionsBody.meshllm = meshllm.value;
+      if (llamacpp && llamacpp.value) versionsBody.llamacpp = llamacpp.value;
       if (vllm && vllm.value) versionsBody.vllm = vllm.value;
+      const strataExpired = updateExpiredStrataOptions(strata);
+      if (!strataExpired && strata && strata.value) versionsBody.strata = strata.value;
+      const strataNotice = 'Strata release list expired; the Strata version was not changed.';
+      if (!Object.keys(versionsBody).length) {
+        setOutput(out, 'No runtime versions changed.' + (strataExpired ? ' ' + strataNotice : ''));
+        return;
+      }
       await request('/admin/runtime-versions', { method: 'POST', headers: headers(true), body: JSON.stringify(versionsBody) });
-      setOutput(out, 'Runtime versions saved.');
+      setOutput(out, 'Runtime versions saved.' + (strataExpired ? ' ' + strataNotice : ''));
   });
   bindAction('settings-save', async ({ action, button, prefix, out }) => {
       await request('/admin/settings', { method: 'POST', headers: headers(true), body: JSON.stringify({ offlinePruneSeconds: Number(readInput('prune-seconds')) }) });

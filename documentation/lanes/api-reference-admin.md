@@ -376,11 +376,11 @@ POST /admin/nodes/{nodeId}/config
 
 **Implements:** [REQ-ADM-023](../../sdd/spec/setup-admin.md#req-adm-023-per-node-settings), [REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership)
 
-**Notes:** A mesh change drops the node's invite tokens from its old mesh's profiles and appends a `node_mesh_assigned` audit event with `{ "from": string, "to": string }`; the node picks up its new mesh's profiles on its next heartbeat. ([REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership))
+**Notes:** A mesh change records `node_mesh_assigned` with `{ "from": string, "to": string }` and withdraws the departed membership. The node receives its new mesh’s profiles on its next heartbeat. See [retrying departure cleanup](api-reference.md#retrying-departure-cleanup). ([REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership))
 
 ### POST /admin/nodes/:nodeId/deactivate
 
-Deactivates a node from the node detail drawer: it stays a mesh participant and keeps heartbeating, but is told to run no model and is excluded from inference selection. Reversible with `activate`; unlike `revoke` it takes no destructive confirm because it is fully reversible.
+Deactivates a node from the node detail drawer: it stays enrolled and keeps heartbeating, but its membership is withdrawn and it is excluded from inference selection. Reversible with `activate`; unlike `revoke` it takes no destructive confirm because it is fully reversible.
 
 ```http
 POST /admin/nodes/{nodeId}/deactivate
@@ -398,15 +398,17 @@ POST /admin/nodes/{nodeId}/deactivate
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | The node is marked `deactivated` (`node_deactivated` audit event); its next heartbeat receives an empty desired-profile set and the `deactivated` signal, so the agent stops (and never relaunches) `mesh-llm` while continuing to heartbeat. | `{ "ok": true, "deactivated": true }` |
+| `200` | The node is marked `deactivated` (`node_deactivated` audit event); its next heartbeat receives an empty desired-profile set and the `deactivated` signal, so the agent stops its managed runtime and does not relaunch while deactivated; heartbeats continue. | `{ "ok": true, "deactivated": true }` |
 | `401` | Admin credential is missing or invalid. | Error object. |
 | `404` | No node with that id exists, or the node is revoked. | `{ "error": "unknown_node", "requestId": string }` |
 
 **Implements:** [REQ-ADM-030](../../sdd/spec/setup-admin.md#req-adm-030-node-deactivation-and-activation), [REQ-NODE-011](../../sdd/spec/node-agent.md#req-node-011-deactivated-nodes-run-no-model)
 
+**Notes:** A cleanup failure does not roll back deactivation. See [retrying departure cleanup](api-reference.md#retrying-departure-cleanup).
+
 ### POST /admin/nodes/:nodeId/activate
 
-Clears a node's deactivation from the node detail drawer so it resumes serving: its next heartbeat carries the active desired profiles again and the agent relaunches `mesh-llm`.
+Clears a node's deactivation from the node detail drawer. Its next heartbeat carries the desired profiles again, so the agent can start the selected managed runtime.
 
 ```http
 POST /admin/nodes/{nodeId}/activate
@@ -424,7 +426,7 @@ POST /admin/nodes/{nodeId}/activate
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | The `deactivated` flag is cleared (`node_activated` audit event) and the node becomes eligible for selection again. | `{ "ok": true, "deactivated": false }` |
+| `200` | The `deactivated` flag is cleared (`node_activated` audit event) but the response does not confirm runtime readiness. | `{ "ok": true, "deactivated": false }` |
 | `401` | Admin credential is missing or invalid. | Error object. |
 | `404` | No node with that id exists, or the node is revoked. | `{ "error": "unknown_node", "requestId": string }` |
 
@@ -432,7 +434,7 @@ POST /admin/nodes/{nodeId}/activate
 
 ### POST /admin/nodes/:nodeId/reload
 
-Restart the node's `mesh-llm` runtime on demand (Force Reload), to recover a wedged runtime without SSH. The automation twin is `POST /api/v1/nodes/{nodeId}/reload`.
+Records a one-shot request to restart the node's selected managed runtime without SSH. The automation twin is `POST /api/v1/nodes/{nodeId}/reload`.
 
 ```
 POST /admin/nodes/{nodeId}/reload
@@ -450,11 +452,13 @@ POST /admin/nodes/{nodeId}/reload
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | A one-shot reload nonce is stamped on the node (`node_reload_requested` audit event) and carried on its next heartbeat; the node drains and restarts `mesh-llm` exactly once, then echoes the nonce back so the directive is retired. | `{ "ok": true, "reloadNonce": "<nonce>" }` |
+| `200` | A one-shot reload request is recorded (`node_reload_requested` audit event). This does not confirm a relaunch or readiness. | `{ "ok": true, "reloadNonce": "<nonce>" }` |
 | `401` | The caller is not an admin (or, for the API twin, lacks a valid automation key). | `{ "error": "unauthorized" }` |
 | `404` | No such node. | `{ "error": "unknown_node" }` |
 
 **Implements:** [REQ-ADM-032](../../sdd/spec/setup-admin.md#req-adm-032-node-force-reload), [REQ-NODE-012](../../sdd/spec/node-agent.md#req-node-012-on-demand-runtime-reload)
+
+The router sends the current nonce until the agent accepts and echoes it or a newer request replaces it. Delivery pauses while the node is deactivated and resumes for any outstanding request on reactivation. Repeated delivery does not schedule another restart. Withdrawal, replacement, or deactivation may supersede an accepted Strata restart. ([REQ-NODE-012](../../sdd/spec/node-agent.md#req-node-012-on-demand-runtime-reload))
 
 ### GET /admin/meshes
 
@@ -799,18 +803,23 @@ POST /admin/profiles/add
 
 **Origin check:** Conditional for Access-backed mutations; requires same-origin `Origin`/`Referer` or `Sec-Fetch-Site: same-origin` / `none`. Bearer paths are exempt.
 
-**Request body:** JSON body with `modelRef` (required, trimmed, non-empty), `mode` (`single` or `split`, default `single`), `runtime` (`meshllm`, `llamacpp`, or `vllm`, default `meshllm`), optional `name` (display name; defaults to the model-file segment), and optional `meshId` (an existing mesh id; absent means the default mesh). Mode `split` builds a MeshLLM layer-package profile and forces `runtime: "meshllm"`; `runtime: "llamacpp"` and `runtime: "vllm"` are single-machine only and create direct profiles. A vLLM reference is a bare Hugging Face safetensors repository — a llama-style `:quant` file tag is rejected because vLLM does not load GGUF files in-tree. The profile id and own callable alias are derived from the reference.
+**Request body:** JSON body with `modelRef` (required, trimmed, non-empty), `mode` (`single` or `split`, default `single`), `runtime` (`meshllm`, `llamacpp`, `vllm`, or `strata`, default `meshllm`), optional `name` (display name; defaults to the model-file segment), and optional `meshId` (an existing mesh id; absent means the default mesh).
+
+Mode `split` builds a MeshLLM layer-package profile and forces `runtime: "meshllm"`; `runtime: "llamacpp"`, `runtime: "vllm"`, and `runtime: "strata"` are single-machine only and create direct profiles. A vLLM reference is a bare Hugging Face safetensors repository — a llama-style `:quant` file tag is rejected because vLLM does not load GGUF files in-tree. For Strata, the optional `strata` block follows the [same settings and defaults as the automation API](api-reference.md#strata-settings-and-resets). The profile id and own callable alias are derived from the reference.
 
 **Response**
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `201` | A new inactive profile is created in its mesh carrying that mesh's stable alias (`codeflare-mesh` for the default mesh) with `rolloutPercent` zero, `split` set per mode for MeshLLM, `runtime` set to the selected runtime, and a `profile_added` audit event records the reference and mesh. | `{ "ok": true, "profileId": string, "displayName": string, "split": boolean, "runtime": "meshllm" \| "llamacpp" \| "vllm" }` |
-| `400` | `modelRef` is missing/blank or carries a `:quant` tag with `runtime: "vllm"`, `runtime` is invalid, a direct runtime was requested with `mode: "split"`, or `meshId` named no existing mesh. | `{ "error": "invalid_model_ref" \| "invalid_runtime" \| "split_requires_meshllm" \| "unknown_mesh", "requestId": string }` |
+| `201` | A new inactive profile is created in its mesh carrying that mesh's stable alias (`codeflare-mesh` for the default mesh) with `rolloutPercent` zero, `split` set per mode for MeshLLM, `runtime` set to the selected runtime, and a `profile_added` audit event records the reference and mesh. | `{ "ok": true, "profileId": string, "displayName": string, "split": boolean, "runtime": "meshllm" \| "llamacpp" \| "vllm" \| "strata", "model": ModelProjection }` |
+| `400` | `modelRef` is missing/blank or carries a `:quant` tag with `runtime: "vllm"`, `runtime` is invalid, a direct runtime was requested with `mode: "split"`, or `meshId` named no existing mesh. | `{ "error": "invalid_model_ref" \| "invalid_runtime" \| "split_requires_meshllm" \| "unknown_mesh", "requestId": string }` See [Strata validation errors](api-reference.md#strata-validation-errors). |
 | `401` | Admin credential is missing or invalid. | `{ "error": "unauthorized" }` |
-| `409` | The reference's derived profile id already exists. | `{ "error": "duplicate_profile", "profileId": string, "requestId": string }` |
+| `409` | The reference's derived profile id already exists, or a bind-port or callable-name claim conflicts at commit. | `{ "error": "duplicate_profile", "profileId": string, "requestId": string }`; commit-time claim conflict: `profile_changed`. |
+| `502` | Could not resolve the immutable revision for a custom Strata source. Nothing was saved. | `strata_revision_unavailable` error body. |
 
-**Implements:** [REQ-RUN-011](../../sdd/spec/runtime-profiles.md), [REQ-RUN-013](../../sdd/spec/runtime-profiles.md#req-run-013-direct-llamacpp-custom-profiles), [REQ-RUN-021](../../sdd/spec/runtime-profiles.md#req-run-021-direct-vllm-custom-profiles), [REQ-ADM-025](../../sdd/spec/setup-admin.md), [REQ-ADM-027](../../sdd/spec/setup-admin.md#req-adm-027-model-naming-and-rename), [REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership)
+For Strata field defaults and resets, see [Strata settings](api-reference.md#strata-settings-and-resets).
+
+**Implements:** [REQ-RUN-011](../../sdd/spec/runtime-profiles.md), [REQ-RUN-013](../../sdd/spec/runtime-profiles.md#req-run-013-direct-llamacpp-custom-profiles), [REQ-RUN-021](../../sdd/spec/runtime-profiles.md#req-run-021-direct-vllm-custom-profiles), [REQ-ADM-025](../../sdd/spec/setup-admin.md), [REQ-ADM-027](../../sdd/spec/setup-admin.md#req-adm-027-model-naming-and-rename), [REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership), [REQ-RUN-026](../../sdd/spec/runtime-profiles.md#req-run-026-direct-strata-profiles)
 
 ### POST /admin/profiles/config
 
@@ -824,9 +833,9 @@ POST /admin/profiles/config
 
 **Origin check:** Conditional for Access-backed mutations; requires same-origin `Origin`/`Referer` or `Sec-Fetch-Site: same-origin` / `none`. Bearer paths are exempt.
 
-**Request body:** JSON body with `profileId` (required) plus any of `runtime` (`meshllm`, `llamacpp`, or `vllm`), `contextWindow`, `modelRef` (non-empty string), `maxVramGb` (MeshLLM-only number `≥ 0`, `0` = no cap), `name` (display name; non-blank), `callName` (slugified callable alias; non-empty, not a reserved mesh stable alias — neither `codeflare-mesh` nor any name starting with `codeflare-mesh-` — and not a collision), `sampling` (profile-level sampling overrides; see below), and `meshId` (an existing mesh id; moves the model to that machine group).
+**Request body:** JSON body with `profileId` (required) plus any of `runtime` (`meshllm`, `llamacpp`, `vllm`, or `strata`), `contextWindow`, `modelRef` (non-empty string), `maxVramGb` (MeshLLM-only number `≥ 0`, `0` = no cap), `name` (display name; non-blank), `callName` (slugified callable alias; non-empty, not a reserved mesh stable alias — neither `codeflare-mesh` nor any name starting with `codeflare-mesh-` — and not a collision), `sampling` (profile-level sampling overrides; see below), `strata` (native runtime settings; [same validation and reset semantics as the automation API](api-reference.md#post-apiv1modelsid)), and `meshId` (an existing mesh id; moves the model to that machine group).
 
-A changed call name keeps the profile's mesh stable alias. A changed `meshId` swaps in the new mesh's stable alias, deactivates the model (rollout zero) so it arrives switched off in its new mesh, bumps the profile version, and appends a `model_mesh_assigned` audit event with `{ "from": string, "to": string }`. Each field besides `profileId` is optional; an omitted field is left unchanged. The context window accepts `0` for Auto on every runtime (direct llama.cpp Auto renders `--ctx-size 0`, loading the model's native training context; direct vLLM Auto omits `--max-model-len` so vLLM derives it from the model); a fixed direct value must be at least `4096`.
+A changed call name keeps the profile's mesh stable alias. A changed `meshId` swaps in the new mesh's stable alias, deactivates the model (rollout zero) so it arrives switched off in its new mesh, bumps the profile version, and appends a `model_mesh_assigned` audit event with `{ "from": string, "to": string }`. Each field besides `profileId` is optional; an omitted field is left unchanged. For MeshLLM, llama.cpp and vLLM, top-level `contextWindow: null` acts as omission and `0` means Auto. For Strata, `null` restores the applicable format default unless the [top-level and nested values conflict](api-reference.md#strata-validation-errors). A fixed context starts at 262,144 tokens, subject to the chosen format’s upper limit.
 
 MeshLLM profiles accept the per-model runtime tunables: `parallel`, `batch`, `ubatch`, `maxOutputTokens` (positive integers), `cacheTypeK` / `cacheTypeV` (`f16` \| `q8_0` \| `q4_0`), `flashAttn` (boolean), `toolEmulation` (boolean; `true` forces mesh-llm's server-side tool-call emulation for models whose template advertises a native tool grammar mesh-llm cannot parse; `null`/`false` restores native), `wireDtype` (`f16` \| `f32` \| `q8`; stage-lane activation precision), `prefillChunking` (`fixed` \| `adaptive-ramp`; prefill burst pacing), and `prefillChunkSize` (positive integer for fixed pacing).
 
@@ -852,15 +861,20 @@ Every runtime accepts the profile-level `sampling` block — `mode` (`thinking` 
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | The updated profile's settings (`displayName`/`callableNames` reflect a changed name or call name, `meshId` the profile's mesh); a `profile_configured` audit event records the context window, model reference, and runtime-relevant settings. | `{ "ok": true, "profileId": string, "contextWindow": number, "modelRef": string, "maxVramGb"?: number, "displayName": string, "callableNames": string[], "runtime"?: "meshllm" \| "llamacpp" \| "vllm", "meshId"?: string }` |
-| `400` | `profileId` is missing, the mesh id named no existing mesh, or the context window, model reference, VRAM budget, display name, call name, runtime, or runtime tunable was invalid — including a launch source that no longer reconstructs from the reference or a quant tag that resolves no file. | One token from the `400` list below the table. |
+| `200` | The updated profile's settings (`displayName`/`callableNames` reflect a changed name or call name, `meshId` the profile's mesh); a `profile_configured` audit event records the context window, model reference, and runtime-relevant settings. | `{ "ok": true, "profileId": string, "contextWindow": number, "modelRef": string, "maxVramGb"?: number, "displayName": string, "callableNames": string[], "runtime"?: "meshllm" \| "llamacpp" \| "vllm", "meshId"?: string }` Strata: `{ "ok": true, "profileId": string, "model": ModelProjection }` (see [ModelProjection](api-reference.md#get-apiv1models)). |
+| `400` | `profileId` is missing, the mesh id named no existing mesh, or the context window, model reference, VRAM budget, display name, call name, runtime, or runtime tunable was invalid — including a launch source that no longer reconstructs from the reference or a quant tag that resolves no file. | One token from the `400` list below the table. See [Strata validation errors](api-reference.md#strata-validation-errors). |
 | `401` | Admin credential is missing or invalid. | Error object. |
 | `404` | No profile with that id exists. | `unknown_profile` error body. |
-| `409` | The call name is a reserved mesh stable alias (`codeflare-mesh` or a `codeflare-mesh-` prefix) or collides with another model. | `call_name_conflict` error body. |
+| `409` | The call name fails validation, or the edit conflicts at commit. | `call_name_conflict` for a reserved mesh alias or a name already in use at validation. `profile_changed` for a stale snapshot or a competing bind-port or callable-name claim at commit. |
+| `502` | Could not resolve the immutable revision for a custom Strata source. Nothing was saved. | `strata_revision_unavailable` error body. |
+
+On `profile_changed`, fetch the current profile and retry only if it is still the intended profile.
 
 The `400` token is one of `invalid_profile_config`, `unknown_mesh`, `invalid_context_window`, `invalid_model_ref`, `invalid_max_vram`, `invalid_display_name`, `invalid_call_name`, `invalid_runtime`, `invalid_parallel`, `invalid_batch`, `invalid_ubatch`, `invalid_maxOutputTokens`, `invalid_cacheTypeK`, `invalid_cacheTypeV`, `invalid_flash_attn`, `invalid_mmproj`, `invalid_kv_unified`, `kv_unified_auto_conflict`, `invalid_reasoning`, `invalid_prefix_cache`, `invalid_llamacpp`, `invalid_contextWindow`, `invalid_bindPort`, `invalid_hfRepo`, `invalid_cachePrompt`, `bind_port_conflict`, `invalid_quant_tag`, `model_source_mismatch`, `invalid_sampling`, `invalid_sampling_mode`, or the failing parameter's `invalid_sampling_<field>`.
 
-**Implements:** [REQ-ADM-021](../../sdd/spec/setup-admin.md#req-adm-021-model-serving-configuration), [REQ-ADM-027](../../sdd/spec/setup-admin.md#req-adm-027-model-naming-and-rename), [REQ-RUN-018](../../sdd/spec/runtime-profiles.md#req-run-018-direct-launch-source-integrity), [REQ-RUN-019](../../sdd/spec/runtime-profiles.md#req-run-019-direct-projector-control), [REQ-RUN-021](../../sdd/spec/runtime-profiles.md#req-run-021-direct-vllm-custom-profiles), [REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership)
+For Strata field defaults and resets, see [Strata settings](api-reference.md#strata-settings-and-resets).
+
+**Implements:** [REQ-ADM-021](../../sdd/spec/setup-admin.md#req-adm-021-model-serving-configuration), [REQ-ADM-027](../../sdd/spec/setup-admin.md#req-adm-027-model-naming-and-rename), [REQ-RUN-018](../../sdd/spec/runtime-profiles.md#req-run-018-direct-launch-source-integrity), [REQ-RUN-019](../../sdd/spec/runtime-profiles.md#req-run-019-direct-projector-control), [REQ-RUN-021](../../sdd/spec/runtime-profiles.md#req-run-021-direct-vllm-custom-profiles), [REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership), [REQ-RUN-026](../../sdd/spec/runtime-profiles.md#req-run-026-direct-strata-profiles)
 
 ### POST /admin/profiles/delete
 
@@ -909,6 +923,7 @@ POST /admin/profiles/duplicate
 | `400` | `profileId` is missing or not a string. | `{ "error": "invalid_profile_config", "requestId": string }` |
 | `401` | Admin credential is missing or invalid. | `{ "error": "unauthorized" }` |
 | `404` | No profile with that id exists. | `{ "error": "unknown_profile", "requestId": string }` |
+| `409` | The copy was not created due to a conflict. | `duplicate_profile` with `profileId` if that sibling already exists, `profile_changed` for a competing bind port or callable name, or `bind_port_conflict` if no Strata port is available. |
 
 **Implements:** [REQ-RUN-017](../../sdd/spec/runtime-profiles.md#req-run-017-profile-duplication)
 
@@ -952,20 +967,22 @@ GET /admin/agent-versions
 
 **Origin check:** n/a
 
+**Query parameters:** `refresh=1` rechecks GitHub even if the cached list is still fresh. It does not change the fleet version.
+
 **Request body:** None.
 
 **Response**
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | Release tags are served from the `router_config` cache with a 10-minute TTL; when the GitHub fetch fails, the last cached list is served with `stale: true`, or an empty list with `error: "releases_fetch_failed"` when no cache exists yet. | `{ "tags": string[], "fetchedAt"?: number, "stale": boolean, "desired"?: string, "error"?: string }` |
+| `200` | Normal reads use a 10-minute cache. A failed refresh returns the last list as stale, or `releases_fetch_failed` if no list is cached. The deployed installer’s published tag remains listed either way. | `{ "tags": string[], "fetchedAt"?: number, "stale": boolean, "desired"?: string, "error"?: string }` |
 | `401` | Admin credential is missing or invalid. | `{ "error": "unauthorized" }` |
 
 **Implements:** [REQ-ADM-008](../../sdd/spec/setup-admin.md)
 
 ### POST /admin/agent-version
 
-Selects the fleet-wide desired node-agent version from the release-tag list, refreshing the cache once when the requested tag is missing.
+Selects the fleet-wide desired node-agent version from the release list or the deployed installer’s published tag. Other missing tags trigger a refresh before rejection.
 
 ```http
 POST /admin/agent-version
@@ -981,15 +998,15 @@ POST /admin/agent-version
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | Version is validated against the release-tag list after a cache refresh when needed, stored as the single fleet-wide desired agent version, and recorded as an `agent_version_selected` audit event; nodes receive it as `desiredAgentVersion` in subsequent heartbeat responses. | `{ "ok": true, "desired": string }` |
-| `400` | `version` is missing, or the tag is still absent from the release-tag list after refresh. | `{ "error": "invalid_version" }` or `{ "error": "unknown_version", "version": string }` |
+| `200` | The validated version becomes the fleet’s desired version and records an `agent_version_selected` audit event. A subsequent successful heartbeat includes `desiredAgentVersion`. | `{ "ok": true, "desired": string }` |
+| `400` | `invalid_version` means `version` is missing, empty, or not a string. `unknown_version` means it is neither the deployed installer tag nor present in the release list after refresh. | `{ "error": "invalid_version" }` or `{ "error": "unknown_version", "version": string }` |
 | `401` | Admin credential is missing or invalid. | `{ "error": "unauthorized" }` |
 
 **Implements:** [REQ-ADM-008](../../sdd/spec/setup-admin.md)
 
 ### GET /admin/runtime-versions
 
-Lists MeshLLM and llama.cpp release tags with the current desired runtime binary selections.
+Lists compatible runtime releases and the fleet’s desired version for MeshLLM, llama.cpp, vLLM, and Strata. Strata tags refer to signed publisher bundles.
 
 ```http
 GET /admin/runtime-versions
@@ -1005,14 +1022,20 @@ GET /admin/runtime-versions
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | Runtime release tags are served from cached GitHub release lists; stale caches are marked when a refresh fails. The `meshllm` entry also carries the binary source picture: `source` (`"official"`/`"fork"`), `officialRepository`, and — only when a fork is configured — `forkRepository`. The `vllm` tags come from `vllm-project/vllm` releases (GitHub-shaped, e.g. `v0.27.1`). | `{ "meshllm": { "tags": string[], "fetchedAt"?: number, "stale": boolean, "desired": string, "error"?: string, "source": "official" \| "fork", "officialRepository": string, "forkRepository"?: string }, "llamacpp": { "tags": string[], "fetchedAt"?: number, "stale": boolean, "desired": string, "error"?: string }, "vllm": { "tags": string[], "fetchedAt"?: number, "stale": boolean, "desired": string, "error"?: string } }`. |
+| `200` | Available versions and desired selections. Failed refreshes can return a stale list. | [Runtime version list](#runtime-version-list). |
 | `401` | Admin credential is missing or invalid. | `{ "error": "unauthorized" }` |
 
 **Implements:** [REQ-ADM-033](../../sdd/spec/setup-admin.md#req-adm-033-runtime-binary-version-and-install-visibility), [REQ-NODE-014](../../sdd/spec/node-agent.md#req-node-014-configurable-runtime-release-source)
 
+#### Runtime version list
+
+The response contains `meshllm`, `llamacpp`, `vllm`, and `strata`. Each entry has `tags: string[]`, `desired: string`, `stale: boolean`, optional `fetchedAt: number`, and optional `error: string`. Stale Strata alternatives are for display only. The embedded `v0.2.29` baseline remains selectable. The `strata` entry also includes `freshForMs: number`, the remaining freshness at response generation, or zero when stale. <!-- @impl: packages/router-worker/src/runtime-versions.ts::handleRuntimeVersionsList -->
+
+`meshllm` also includes `source` (`official` or `fork`), `officialRepository`, and `forkRepository` when a fork is configured. vLLM tags come from `vllm-project/vllm` (for example `v0.27.1`).
+
 ### POST /admin/runtime-versions
 
-Selects the fleet-wide desired MeshLLM and llama.cpp runtime binary versions. Nodes receive the desired versions in subsequent claim/heartbeat responses and bootstrap the selected binaries themselves.
+Sets desired fleet runtime versions. Nodes receive the choices on claim or heartbeat and reconcile the applicable selected runtime. Omitted runtimes keep their selection.
 
 ```http
 POST /admin/runtime-versions
@@ -1022,18 +1045,25 @@ POST /admin/runtime-versions
 
 **Origin check:** Conditional for Access-backed mutations; requires same-origin `Origin`/`Referer` or `Sec-Fetch-Site: same-origin` / `none`. Bearer paths are exempt.
 
-**Request body:** JSON body with any of `meshllm`, `llamacpp`, and `vllm`; or `{ "meshllmSource": "official" | "fork" }` to switch the mesh-llm binary source (posted on its own — source and version selection are separate operations).
+**Request body:** JSON body with any of `meshllm`, `llamacpp`, `vllm`, and `strata`; or `{ "meshllmSource": "official" | "fork" }` to switch the mesh-llm binary source (posted on its own — source and version selection are separate operations). The built-in Strata baseline `v0.2.29` is accepted directly. Alternatives require a fresh verified list.
 
 **Response**
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | Runtime versions are validated against the release-tag lists, stored as desired versions, and recorded as a `runtime_versions_selected` audit event. | `{ "ok": true, "desired": { "meshllm": string, "llamacpp": string, "vllm": string } }` |
+| `200` | All versions are validated before the desired values and `runtime_versions_selected` audit event commit together. | `{ "ok": true, "desired": { "meshllm": string, "llamacpp": string, "vllm": string, "strata": string } }` |
 | `200` | A `meshllmSource` change is stored and recorded as a `runtime_source_selected` audit event. | `{ "ok": true, "source": "official" \| "fork" }` |
-| `400` | No version was supplied, a value is invalid, a tag is absent from the corresponding release list, the source is unknown, or a `fork` source was requested with no fork configured. | `{ "error": "invalid_runtime_versions" }`, `{ "error": "invalid_meshllm_version" }`, `{ "error": "invalid_llamacpp_version" }`, `{ "error": "invalid_vllm_version" }`, `{ "error": "unknown_meshllm_version", "version": string }`, `{ "error": "unknown_llamacpp_version", "version": string }`, `{ "error": "unknown_vllm_version", "version": string }`, `{ "error": "invalid_meshllm_source" }`, or `{ "error": "meshllm_fork_unavailable" }` |
+| `400` | One or more selections are invalid or unavailable. | [Runtime selection errors](#runtime-selection-errors). |
 | `401` | Admin credential is missing or invalid. | `{ "error": "unauthorized" }` |
 
 **Implements:** [REQ-ADM-033](../../sdd/spec/setup-admin.md#req-adm-033-runtime-binary-version-and-install-visibility), [REQ-NODE-014](../../sdd/spec/node-agent.md#req-node-014-configurable-runtime-release-source)
+
+#### Runtime selection errors
+
+- Missing versions or a mixed source/version write: `invalid_runtime_versions`.
+- Malformed version: `invalid_meshllm_version`, `invalid_llamacpp_version`, `invalid_vllm_version`, or `invalid_strata_version`.
+- Unavailable version: `unknown_meshllm_version`, `unknown_llamacpp_version`, `unknown_vllm_version`, or `unknown_strata_version`; the response also includes the requested `version`.
+- Bad MeshLLM source or unavailable fork: `invalid_meshllm_source` or `meshllm_fork_unavailable`.
 
 ### POST /admin/settings
 

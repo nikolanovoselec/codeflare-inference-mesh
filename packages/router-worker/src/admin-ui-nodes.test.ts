@@ -465,6 +465,22 @@ describe('nodes table and node drawer contracts', () => {
     expect(errorRow?.dataset.tone).toBe('danger')
   })
 
+  it('REQ-ADM-033 distinguishes the installed Strata bundle from the Control and engine versions in the node drawer', async () => {
+    const nodes = [{
+      id: 'strata-node',
+      status: 'online',
+      runtime: 'strata',
+      metrics: { runtimeKind: 'strata', runtimeState: 'ready', activeRequests: 0, strataReleaseVersion: 'v0.2.28', strataControlVersion: '0.1.78', strataEngineVersion: '0.1.77' }
+    }]
+    const harness = await dashboardHarness({ status: statusFixture({ nodes, desiredRuntimeVersions: { strata: 'v0.2.29' } }) })
+    await harness.clickAction('node-detail', { nodeId: 'strata-node' })
+
+    const fields = descendants(harness.byId(ADMIN_UI_DRAWER.bodyId))
+    expect(fieldValue(fields.find((node) => node.dataset.drawerField === 'runtime-install')!)).toBe('Strata v0.2.28 → v0.2.29')
+    expect(fieldValue(fields.find((node) => node.dataset.drawerField === 'strataControlVersion')!)).toBe('0.1.78')
+    expect(fieldValue(fields.find((node) => node.dataset.drawerField === 'strataEngineVersion')!)).toBe('0.1.77')
+  })
+
   it('REQ-ADM-007 revoking and reloading a machine reach that machine\'s endpoints', async () => {
     // Both carry the node id on the button, so a handler bound to the wrong id would
     // still answer but call the wrong machine.

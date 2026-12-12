@@ -38,7 +38,7 @@ export const CLIENT_DRAWERS = `\
     const bodyEl = openDrawer(nodeDisplayName(node));
     if (!bodyEl) return;
     const metrics = node.metrics || {};
-    const isDirectRuntime = node.runtime === 'llamacpp' || metrics.runtimeKind === 'llamacpp' || node.runtime === 'vllm' || metrics.runtimeKind === 'vllm';
+    const isDirectRuntime = node.runtime === 'llamacpp' || metrics.runtimeKind === 'llamacpp' || node.runtime === 'vllm' || metrics.runtimeKind === 'vllm' || node.runtime === 'strata' || metrics.runtimeKind === 'strata';
     const vram = nodeVramInfo(node);
     const vramValue = vram.totalMiB <= 0 ? 'not reported' : fmtVramTelemetry(node);
     bodyEl.appendChild(drawerField('status', 'Status', nodeStatusText(node)));
@@ -132,6 +132,13 @@ export const CLIENT_DRAWERS = `\
     if (metrics.llamacppVersion && (metrics.llamacppBackend || !(install.runtime === 'llamacpp' && install.installedVersion))) {
       const backend = metrics.llamacppBackend ? ' · ' + metrics.llamacppBackend : '';
       bodyEl.appendChild(drawerField('llamacpp', 'llama.cpp', metrics.llamacppVersion + backend, metrics.llamacppVersion + backend));
+    }
+    if (node.runtime === 'strata' || metrics.runtimeKind === 'strata') {
+      for (const [key, label] of [['strataControlVersion', 'Strata Control'], ['strataEngineVersion', 'Strata engine'], ['strataContextWindow', 'Effective context (tokens)'], ['strataDrafting', 'Observed drafting'], ['strataVision', 'Observed vision']]) {
+        if (metrics[key] == null) continue;
+        const value = String(metrics[key]);
+        bodyEl.appendChild(drawerField(key, label, value, value));
+      }
     }
     if (metrics.vllmVersion) bodyEl.appendChild(drawerField('vllm', 'vLLM', metrics.vllmVersion, metrics.vllmVersion));
     if (isDirectRuntime) {
@@ -302,10 +309,10 @@ export const CLIENT_DRAWERS = `\
     const pillRow = document.createElement('div');
     pillRow.className = 'model-name-row';
     pillRow.setAttribute('data-drawer-pills', profile.id);
-    pillRow.append(...profilePills(profile, profile.runtime === 'llamacpp' || profile.runtime === 'vllm', Boolean(profile.meshllm && profile.meshllm.split)));
+    pillRow.append(...profilePills(profile, profile.runtime === 'llamacpp' || profile.runtime === 'vllm' || profile.runtime === 'strata', Boolean(profile.meshllm && profile.meshllm.split)));
     bodyEl.appendChild(pillRow);
     bodyEl.appendChild(drawerField('active', 'Status', profile.active ? 'On' : 'Off'));
-    bodyEl.appendChild(drawerField('runtime', 'Runtime', profile.runtime === 'llamacpp' ? 'llama.cpp' : (profile.runtime === 'vllm' ? 'vLLM' : 'meshllm'), profile.runtime || 'meshllm'));
+    bodyEl.appendChild(drawerField('runtime', 'Runtime', profile.runtime === 'llamacpp' ? 'llama.cpp' : (profile.runtime === 'vllm' ? 'vLLM' : profile.runtime === 'strata' ? 'Strata' : 'meshllm'), profile.runtime || 'meshllm'));
     // Editable settings, saved through the validated profile-config endpoint. Name is
     // the human label; call name is this model's own public alias. Apps can always
     // also reach whichever model is on through the shared codeflare-mesh name. Only a
@@ -337,7 +344,9 @@ export const CLIENT_DRAWERS = `\
     const vllm = profile.vllm || {};
     const isDirect = profile.runtime === 'llamacpp';
     const isVllm = profile.runtime === 'vllm';
-    const blockCtx = isDirect ? llamacpp.contextWindow : (isVllm ? vllm.contextWindow : 0);
+    const strata = profile.strata || {};
+    const isStrata = profile.runtime === 'strata';
+    const blockCtx = isDirect ? llamacpp.contextWindow : (isVllm ? vllm.contextWindow : strata.contextWindow);
     const effectiveCtx = blockCtx || profile.contextWindow;
     const ctxRow = document.createElement('label');
     ctxRow.className = 'drawer-row';
@@ -345,21 +354,25 @@ export const CLIENT_DRAWERS = `\
     const ctxInput = document.createElement('input');
     ctxInput.id = 'model-edit-context';
     ctxInput.type = 'number';
-    ctxInput.min = isDirect || isVllm ? '4096' : '0';
+    ctxInput.min = isStrata ? String(config.strataMinContextWindow) : (isDirect || isVllm ? '4096' : '0');
+    if (isStrata) ctxInput.max = (strata.modelRef || '').startsWith('qwen:') ? ctxInput.min : '1048576';
     ctxInput.placeholder = 'Auto';
     // 0 = Auto, shown as a blank field: the runtime sizes the context itself.
     ctxInput.value = effectiveCtx ? String(effectiveCtx) : '';
+    ctxInput.dataset.original = ctxInput.value;
     ctxRow.appendChild(ctxInput);
-    ctxRow.appendChild(drawerHint(isDirect ? 'Max tokens kept in llama.cpp context. Blank = Auto (llama.cpp loads the native model context). Pin a number (4096 or higher) to cap it; larger uses more GPU memory.' : (isVllm ? 'Max tokens kept in vLLM context (--max-model-len). Blank = Auto (vLLM derives it from the model). Pin a number (4096 or higher) to cap it; larger reserves more KV memory.' : 'Max tokens kept in context. Blank = Auto (mesh-llm sizes it to the GPU). Pin a number (e.g. 262144) to fix it; larger uses more GPU memory and may leave room for fewer lanes.')));
+    ctxRow.appendChild(drawerHint(isStrata ? 'Blank resets to the default for this model format. Serving requires at least ' + Number(ctxInput.min).toLocaleString('en-US') + ' tokens.' : isDirect ? 'Max tokens kept in llama.cpp context. Blank = Auto (llama.cpp loads the native model context). Pin a number (4096 or higher) to cap it; larger uses more GPU memory.' : (isVllm ? 'Max tokens kept in vLLM context (--max-model-len). Blank = Auto (vLLM derives it from the model). Pin a number (4096 or higher) to cap it; larger reserves more KV memory.' : 'Max tokens kept in context. Blank = Auto (mesh-llm sizes it to the GPU). Pin a number (e.g. 262144) to fix it; larger uses more GPU memory and may leave room for fewer lanes.')));
     bodyEl.appendChild(ctxRow);
     const modelRow = document.createElement('label');
     modelRow.className = 'drawer-row';
-    modelRow.textContent = 'Model file';
+    modelRow.textContent = isStrata ? 'Model reference' : 'Model file';
     const modelInput = document.createElement('input');
     modelInput.id = 'model-edit-model';
     modelInput.type = 'text';
-    modelInput.value = (profile.llamacpp && profile.llamacpp.modelRef) || (profile.vllm && profile.vllm.hfRepo) || (profile.meshllm && profile.meshllm.modelRef) || '';
+    modelInput.value = strata.modelRef || (profile.llamacpp && profile.llamacpp.modelRef) || (profile.vllm && profile.vllm.hfRepo) || (profile.meshllm && profile.meshllm.modelRef) || '';
+    modelInput.dataset.original = modelInput.value;
     modelRow.appendChild(modelInput);
+    if (isStrata) modelRow.appendChild(drawerHint('Changing a custom reference requires clearing or replacing any saved revision and companion paths. Save and reopen to edit settings for a different format.'));
     bodyEl.appendChild(modelRow);
     // What the node actually launches, derived from the reference above: the agent
     // reads hfRepo/quant, never the reference itself, so this read-only row shows
@@ -381,7 +394,7 @@ export const CLIENT_DRAWERS = `\
     // Empty when there is no cap (unset or zero); a positive value is the GB ceiling.
     vramInput.value = profile.meshllm && profile.meshllm.maxVramGb ? String(profile.meshllm.maxVramGb) : '';
     vramRow.appendChild(vramInput);
-    if (!isDirect && !isVllm) bodyEl.appendChild(vramRow);
+    if (!isDirect && !isVllm && !isStrata) bodyEl.appendChild(vramRow);
     // Mesh assignment: which machine group serves this model (REQ-RUN-016). Moving it
     // swaps its stable alias and deploys it switched off in the new mesh.
     const modelMeshRow = document.createElement('label');
@@ -409,7 +422,7 @@ export const CLIENT_DRAWERS = `\
     bodyEl.appendChild(advancedHead);
     const kvOptions = [{ value: '', label: 'Auto' }, { value: 'f16', label: 'f16 (full precision)' }, { value: 'q8_0', label: 'q8_0 (balanced)' }, { value: 'q4_0', label: 'q4_0 (smallest)' }];
     const onOffOptions = [{ value: '', label: 'Auto' }, { value: 'on', label: 'On' }, { value: 'off', label: 'Off' }];
-    if (!isDirect) {
+    if (!isDirect && !isStrata) {
       const reasoning = meshllm.reasoning || {};
       const flashValue = meshllm.flashAttn === true ? 'on' : meshllm.flashAttn === false ? 'off' : '';
       const reasoningValue = reasoning.enabled === true ? 'on' : reasoning.enabled === false ? 'off' : '';
@@ -456,6 +469,35 @@ export const CLIENT_DRAWERS = `\
       bodyEl.appendChild(meshTunableSelectRow({ id: 'model-edit-vllm-dtype', label: 'Compute dtype', value: vllm.dtype || '', options: [{ value: '', label: 'Auto' }, { value: 'auto', label: 'auto' }, { value: 'half', label: 'half' }, { value: 'float16', label: 'float16' }, { value: 'bfloat16', label: 'bfloat16' }, { value: 'float', label: 'float' }, { value: 'float32', label: 'float32' }], hint: 'vLLM --dtype. Auto follows the checkpoint; half is required on pre-Ampere GPUs (compute capability below 8.0) for bf16 checkpoints.' }));
       bodyEl.appendChild(meshTunableRowText({ id: 'model-edit-vllm-quant', label: 'Quantization method', value: vllm.quantization || '', placeholder: 'Auto-detect', hint: 'vLLM --quantization override (awq, gptq, fp8, …). Blank = Auto (vLLM detects the method from the checkpoint).' }));
     }
+    const strataRef = strata.modelRef || '';
+    const strataSource = strataRef.includes('/') ? 'custom' : strataRef.startsWith('qwen:') ? 'qwen' : /:(Compact|Balanced|Ultra)$/.test(strataRef) ? 'native' : strataRef === 'qwen4-35b-a3b:UD-Q4_K_XL' ? 'gguf-loop' : 'gguf';
+    if (isStrata) {
+      const note = document.createElement('p');
+      note.className = 'muted';
+      note.textContent = 'Only settings supported by this format are shown. Blank or Default resets the field; Auto lets Strata choose where supported.';
+      bodyEl.appendChild(note);
+      for (const spec of config.strataEditorFields[strataSource]) {
+        const id = 'model-edit-strata-' + spec.key;
+        const value = strata[spec.key];
+        let row;
+        if (spec.kind === 'choice' || spec.kind === 'boolean') {
+          const options = spec.kind === 'boolean' ? ['on', 'off'] : spec.choices;
+          const selected = typeof value === 'boolean' ? (value ? 'on' : 'off') : (value || '');
+          row = meshTunableSelectRow({ id, label: spec.label, value: selected, options: [{ value: '', label: 'Default' }, ...options.map((word) => ({ value: word, label: word }))] });
+        } else if (spec.kind === 'int' || spec.kind === 'number') {
+          row = meshTunableNumberRow({ id, label: spec.label, value, min: spec.min, placeholder: 'Default' });
+          const control = row.children[0];
+          if (spec.max != null) control.max = String(spec.max);
+          if (spec.kind === 'number') control.step = 'any';
+        } else {
+          row = meshTunableRowText({ id, label: spec.label, value: value == null ? '' : String(value), placeholder: spec.kind === 'expert' ? 'auto or count' : 'Auto' });
+        }
+        const control = row.children[0];
+        control.dataset.original = control.value || '';
+        if (spec.key === 'kvResident') row.appendChild(drawerHint('Used only when host-backed KV streaming is on.'));
+        bodyEl.appendChild(row);
+      }
+    }
     // Sampling defaults apply to every runtime: blank fields follow the mode
     // preset, and the router injects the effective values into requests that do
     // not set them themselves (REQ-RUN-023).
@@ -477,6 +519,7 @@ export const CLIENT_DRAWERS = `\
     save.className = 'btn btn-primary';
     save.textContent = 'Save settings';
     save.dataset.action = 'model-save';
+    if (isStrata) save.dataset.strataSource = strataSource;
     save.dataset.profileId = profile.id;
     save.dataset.runtime = profile.runtime || 'meshllm';
     save.dataset.out = 'model-edit-output';

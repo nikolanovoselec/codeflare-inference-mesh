@@ -1,5 +1,5 @@
 import { meshAliasFor } from './meshes'
-import type { ModelProfile, NodeRecord, RuntimeKind } from './types'
+import type { ModelProfile, NodeRecord, RuntimeKind, StrataProfileSettings } from './types'
 
 // The single stable public model id AI Gateway forwards. Every model profile
 // carries it as a shared public alias, and the single-active invariant
@@ -126,18 +126,31 @@ export function slugifyModelRef(ref: string): string {
 // advances past every existing profile so a later live process never collides on
 // the mesh bind port. The profile ships with the MESHLLM_TUNABLE_DEFAULTS runtime
 // tunables and an Auto (0) context window; an operator refines both per model.
-export function buildCustomProfile(input: { modelRef: string; split: boolean; existing: readonly ModelProfile[]; name?: string | undefined; runtime?: RuntimeKind; meshId?: string }): ModelProfile {
+export function nextProfileBindPort(profiles: readonly ModelProfile[]): number {
+  const ports = new Set(profiles.flatMap((profile) => [profile.meshllm?.bindPort, profile.llamacpp?.bindPort, profile.vllm?.bindPort, profile.strata?.bindPort]))
+  let highest = BIND_PORT_BASE
+  for (const port of ports) if (port !== undefined) highest = Math.max(highest, port)
+  const next = highest + BIND_PORT_STEP
+  if (next <= 65535 && !RESERVED_NODE_PORTS.has(next)) return next
+  // An explicit high port must not exhaust the ordinary auto-allocation sequence.
+  for (let port = BIND_PORT_BASE + BIND_PORT_STEP; port <= 65535; port++) {
+    if (!ports.has(port) && !RESERVED_NODE_PORTS.has(port)) return port
+  }
+  return next
+}
+
+// Ports used by the managed mesh runtime and its console on the node.
+export const RESERVED_NODE_PORTS: ReadonlySet<number> = new Set([9337, 3131])
+
+type CustomProfileSource = { runtime?: Exclude<RuntimeKind, 'strata'> } | { runtime: 'strata'; strata: StrataProfileSettings }
+export function buildCustomProfile(input: { modelRef: string; split: boolean; existing: readonly ModelProfile[]; name?: string | undefined; meshId?: string } & CustomProfileSource): ModelProfile {
   const ref = input.modelRef.trim()
   const runtime = input.runtime ?? 'meshllm'
   const meshId = input.meshId ?? 'default'
   const slug = slugifyModelRef(ref)
   const segment = modelRefSegment(ref)
   const name = input.name?.trim()
-  // The scan must see every runtime's bind port: a new profile of any kind
-  // advances past the highest port across all three blocks, or two runtimes
-  // could collide on the same node port.
-  const highestBindPort = input.existing.reduce((max, profile) => Math.max(max, profile.meshllm?.bindPort ?? profile.llamacpp?.bindPort ?? profile.vllm?.bindPort ?? BIND_PORT_BASE), BIND_PORT_BASE)
-  const bindPort = highestBindPort + BIND_PORT_STEP
+  const bindPort = nextProfileBindPort(input.existing)
   const common = {
     displayName: name && name.length > 0 ? name : segment,
     // The first alias is the mesh's stable callable name (REQ-RUN-016).
@@ -148,6 +161,9 @@ export function buildCustomProfile(input: { modelRef: string; split: boolean; ex
     active: false,
     meshId
   } as const
+  if (input.runtime === 'strata') {
+    return { ...common, id: `custom-${slug}-strata`, runtime: 'strata', sourceMode: 'strata-native', contextWindow: input.strata.contextWindow ?? 0, strata: input.strata }
+  }
   if (runtime === 'llamacpp') {
     const parsed = parseLlamaCppModelRef(ref)
     return {
@@ -233,12 +249,11 @@ export function buildCustomProfile(input: { modelRef: string; split: boolean; ex
 export function buildDuplicateProfile(source: ModelProfile, existing: readonly ModelProfile[]): ModelProfile {
   const ownAlias = source.publicAliases.find((alias) => alias !== STABLE_PUBLIC_MODEL && !alias.startsWith(`${STABLE_PUBLIC_MODEL}-`))
   const base = slugify(ownAlias ?? source.id)
-  const duplicateId = (slug: string) => (source.runtime === 'llamacpp' ? `custom-${slug}-llamacpp` : source.runtime === 'vllm' ? `custom-${slug}-vllm` : `custom-${slug}`)
+  const duplicateId = (slug: string) => (source.runtime === 'meshllm' ? `custom-${slug}` : `custom-${slug}-${source.runtime}`)
   const taken = new Set(existing.flatMap((profile) => [profile.id, ...profile.publicAliases]))
   let slug = `${base}-copy`
   for (let n = 2; taken.has(slug) || taken.has(duplicateId(slug)); n += 1) slug = `${base}-copy-${n}`
-  const highestBindPort = existing.reduce((max, profile) => Math.max(max, profile.meshllm?.bindPort ?? profile.llamacpp?.bindPort ?? profile.vllm?.bindPort ?? BIND_PORT_BASE), BIND_PORT_BASE)
-  const bindPort = highestBindPort + BIND_PORT_STEP
+  const bindPort = nextProfileBindPort(existing)
   return {
     ...source,
     id: duplicateId(slug),
@@ -249,6 +264,7 @@ export function buildDuplicateProfile(source: ModelProfile, existing: readonly M
     active: false,
     ...(source.meshllm ? { meshllm: { ...source.meshllm, bindPort } } : {}),
     ...(source.llamacpp ? { llamacpp: { ...source.llamacpp, bindPort } } : {}),
+    ...(source.strata ? { strata: { ...source.strata, bindPort } } : {}),
     ...(source.vllm ? { vllm: { ...source.vllm, bindPort } } : {})
   }
 }
@@ -280,6 +296,9 @@ export function normalizeModelProfile(profile: ModelProfile): ModelProfile {
   const runtime = profile.runtime ?? 'meshllm'
   // Profiles stored before machine groups existed belong to the default mesh.
   const meshId = profile.meshId ?? 'default'
+  if (runtime === 'strata') {
+    return { ...profile, runtime, meshId, sourceMode: 'strata-native' }
+  }
   if (runtime === 'llamacpp' && profile.llamacpp) {
     const { meshllm: _meshllm, ...withoutMesh } = profile
     void _meshllm

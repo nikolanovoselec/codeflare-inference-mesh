@@ -192,7 +192,7 @@ export const CLIENT_STATUS_PANELS = `\
         modelRow.appendChild(file);
         const pillRow = document.createElement('div');
         pillRow.className = 'mesh-card-pills';
-        const pills = profilePills(model, model.runtime === 'llamacpp' || model.runtime === 'vllm', Boolean(model.meshllm && model.meshllm.split));
+        const pills = profilePills(model, model.runtime === 'llamacpp' || model.runtime === 'vllm' || model.runtime === 'strata', Boolean(model.meshllm && model.meshllm.split));
         pillRow.append(pills[0], pills[1]);
         modelRow.appendChild(pillRow);
       } else {
@@ -297,33 +297,69 @@ export const CLIENT_STATUS_PANELS = `\
     select.value = view && view.desired ? view.desired : (tags[0] || '');
     slot.appendChild(select);
   }
-  function renderRuntimeVersions(view) {
+  let updateExpiredStrataOptions = () => false;
+  function renderRuntimeVersions(view, requestedAt, monotonicStart) {
+    const freshForMs = view && view.strata && view.strata.freshForMs;
+    // Carry forward wall time already observed beyond the monotonic clock
+    // (such as during sleep), even if the wall clock later rolls back.
+    let wallLead = 0;
+    const strataExpired = () => {
+      const wallElapsed = Date.now() - requestedAt;
+      const monotonicElapsed = performance.now() - monotonicStart;
+      wallLead = Math.max(wallLead, wallElapsed - monotonicElapsed);
+      return !Number.isFinite(freshForMs) || wallElapsed < 0
+        || monotonicElapsed + wallLead >= freshForMs;
+    };
     const populate = (kind, selectId) => {
       const select = byId(selectId);
       if (!select) return false;
       const info = view && view[kind] ? view[kind] : { tags: [], desired: '', stale: true };
+      const stale = info.stale || (kind === 'strata' && strataExpired());
       select.textContent = '';
       select.setAttribute('data-runtime-version-select', kind);
-      select.setAttribute(config.runtimeVersion.staleAttribute, info.stale ? 'true' : 'false');
+      select.setAttribute(config.runtimeVersion.staleAttribute, stale ? 'true' : 'false');
       const tags = info.tags || [];
+      const canApply = (tag) => kind !== 'strata' || !stale || tag === config.runtimeVersion.strataBaseline;
+      const unavailable = info.desired && (!tags.includes(info.desired) || !canApply(info.desired));
       tags.forEach((tag) => {
+        if (unavailable && tag === info.desired) return;
         const option = document.createElement('option');
         option.value = tag;
+        option.disabled = !canApply(tag);
         option.setAttribute('data-runtime-version-option', kind + ':' + tag);
         if (info.desired === tag) { option.selected = true; option.setAttribute('data-desired', 'true'); }
-        option.textContent = tag;
+        option.textContent = option.disabled ? tag + ' (stale)' : tag;
         select.appendChild(option);
       });
-      if (!tags.length && info.desired) {
+      if (unavailable) {
         const option = document.createElement('option');
-        option.value = info.desired;
+        option.value = '';
         option.selected = true;
-        option.textContent = info.desired;
+        option.disabled = true;
+        option.textContent = info.desired + ' (unavailable)';
         select.appendChild(option);
       }
-      select.disabled = select.children.length === 0;
-      select.value = info.desired || (tags[0] || '');
+      const firstAvailable = tags.find(canApply);
+      select.disabled = !firstAvailable;
+      select.value = unavailable ? '' : (info.desired || firstAvailable || '');
       return true;
+    };
+    // Apply may follow a suspended tab. Disable alternatives in place so the
+    // visible selection never jumps back to the version from the last read.
+    updateExpiredStrataOptions = (select) => {
+      if (!select || select.getAttribute(config.runtimeVersion.staleAttribute) === 'true' || !strataExpired()) return false;
+      const choice = select.value;
+      const expiredChoice = Boolean(choice && choice !== config.runtimeVersion.strataBaseline);
+      for (const option of select.children) {
+        const tag = option.value;
+        if (!tag || tag === config.runtimeVersion.strataBaseline) continue;
+        option.disabled = true;
+        option.textContent = tag + ' (stale)';
+        if (tag === choice) option.value = '';
+      }
+      if (expiredChoice) select.value = '';
+      select.setAttribute(config.runtimeVersion.staleAttribute, 'true');
+      return expiredChoice;
     };
     // The mesh-llm source selector: two options (official upstream, configured fork)
     // when a fork is available, hidden entirely when none is configured.
@@ -353,8 +389,9 @@ export const CLIENT_STATUS_PANELS = `\
     const meshReady = populate('meshllm', config.runtimeVersion.meshllmSelectId);
     const llamaReady = populate('llamacpp', config.runtimeVersion.llamacppSelectId);
     const vllmReady = populate('vllm', config.runtimeVersion.vllmSelectId);
+    const strataReady = populate('strata', config.runtimeVersion.strataSelectId);
     populateSource();
-    if (meshReady && llamaReady && vllmReady) return;
+    if (meshReady && llamaReady && vllmReady && strataReady) return;
     const slot = byId(config.runtimeVersion.slotId);
     if (!slot) return;
     slot.textContent = '';
@@ -374,12 +411,14 @@ export const CLIENT_STATUS_PANELS = `\
     grid.append(
       makeSelect('meshllm', 'MeshLLM version', config.runtimeVersion.meshllmSelectId),
       makeSelect('llamacpp', 'llama.cpp version', config.runtimeVersion.llamacppSelectId),
-      makeSelect('vllm', 'vLLM version', config.runtimeVersion.vllmSelectId)
+      makeSelect('vllm', 'vLLM version', config.runtimeVersion.vllmSelectId),
+      makeSelect('strata', 'Strata release', config.runtimeVersion.strataSelectId)
     );
     slot.appendChild(grid);
     populate('meshllm', config.runtimeVersion.meshllmSelectId);
     populate('llamacpp', config.runtimeVersion.llamacppSelectId);
     populate('vllm', config.runtimeVersion.vllmSelectId);
+    populate('strata', config.runtimeVersion.strataSelectId);
   }
   function renderApiKeys(keys) {
     const listEl = byId('api-key-list');
@@ -432,8 +471,8 @@ export const CLIENT_STATUS_PANELS = `\
     setOutput('api-key-output', (body && body.token) || '');
     toast('API key ready. Copy it now, it is shown only once');
   }
-  async function loadVersions() {
-    const view = await request('/admin/agent-versions', { headers: headers(false) });
+  async function loadVersions(refresh = false) {
+    const view = await request('/admin/agent-versions' + (refresh ? '?refresh=1' : ''), { headers: headers(false) });
     renderVersions(view);
     setOutput('agent-version-output', 'Loaded ' + ((view.tags || []).length) + ' versions' + (view.stale ? ' (list may be out of date)' : ''));
     return view;
@@ -446,13 +485,16 @@ export const CLIENT_STATUS_PANELS = `\
     setOutput('runtime-version-output', 'MeshLLM binary source set to ' + source + '.');
   }
   async function loadRuntimeVersions() {
+    const requestedAt = Date.now();
+    const monotonicStart = performance.now();
     const view = await request('/admin/runtime-versions', { headers: headers(false) });
-    renderRuntimeVersions(view);
+    renderRuntimeVersions(view, requestedAt, monotonicStart);
     const meshCount = view && view.meshllm && view.meshllm.tags ? view.meshllm.tags.length : 0;
     const llamaCount = view && view.llamacpp && view.llamacpp.tags ? view.llamacpp.tags.length : 0;
     const vllmCount = view && view.vllm && view.vllm.tags ? view.vllm.tags.length : 0;
-    const stale = (view && view.meshllm && view.meshllm.stale) || (view && view.llamacpp && view.llamacpp.stale) || (view && view.vllm && view.vllm.stale);
-    setOutput('runtime-version-output', 'Loaded ' + meshCount + ' MeshLLM, ' + llamaCount + ' llama.cpp, and ' + vllmCount + ' vLLM versions' + (stale ? ' (list may be out of date)' : ''));
+    const strataCount = view && view.strata && view.strata.tags ? view.strata.tags.length : 0;
+    const stale = (view && view.meshllm && view.meshllm.stale) || (view && view.llamacpp && view.llamacpp.stale) || (view && view.vllm && view.vllm.stale) || (view && view.strata && view.strata.stale);
+    setOutput('runtime-version-output', 'Loaded ' + meshCount + ' MeshLLM, ' + llamaCount + ' llama.cpp, ' + vllmCount + ' vLLM, and ' + strataCount + ' Strata releases' + (stale ? ' (list may be out of date)' : ''));
     return view;
   }
   async function loadInstaller(prefix) {

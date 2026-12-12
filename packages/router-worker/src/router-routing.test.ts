@@ -10,7 +10,7 @@ import { createRouter, required, ROUTES } from './router'
 import { createTokenRecord, hashToken, timingSafeEqualText } from './auth'
 import { DEFAULT_MODEL_PROFILES, buildCustomProfile } from './profiles'
 import { describe, expect, it } from 'vitest'
-import { FAMILY_GATES, IDENTIFIES_CALLER_FROM_BODY, MESH_STATE_KEY_B64, QWEN_UPSTREAM, SMOKE_UPSTREAM, bearer, heartbeatBody, legacyRuntimeProfile, makeMesh, routeFamily, routerFixture, samplePath, seedLegacyDefaults } from './router-test-support'
+import { FAMILY_GATES, IDENTIFIES_CALLER_FROM_BODY, MESH_STATE_KEY_B64, QWEN_UPSTREAM, SMOKE_UPSTREAM, bearer, heartbeatBody, legacyRuntimeProfile, makeMesh, mintKey, routeFamily, routerFixture, samplePath, seedLegacyDefaults } from './router-test-support'
 import { isSafeMeshTarget, StoreScheduler } from './scheduler'
 import { MemoryStore, nodeFixture } from './test-helpers'
 import type { ModelProfile, NodeRecord } from './types'
@@ -1074,4 +1074,243 @@ describe('router route, scheduling and gateway contracts', () => {
     expect(store.audit.some((event) => event.type.startsWith('mesh_state'))).toBe(false)
   })
 
+})
+
+describe('direct Strata traffic', () => {
+  const modelRef = 'qwen4-35b-a3b:UD-IQ4_XS'
+  const alias = 'codeflare-mesh'
+
+  async function setup(mesh?: Fetcher, strata?: Record<string, unknown>, ref = modelRef) {
+    const { router, store } = routerFixture({ ...(mesh ? { mesh } : {}), env: { SESSION_AFFINITY_KEY: 'affinity-secret' } })
+    const post = (path: string, token: string, body: unknown) => router(new Request(`https://router.test${path}`, {
+      method: 'POST', headers: { ...bearer(token), 'content-type': 'application/json' }, body: JSON.stringify(body)
+    }))
+    const add = await post('/admin/profiles/add', 'admin-secret', { modelRef: ref, runtime: 'strata', mode: 'single', strata })
+    expect(add.status).toBe(201)
+    const { profileId } = await add.json() as { profileId: string }
+    expect((await post('/admin/profiles/activate', 'admin-secret', { profileId })).status).toBe(200)
+    const { version, contextWindow } = (await store.listProfiles()).find((profile) => profile.id === profileId)!
+    const request = (body: Record<string, unknown> = {}, token = 'provider-secret') => post('/v1/chat/completions', token, {
+      model: `dynamic/${alias}`, user: 'user:developer-a|session:editor', messages: [{ role: 'user', content: 'hello' }], ...body
+    })
+    const heartbeat = async (id: string, meshIp: string, metrics: Record<string, unknown> = {}, nodeFields = {}) => {
+      const token = `${id}-secret`
+      // Enrollment is exercised in the mesh suite. Here bootstrap a previously enrolled node,
+      // then send live Strata readiness over the same authenticated heartbeat as an agent.
+      if (!await store.getNode(id)) {
+        await store.upsertNode(nodeFixture({ id, meshIp, nodeTokenVerifier: await hashToken(token), ...nodeFields }))
+      }
+      const res = await post('/node/heartbeat', token, JSON.parse(heartbeatBody({
+        nodeId: id, meshIp, runtime: 'strata', runtimeModel: ref, activeProfileIds: [profileId], publicModels: [alias],
+        metrics: {
+          runtimeKind: 'strata', runtimeState: 'ready', activeRequests: 0, apiReady: true, readyModels: [ref],
+          platform: 'linux', cudaAvailable: true, loadedProfileId: profileId, loadedProfileVersion: version,
+          strataControlVersion: '0.1.78', strataEngineVersion: '0.1.77', strataContextWindow: contextWindow,
+          strataDrafting: 'off', strataVision: 'off', ...metrics
+        }
+      })))
+      expect(res.status).toBe(200)
+      return await res.json()
+    }
+    const status = async () => {
+      const response = await router(new Request('https://router.test/admin/status', { headers: bearer('admin-secret') }))
+      expect(response.status).toBe(200)
+      return await response.json() as { profileReadiness: Array<{ profileId: string; ready: number }>; nodes: unknown[] }
+    }
+    return { router, profileId, version, contextWindow, request, heartbeat, status }
+  }
+
+  it('REQ-RUN-026: routes only live Linux CUDA nodes reporting the loaded profile, revision, model and sufficient context', async () => {
+    const { profileId, version, contextWindow, request, heartbeat, status } = await setup()
+    for (const [label, metrics] of [
+      ['wrong loaded profile', { loadedProfileId: 'old-profile' }],
+      ['missing loaded profile', { loadedProfileId: undefined }],
+      ['old revision', { loadedProfileVersion: version - 1 }],
+      ['missing revision', { loadedProfileVersion: undefined }],
+      ['wrong model', { readyModels: ['different-model'] }],
+      ['unloaded model', { readyModels: [] }],
+      ['server not ready', { apiReady: false }],
+      ['unloaded runtime', { runtimeState: 'loading' }],
+      ['insufficient context', { strataContextWindow: contextWindow - 1 }],
+      ['unreported context', { strataContextWindow: undefined }],
+      ['wrong platform', { platform: 'windows' }],
+      ['unreported platform', { platform: undefined }],
+      ['CUDA unavailable', { cudaAvailable: false }],
+      ['CUDA unreported', { cudaAvailable: undefined }]
+    ] as const) {
+      await heartbeat('node-a', '100.64.1.10', metrics)
+      const response = await request()
+      expect(response.status, label).toBe(503)
+      expect(await response.json(), label).toMatchObject({ error: 'no_healthy_node' })
+      const fleet = await status()
+      expect(fleet.profileReadiness.find((entry) => entry.profileId === profileId)?.ready, label).toBe(0)
+      expect(fleet.nodes).not.toContainEqual(expect.objectContaining({ id: 'node-a', displayStatus: 'Serving' }))
+    }
+    // The same self-reported assignment from another mesh is not a serving candidate.
+    await heartbeat('foreign', '100.64.1.11', {}, { meshId: 'foreign' })
+    const noRoute = await request()
+    expect(noRoute.status).toBe(503)
+    expect((await status()).profileReadiness.find((entry) => entry.profileId === profileId)?.ready).toBe(0)
+
+    const beat = await heartbeat('node-a', '100.64.1.10')
+    expect(beat).not.toHaveProperty('meshBootstrap')
+    const response = await request()
+    expect(response.status).toBe(200)
+    expect(response.headers.get('x-inference-mesh-session-node')).toBe('node-a')
+    expect((await status()).profileReadiness.find((entry) => entry.profileId === profileId)?.ready).toBe(1)
+  })
+
+  it('REQ-SCH-004: Strata Auto requires an observed context of at least 262,144 for status and routing', async () => {
+    const { profileId, contextWindow, request, heartbeat, status } = await setup(undefined, undefined, 'qwen:IQ2_XS')
+    expect(contextWindow).toBe(0)
+    for (const observed of [undefined, 262143, 262144]) {
+      await heartbeat('node-a', '100.64.1.10', { strataContextWindow: observed })
+      const serving = observed === 262144
+      const response = await request()
+      expect.soft(response.status, `observed context: ${observed}`).toBe(serving ? 200 : 503)
+      if (!serving) expect.soft(await response.json()).toMatchObject({ error: 'no_healthy_node' })
+      const fleet = await status()
+      expect.soft(fleet.profileReadiness.find((entry) => entry.profileId === profileId)?.ready).toBe(serving ? 1 : 0)
+      const node = fleet.nodes.find((entry) => (entry as { id: string }).id === 'node-a')
+      expect(node).toBeDefined()
+      if (serving) expect(node).toMatchObject({ displayStatus: 'Serving' })
+      else expect.soft(node).not.toMatchObject({ displayStatus: 'Serving' })
+    }
+  })
+
+  it('REQ-ADM-030: reactivating a stopped Strata node only restores routing after a fresh ready heartbeat', async () => {
+    const { router, profileId, request, heartbeat, status } = await setup()
+    const { token } = await mintKey(router)
+    const operator = (action: 'deactivate' | 'activate') => router(new Request(`https://router.test/api/v1/nodes/node-a/${action}`, {
+      method: 'POST', headers: bearer(token)
+    }))
+    await heartbeat('node-a', '100.64.1.10')
+    expect((await request()).status).toBe(200)
+    expect((await operator('deactivate')).status).toBe(200)
+    // The pre-stop heartbeat causes the agent to stop only after it reads this reply.
+    expect(await heartbeat('node-a', '100.64.1.10')).toMatchObject({ deactivated: true, desiredProfiles: [] })
+    expect((await operator('activate')).status).toBe(200)
+
+    const blocked = await request()
+    expect.soft(blocked.status).toBe(503)
+    expect.soft(await blocked.json()).toMatchObject({ error: 'no_healthy_node' })
+    const fleet = await status()
+    expect.soft(fleet.profileReadiness.find((entry) => entry.profileId === profileId)?.ready).toBe(0)
+    expect.soft(fleet.nodes).not.toContainEqual(expect.objectContaining({ id: 'node-a', displayStatus: 'Serving' }))
+
+    await heartbeat('node-a', '100.64.1.10')
+    expect((await request()).status).toBe(200)
+    expect((await status()).profileReadiness.find((entry) => entry.profileId === profileId)?.ready).toBe(1)
+  })
+
+  it('REQ-RUN-026: a heartbeat without metrics cannot renew a previous Strata readiness report', async () => {
+    const { router, profileId, request, heartbeat, status } = await setup()
+    await heartbeat('node-a', '100.64.1.10')
+    expect((await request()).status).toBe(200)
+    const response = await router(new Request('https://router.test/node/heartbeat', {
+      method: 'POST', headers: { ...bearer('node-a-secret'), 'content-type': 'application/json' },
+      body: heartbeatBody({ runtime: 'strata', activeProfileIds: [profileId], metrics: undefined })
+    }))
+    expect(response.status).toBe(200)
+    expect((await request()).status).toBe(503)
+    const fleet = await status()
+    expect(fleet.profileReadiness.find((entry) => entry.profileId === profileId)?.ready).toBe(0)
+    expect(fleet.nodes).toContainEqual(expect.objectContaining({ id: 'node-a', displayStatus: 'Disconnected' }))
+  })
+
+  it('REQ-RUN-026: requires explicit drafting and vision choices to match observed results', async () => {
+    const { request, heartbeat } = await setup(undefined, { drafting: 'dflash2', vision: 'cpu' })
+    await heartbeat('node-a', '100.64.1.10', { strataDrafting: 'off', strataVision: 'cpu' })
+    expect((await request()).status).toBe(503)
+    await heartbeat('node-a', '100.64.1.10', { strataDrafting: 'dflash2', strataVision: undefined })
+    expect((await request()).status).toBe(503)
+    await heartbeat('node-a', '100.64.1.10', { strataDrafting: 'dflash2', strataVision: 'cpu' })
+    expect((await request()).status).toBe(200)
+  })
+
+  it('REQ-RUN-026: projects observed Strata components and settings through the existing node status surfaces', async () => {
+    const { router, contextWindow, heartbeat, status } = await setup()
+    const observed = {
+      runtimeKind: 'strata', strataControlVersion: '0.1.78', strataEngineVersion: '0.1.77',
+      strataContextWindow: contextWindow + 4096, strataDrafting: 'dflash2', strataVision: 'cpu', platform: 'linux', cudaAvailable: true
+    }
+    await heartbeat('node-a', '100.64.1.10', observed)
+    expect((await status()).nodes).toContainEqual(expect.objectContaining({ id: 'node-a', runtime: 'strata', metrics: expect.objectContaining(observed) }))
+    const { token } = await mintKey(router)
+    const summary = await router(new Request('https://router.test/api/v1/status?detail=full', { headers: bearer(token) }))
+    expect(summary.status).toBe(200)
+    expect(await summary.json()).toMatchObject({ details: { nodes: expect.arrayContaining([expect.objectContaining({
+      id: 'node-a', runtime: 'strata', metrics: expect.objectContaining(observed)
+    })]) } })
+    await heartbeat('node-a', '100.64.1.10', { strataVision: undefined })
+    const node = (await status()).nodes.find((entry) => (entry as { id: string }).id === 'node-a')
+    expect(node).toMatchObject({ displayStatus: 'Serving' })
+    expect(node).not.toHaveProperty('metrics.strataVision')
+  })
+
+  it('REQ-RUN-026: streams an authenticated tool call before upstream EOF and keeps caller sampling overrides', async () => {
+    const calls: Request[] = []
+    let upstream!: ReadableStreamDefaultController<Uint8Array>
+    const chunk = 'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":""}}]}}]}\n\n'
+    const encode = (part: string) => new TextEncoder().encode(part)
+    const mesh = {
+      fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+        calls.push(new Request(input, init))
+        return new Response(new ReadableStream<Uint8Array>({ start(controller) { upstream = controller; controller.enqueue(encode(chunk)) } }), {
+          headers: { 'content-type': 'text/event-stream' }
+        })
+      }
+    } as Fetcher
+    const { request, heartbeat } = await setup(mesh, { effort: 'high' })
+    await heartbeat('node-a', '100.64.1.10')
+    const denied = await request({ stream: true }, 'admin-secret')
+    expect(denied.status).toBe(401)
+    expect(calls).toEqual([])
+
+    const tools = [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }]
+    const response = await request({ stream: true, tools, reasoning_effort: 'high', temperature: 0, top_p: 0.8, repetition_penalty: 1.15 })
+    expect(response.status).toBe(200)
+    expect(response.headers.get('content-type')?.split(';')[0]).toBe('text/event-stream')
+    const forwarded = calls[0]!
+    expect(forwarded.url).toBe('http://100.64.1.10:8080/v1/chat/completions')
+    expect(forwarded.headers.get('authorization')).toBe('Bearer upstream-secret')
+    expect(await forwarded.json()).toMatchObject({
+      model: modelRef, stream: true, tools, reasoning_effort: 'high', temperature: 0, top_p: 0.8, repetition_penalty: 1.15, presence_penalty: 0
+    })
+    const reader = response.body!.getReader()
+    const decoder = new TextDecoder()
+    // Intentionally keep the upstream open until the caller has actually read the tool event.
+    expect(decoder.decode((await reader.read()).value)).toBe(chunk)
+    upstream.enqueue(encode('data: [DONE]\n\n'))
+    upstream.close()
+    expect(decoder.decode((await reader.read()).value)).toBe('data: [DONE]\n\n')
+    expect((await reader.read()).done).toBe(true)
+  })
+
+  it('REQ-RUN-026: independently pins two users with the same session label across eligible Strata nodes', async () => {
+    const { request, heartbeat, version } = await setup()
+    const updateLoads = async (loadA: number, loadB: number) => {
+      await heartbeat('node-a', '100.64.1.10', { activeRequests: loadA })
+      await heartbeat('node-b', '100.64.1.11', { activeRequests: loadB })
+    }
+    const infer = async (user: string, expectedNode: string, affinity: string) => {
+      const reply = await request({ user })
+      expect(reply.status).toBe(200)
+      expect(reply.headers.get('x-inference-mesh-session-node')).toBe(expectedNode)
+      expect(reply.headers.get('x-inference-mesh-affinity')).toBe(affinity)
+      await reply.text()
+    }
+    const alice = 'user:alice|session:editor'
+    const bob = 'user:bob|session:editor'
+    await updateLoads(0, 1)
+    await infer(alice, 'node-a', 'pinned')
+    await updateLoads(3, 0)
+    await infer(bob, 'node-b', 'pinned')
+    await infer(alice, 'node-a', 'reused')
+    await updateLoads(0, 2)
+    await infer(bob, 'node-b', 'reused')
+    await heartbeat('node-a', '100.64.1.10', { loadedProfileVersion: version - 1 })
+    await infer(alice, 'node-b', 'failed_over')
+    await infer(bob, 'node-b', 'reused')
+  })
 })

@@ -78,11 +78,11 @@ export const CLIENT_EVENTS = `\
     const mode = byId('model-add-mode');
     const runtime = byId('model-add-runtime');
     const split = !!mode && mode.value === 'split';
-    const key = split ? 'split' : (runtime && runtime.value === 'vllm' ? 'vllm' : 'single');
+    const key = split ? 'split' : (runtime && ['vllm', 'strata'].includes(runtime.value) ? runtime.value : 'single');
     const sources = byId('model-add-sources');
     if (sources) sources.dataset.modelSources = key;
     const ref = byId('model-add-ref');
-    if (ref) ref.placeholder = key === 'vllm' ? 'e.g. Qwen/Qwen3.8-27B-FP8' : 'e.g. unsloth/Qwen3-14B-GGUF:Q4_K_M';
+    if (ref) ref.placeholder = key === 'vllm' ? 'e.g. Qwen/Qwen3.8-27B-FP8' : key === 'strata' ? 'e.g. qwen4-35b-a3b:UD-IQ4_XS' : 'e.g. unsloth/Qwen3-14B-GGUF:Q4_K_M';
   }
 
   document.addEventListener('change', (event) => {

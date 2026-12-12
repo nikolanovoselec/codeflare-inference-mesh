@@ -44,7 +44,25 @@ func runtimeMetrics(manager agent.RuntimeManager, loadState *runtimeLoadState, c
 	if state == "dependency-missing" && installError != "" {
 		lastError = installError
 	}
-	profile, loaded := loadState.Snapshot()
+	if strata, ok := manager.(*agent.StrataManager); ok {
+  metrics := strata.Metrics()
+  metrics.ActiveRequests = active
+  selected, ok := agent.SelectedProfile(cfg)
+  if !ok || !strata.MatchesProfile(selected) || !strata.MatchesRelease(cfg.RuntimeVersions.Strata) {
+   metrics.StrataReleaseVersion = ""
+   metrics.LoadedProfileID = ""
+   metrics.LoadedProfileVersion = 0
+   metrics.LoadedModel = ""
+   metrics.ReadyModels = nil
+   metrics.APIReady = false
+   metrics.StrataContextWindow = 0
+   metrics.StrataVision, metrics.StrataDrafting = "", ""
+   if metrics.RuntimeState=="ready" {metrics.RuntimeState="stopping"}
+  }
+  return metrics
+ }
+ profile, loaded := loadState.Snapshot()
+ if runtimeKind=="strata" && state!="ready" { loaded=false }
 	if !loaded && state == "ready" && profile.ID != "" {
 		loadState.Set(profile)
 		loaded = true
@@ -60,32 +78,23 @@ func runtimeMetrics(manager agent.RuntimeManager, loadState *runtimeLoadState, c
 	if !loaded && state == "starting" && profile.UpstreamModel != "" {
 		metrics.NodeState = "loading model " + profile.UpstreamModel
 	}
+	// Installed versions come from runtime observations, never the mutable
+	// desired config. The MeshLLM console poll can override the installer fallback.
 	if state != "downloading" && state != "dependency-missing" && installError == "" {
-		if runtimeKind == "meshllm" {
-			metrics.MeshLLMVersion = runtimeVersionOrDefault(cfg.RuntimeVersions.MeshLLM, agent.MeshLLMPinnedVersion)
+		switch runtime := manager.(type) {
+		case *agent.MeshLLMManager:
+			metrics.MeshLLMVersion = runtime.InstalledVersion()
+		case *agent.LlamaCppManager:
+			observed := runtime.Metrics()
+			metrics.LlamaCppVersion = observed.LlamaCppVersion
+			metrics.LlamaCppBackend = observed.LlamaCppBackend
 		}
-		if runtimeKind == "llamacpp" {
-			metrics.LlamaCppVersion = runtimeVersionOrDefault(cfg.RuntimeVersions.LlamaCpp, agent.LlamaCppDefaultVersion)
-			if direct, ok := manager.(*agent.LlamaCppManager); ok {
-				metrics.LlamaCppBackend = direct.Metrics().LlamaCppBackend
-			}
-		}
-		// vllm deliberately has no arm here: the manager reports the *installed*
-		// version from the completion marker, so echoing the desired config back
-		// would make the console's desired-vs-installed comparison a tautology.
 	}
 	if loaded {
 		metrics.LoadedProfileID = profile.ID
 		metrics.LoadedProfileVersion = profile.Version
 	}
 	return metrics
-}
-
-func runtimeVersionOrDefault(value string, fallback string) string {
-	if value != "" {
-		return value
-	}
-	return fallback
 }
 
 // applyMeshStatusMetrics overlays the per-tick MeshLLM console and API poll
@@ -121,7 +130,9 @@ func applyMeshStatusMetrics(metrics agent.NodeMetrics, profile agent.ModelProfil
 	metrics.StageAssignments = append([]agent.MeshLLMStage(nil), status.Stages...)
 	metrics.APIReady = apiReady
 	metrics.ConsoleReady = consoleReady
-	metrics.MeshLLMVersion = status.Version
+	if status.Version != "" {
+		metrics.MeshLLMVersion = status.Version
+	}
 	metrics.NodeState = status.NodeState
 	if status.TokPerSec > 0 {
 		metrics.TokensPerSecond = status.TokPerSec
