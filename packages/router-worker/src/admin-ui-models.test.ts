@@ -220,9 +220,13 @@ describe('Strata in the existing Models console', () => {
   afterEach(resetDashboardEnvironment)
 
   it('REQ-RUN-026: adds a custom Strata profile at a pinned commit when the Hub lookup is unavailable', async () => {
+    const lookupUrls: string[] = []
     const { router } = routerFixture({
       releasesFetcher: githubReleasesFetcher([]),
-      strataHubFetcher: async () => new Response(null, { status: 503 })
+      strataHubFetcher: async (target) => {
+        lookupUrls.push(String(target))
+        return new Response(null, { status: 503 })
+      }
     })
     const { token } = await mintKey(router)
     const html = adminUiHtml('https://router.test', { view: 'dashboard', phase: 'complete', customDomain: 'router.test', recovery: false })
@@ -258,7 +262,10 @@ describe('Strata in the existing Models console', () => {
 
     revisionInput.value = 'ReleaseCandidate'
     await harness.clickAction('model-add')
+    await harness.clickAction('model-add')
     expect.soft(revisionInput.value).toBe('ReleaseCandidate')
+    const namedLookup = 'https://huggingface.co/api/models/nokeepai/Qwen4-35B-A3B-Unbound-GGUF/revision/ReleaseCandidate'
+    expect.soft(lookupUrls.slice(-2)).toEqual([namedLookup, namedLookup])
 
     revisionInput.value = revision
     ref.value = 'example/Other-Qwen4-GGUF:IQ4_XS'
@@ -267,8 +274,13 @@ describe('Strata in the existing Models console', () => {
     await harness.clickAction('model-add')
     expect.soft(output.textContent).toMatch(/Hugging Face.*commit SHA/i)
 
+    // Submit a changed reference without relying on an input or change event.
+    revisionInput.value = 'a'.repeat(40)
     ref.value = modelRef
-    await harness.change(ref)
+    await harness.clickAction('model-add')
+    expect.soft(lookupUrls.at(-1)).toBe('https://huggingface.co/api/models/nokeepai/Qwen4-35B-A3B-Unbound-GGUF/revision/main')
+    expect.soft(output.textContent).toMatch(/Hugging Face.*commit SHA/i)
+
     revisionInput.value = revision.toUpperCase()
     await harness.change(ref)
     await harness.clickAction('model-add')
