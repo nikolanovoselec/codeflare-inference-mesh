@@ -38,7 +38,9 @@ export class MemoryStore implements Store {
   }
 
   private writeProfile(profile: ModelProfile): void {
-    const incarnation = this.profiles.get(profile.id)?.incarnation ?? crypto.randomUUID()
+    const current = this.profiles.get(profile.id)
+    const incarnation = !current || (current.profile.runtime === 'strata' && profile.runtime !== 'strata')
+      ? crypto.randomUUID() : current.incarnation
     this.profiles.set(profile.id, { profile: normalizeModelProfile(profile), incarnation })
   }
 
@@ -57,11 +59,11 @@ export class MemoryStore implements Store {
   private writeIfClaimsAvailable(profile: ModelProfile, fromStrata = false, catalog?: readonly ModelProfile[]): boolean {
     const normalized = normalizeModelProfile(profile)
     const exclusive = fromStrata || normalized.runtime === 'strata'
-    for (const { profile: other } of this.profiles.values()) {
+    for (const { profile: other, incarnation } of this.profiles.values()) {
       if (other.id === profile.id) continue
       const strict = exclusive || other.runtime === 'strata'
       if (!strict && catalog === undefined) continue
-      const before = !strict ? catalog?.find(({ id, runtime }) => id === other.id && runtime !== 'strata') : undefined
+      const before = !strict ? catalog?.find((peer) => peer.id === other.id && peer.runtime !== 'strata' && this.profileSnapshots.get(peer) === incarnation) : undefined
       const known = before ? overlappingProfileClaims(normalized, before) : []
       if (overlappingProfileClaims(normalized, other).some((claim) => !known.includes(claim))) return false
     }

@@ -88,8 +88,12 @@ type serviceLoop struct {
 	lastHeartbeatError string
 	errLog             io.Writer
 
-	lastReloadNonce string
-	lastMetrics     agent.NodeMetrics
+	// Heartbeat-owned restart directives survive a busy slot until an eligible
+	// restart accepts the latest config and pending reload nonce.
+	pendingReloadNonce           string
+	pendingRuntimeVersionRestart bool
+	lastReloadNonce              string
+	lastMetrics                  agent.NodeMetrics
 
 	meshWaitSelfHealKey   string
 	meshWaitSelfHealTicks int

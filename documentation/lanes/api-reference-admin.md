@@ -432,7 +432,7 @@ POST /admin/nodes/{nodeId}/activate
 
 ### POST /admin/nodes/:nodeId/reload
 
-Restart the node's `mesh-llm` runtime on demand (Force Reload), to recover a wedged runtime without SSH. The automation twin is `POST /api/v1/nodes/{nodeId}/reload`.
+Records a one-shot request to restart the node's selected managed runtime without SSH. The automation twin is `POST /api/v1/nodes/{nodeId}/reload`.
 
 ```
 POST /admin/nodes/{nodeId}/reload
@@ -450,11 +450,13 @@ POST /admin/nodes/{nodeId}/reload
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | A one-shot reload nonce is stamped on the node (`node_reload_requested` audit event) and carried on its next heartbeat; the node drains and restarts `mesh-llm` exactly once, then echoes the nonce back so the directive is retired. | `{ "ok": true, "reloadNonce": "<nonce>" }` |
+| `200` | A one-shot reload request is recorded (`node_reload_requested` audit event). This does not confirm a relaunch or readiness. | `{ "ok": true, "reloadNonce": "<nonce>" }` |
 | `401` | The caller is not an admin (or, for the API twin, lacks a valid automation key). | `{ "error": "unauthorized" }` |
 | `404` | No such node. | `{ "error": "unknown_node" }` |
 
 **Implements:** [REQ-ADM-032](../../sdd/spec/setup-admin.md#req-adm-032-node-force-reload), [REQ-NODE-012](../../sdd/spec/node-agent.md#req-node-012-on-demand-runtime-reload)
+
+The router sends the nonce on heartbeats until the agent accepts and echoes it. Repeated delivery does not schedule another restart. Withdrawal, replacement, or deactivation may supersede an accepted Strata restart. ([REQ-NODE-012](../../sdd/spec/node-agent.md#req-node-012-on-demand-runtime-reload))
 
 ### GET /admin/meshes
 
@@ -810,7 +812,7 @@ Mode `split` builds a MeshLLM layer-package profile and forces `runtime: "meshll
 | `201` | A new inactive profile is created in its mesh carrying that mesh's stable alias (`codeflare-mesh` for the default mesh) with `rolloutPercent` zero, `split` set per mode for MeshLLM, `runtime` set to the selected runtime, and a `profile_added` audit event records the reference and mesh. | `{ "ok": true, "profileId": string, "displayName": string, "split": boolean, "runtime": "meshllm" \| "llamacpp" \| "vllm" \| "strata", "model": ModelProjection }` |
 | `400` | `modelRef` is missing/blank or carries a `:quant` tag with `runtime: "vllm"`, `runtime` is invalid, a direct runtime was requested with `mode: "split"`, or `meshId` named no existing mesh. | `{ "error": "invalid_model_ref" \| "invalid_runtime" \| "split_requires_meshllm" \| "unknown_mesh", "requestId": string }` See [Strata validation errors](api-reference.md#strata-validation-errors). |
 | `401` | Admin credential is missing or invalid. | `{ "error": "unauthorized" }` |
-| `409` | The reference's derived profile id already exists, or a bind-port or callable-name claim involving Strata conflicts at commit. | `{ "error": "duplicate_profile", "profileId": string, "requestId": string }`; commit-time claim conflict: `profile_changed`. |
+| `409` | The reference's derived profile id already exists, or a bind-port or callable-name claim conflicts at commit. | `{ "error": "duplicate_profile", "profileId": string, "requestId": string }`; commit-time claim conflict: `profile_changed`. |
 | `502` | Could not resolve the immutable revision for a custom Strata source. Nothing was saved. | `strata_revision_unavailable` error body. |
 
 For Strata field defaults and resets, see [Strata settings](api-reference.md#strata-settings-and-resets).
@@ -861,8 +863,10 @@ Every runtime accepts the profile-level `sampling` block — `mode` (`thinking` 
 | `400` | `profileId` is missing, the mesh id named no existing mesh, or the context window, model reference, VRAM budget, display name, call name, runtime, or runtime tunable was invalid — including a launch source that no longer reconstructs from the reference or a quant tag that resolves no file. | One token from the `400` list below the table. See [Strata validation errors](api-reference.md#strata-validation-errors). |
 | `401` | Admin credential is missing or invalid. | Error object. |
 | `404` | No profile with that id exists. | `unknown_profile` error body. |
-| `409` | The call name fails validation, or the edit conflicts at commit. | `call_name_conflict` for a reserved mesh alias or a name already in use at validation. `profile_changed` for a stale snapshot (including a concurrent conversion to or from Strata) or a competing bind-port or callable-name claim involving Strata at commit. Fetch the current profile and retry only if it is still the intended profile. |
+| `409` | The call name fails validation, or the edit conflicts at commit. | `call_name_conflict` for a reserved mesh alias or a name already in use at validation. `profile_changed` for a stale snapshot or a competing bind-port or callable-name claim at commit. |
 | `502` | Could not resolve the immutable revision for a custom Strata source. Nothing was saved. | `strata_revision_unavailable` error body. |
+
+On `profile_changed`, fetch the current profile and retry only if it is still the intended profile.
 
 The `400` token is one of `invalid_profile_config`, `unknown_mesh`, `invalid_context_window`, `invalid_model_ref`, `invalid_max_vram`, `invalid_display_name`, `invalid_call_name`, `invalid_runtime`, `invalid_parallel`, `invalid_batch`, `invalid_ubatch`, `invalid_maxOutputTokens`, `invalid_cacheTypeK`, `invalid_cacheTypeV`, `invalid_flash_attn`, `invalid_mmproj`, `invalid_kv_unified`, `kv_unified_auto_conflict`, `invalid_reasoning`, `invalid_prefix_cache`, `invalid_llamacpp`, `invalid_contextWindow`, `invalid_bindPort`, `invalid_hfRepo`, `invalid_cachePrompt`, `bind_port_conflict`, `invalid_quant_tag`, `model_source_mismatch`, `invalid_sampling`, `invalid_sampling_mode`, or the failing parameter's `invalid_sampling_<field>`.
 
@@ -917,7 +921,7 @@ POST /admin/profiles/duplicate
 | `400` | `profileId` is missing or not a string. | `{ "error": "invalid_profile_config", "requestId": string }` |
 | `401` | Admin credential is missing or invalid. | `{ "error": "unauthorized" }` |
 | `404` | No profile with that id exists. | `{ "error": "unknown_profile", "requestId": string }` |
-| `409` | The copy was not created due to a conflict involving Strata. | `duplicate_profile` with `profileId` if that sibling already exists, `profile_changed` for a competing bind port or callable name, or `bind_port_conflict` if no Strata port is available. |
+| `409` | The copy was not created due to a conflict. | `duplicate_profile` with `profileId` if that sibling already exists, `profile_changed` for a competing bind port or callable name, or `bind_port_conflict` if no Strata port is available. |
 
 **Implements:** [REQ-RUN-017](../../sdd/spec/runtime-profiles.md#req-run-017-profile-duplication)
 

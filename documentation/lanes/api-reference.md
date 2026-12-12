@@ -722,7 +722,7 @@ POST /api/v1/nodes/{id}/activate
 
 ### POST /api/v1/nodes/{id}/reload
 
-Force Reload: restarts the node's `mesh-llm` runtime on demand to recover a wedged runtime without SSH. Reversible and never decommissions the node. The automation twin of the console's Force Reload control. Requires an automation key.
+Records a one-shot request to restart the node's selected managed runtime without SSH or decommissioning the node. This is the automation twin of the console's Force Reload control. Requires an automation key.
 
 ```http
 POST /api/v1/nodes/{id}/reload
@@ -738,11 +738,13 @@ POST /api/v1/nodes/{id}/reload
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | A one-shot reload nonce is stamped on the node; its next heartbeat carries the nonce, the agent drains and restarts `mesh-llm` exactly once, then echoes the nonce back so the directive retires. | `{ "ok": true, "reloadNonce": string }`. |
+| `200` | A one-shot reload request is recorded. This does not confirm a relaunch or readiness. | `{ "ok": true, "reloadNonce": string }`. |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
 | `404` | No node with that id exists, or the node is revoked. | `unknown_node` error body. |
 
 **Implements:** [REQ-ADM-032](../../sdd/spec/setup-admin.md#req-adm-032-node-force-reload), [REQ-NODE-012](../../sdd/spec/node-agent.md#req-node-012-on-demand-runtime-reload)
+
+The router sends the nonce on heartbeats until the agent accepts and echoes it. Repeated delivery does not schedule another restart. Withdrawal, replacement, or deactivation may supersede an accepted Strata restart. ([REQ-NODE-012](../../sdd/spec/node-agent.md#req-node-012-on-demand-runtime-reload))
 
 ### GET /api/v1/meshes
 
@@ -866,7 +868,7 @@ POST /api/v1/models
 | `201` | A new inactive model is created in its mesh carrying that mesh's stable callable name (`codeflare-mesh` for the default mesh); it reaches production only through `POST /api/v1/models/{id}/enable`. | `{ "ok": true, "model": ModelProjection }`. |
 | `400` | `modelRef` is missing/blank or carries a `:quant` tag with `runtime: "vllm"`, `runtime` is invalid, a direct runtime was requested with `mode: "split"`, or `meshId` named no existing mesh. | `invalid_model_ref` / `invalid_runtime` / `split_requires_meshllm` / `unknown_mesh` error body. See [Strata validation errors](#strata-validation-errors). |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
-| `409` | The reference's derived id already exists, or a bind-port or callable-name claim involving Strata conflicts at commit. | `duplicate_profile` error body; commit-time claim conflict: `profile_changed`. |
+| `409` | The reference's derived id already exists, or a bind-port or callable-name claim conflicts at commit. | `duplicate_profile` error body; commit-time claim conflict: `profile_changed`. |
 | `502` | Could not resolve the immutable revision for a custom Strata source. Nothing was saved. | `strata_revision_unavailable` error body. |
 
 **Implements:** [REQ-API-007](../../sdd/spec/control-plane-api.md#req-api-007-programmatic-model-onboarding), [REQ-ADM-027](../../sdd/spec/setup-admin.md#req-adm-027-model-naming-and-rename), [REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership), [REQ-RUN-026](../../sdd/spec/runtime-profiles.md#req-run-026-direct-strata-profiles)
@@ -915,8 +917,10 @@ The launch source is carried by the `llamacpp` block's `hfRepo`, `quant`, and op
 | `400` | The context window, model reference, VRAM budget, display name, call name, mesh id, runtime, or runtime tunable was invalid — including a launch source that no longer reconstructs from the reference or a quant tag that resolves no file. | One token from the `400` list below the table. See [Strata validation errors](#strata-validation-errors). |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
 | `404` | No model with that id exists. | `unknown_profile` error body. |
-| `409` | The call name fails validation, or the edit conflicts at commit. | `call_name_conflict` for a reserved mesh alias or a name already in use at validation. `profile_changed` for a stale snapshot (including a concurrent conversion to or from Strata) or a competing bind-port or callable-name claim involving Strata at commit. Fetch the current profile and retry only if it is still the intended profile. |
+| `409` | The call name fails validation, or the edit conflicts at commit. | `call_name_conflict` for a reserved mesh alias or a name already in use at validation. `profile_changed` for a stale snapshot or a competing bind-port or callable-name claim at commit. |
 | `502` | Could not resolve the immutable revision for a custom Strata source. Nothing was saved. | `strata_revision_unavailable` error body. |
+
+On `profile_changed`, fetch the current profile and retry only if it is still the intended profile.
 
 The `400` token is one of `invalid_context_window`, `invalid_model_ref`, `invalid_max_vram`, `invalid_display_name`, `invalid_call_name`, `unknown_mesh`, `invalid_runtime`, `invalid_parallel`, `invalid_batch`, `invalid_ubatch`, `invalid_maxOutputTokens`, `invalid_cacheTypeK`, `invalid_cacheTypeV`, `invalid_flash_attn`, `invalid_mmproj`, `invalid_kv_unified`, `kv_unified_auto_conflict`, `invalid_reasoning`, `invalid_llamacpp`, `invalid_contextWindow`, `invalid_bindPort`, `invalid_hfRepo`, `invalid_cachePrompt`, `bind_port_conflict`, `invalid_quant_tag`, `model_source_mismatch`, `invalid_model_config`, `invalid_sampling`, `invalid_sampling_mode`, or the failing parameter's `invalid_sampling_<field>`.
 
@@ -930,7 +934,7 @@ Custom model responses include the read-only `strata.resolvedRevision` commit. O
 
 #### Strata validation errors
 
-Invalid references return `invalid_model_ref`; a conflicting reference or carried artifact override returns `model_source_mismatch`. Split mode returns `split_requires_meshllm`; incompatible runtime settings blocks or fields return `invalid_model_config`. Invalid settings return `invalid_strata`, `invalid_strata_shards`, `invalid_strata_artifacts`, or `invalid_<field>`; Strata port conflicts detected during validation return `400 bind_port_conflict`. Conflicts that first arise at commit return `409 profile_changed`. A custom source whose immutable revision cannot be resolved returns `strata_revision_unavailable`; no profile change is saved.
+On Strata add or configure, invalid references return `invalid_model_ref`; a conflicting reference or carried artifact override returns `model_source_mismatch`. Split mode returns `split_requires_meshllm`; incompatible runtime settings blocks or fields return `invalid_model_config`. Invalid settings return `invalid_strata`, `invalid_strata_shards`, `invalid_strata_artifacts`, or `invalid_<field>`; Strata port conflicts detected during validation return `400 bind_port_conflict`. A new competing claim at commit returns `409 profile_changed`. Duplicate operations report port exhaustion separately. ([REQ-RUN-026](../../sdd/spec/runtime-profiles.md#req-run-026-direct-strata-profiles)) A custom source whose immutable revision cannot be resolved returns `strata_revision_unavailable`; no profile change is saved.
 
 ### POST /api/v1/models/{id}/enable
 
@@ -1001,7 +1005,7 @@ POST /api/v1/models/{id}/duplicate
 | `201` | The copy was created switched off in the source's mesh and a `model_duplicated` audit event targets the copy with `{ "from": string }` naming the source. | `{ "ok": true, "profileId": string, "model": Model }`. |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
 | `404` | No model with that id exists. | `unknown_profile` error body. |
-| `409` | The copy was not created due to a conflict involving Strata. | `duplicate_profile` with `profileId` if that sibling already exists, `profile_changed` for a competing bind port or callable name, or `bind_port_conflict` if no Strata port is available. |
+| `409` | The copy was not created due to a conflict. | `duplicate_profile` with `profileId` if that sibling already exists, `profile_changed` for a competing bind port or callable name, or `bind_port_conflict` if no Strata port is available. |
 
 **Implements:** [REQ-API-005](../../sdd/spec/control-plane-api.md#req-api-005-programmatic-model-management), [REQ-RUN-017](../../sdd/spec/runtime-profiles.md#req-run-017-profile-duplication)
 

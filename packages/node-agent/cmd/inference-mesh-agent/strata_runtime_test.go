@@ -476,6 +476,104 @@ func TestREQRUN027HeartbeatPreservesRestoredLegacyBeforeStrataSwitchStops(t *tes
 	}
 }
 
+func TestREQNODE012REQNODE013HeartbeatDefersRestoredLegacyRestartDuringStrataDrain(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		reload        bool
+		version       bool
+		profileChange bool
+		reactivate    bool
+	}{
+		{name: "force reload", reload: true},
+		{name: "persisted runtime version", version: true},
+		{name: "reload and version coalesce", reload: true, version: true},
+		{name: "profile restart accepts both", reload: true, version: true, profileChange: true},
+		{name: "reactivation accepts both", reload: true, version: true, reactivate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				loop, outgoing, legacy, strata := legacyStrataSwitchFixture(t)
+				loop.cudaProbe = func() bool { return false }
+				loop.cmdRunner = func(context.Context, string, ...string) ([]byte, error) { return nil, nil }
+				ctx := context.Background()
+				if tc.reload {
+					legacy.ReloadNonce = "restore-reload"
+				}
+				if tc.version {
+					legacy.DesiredRuntimeVersions.MeshLLM = "v0.73.0"
+				}
+				echo := func() string {
+					cfg := loop.currentConfig()
+					metrics, identity := loop.collect(ctx, cfg)
+					return agent.HeartbeatFromConfig(cfg, metrics, loop.activeRequests.Value(), identity).ReloadNonce
+				}
+
+				finish := loop.activeRequests.Begin()
+				defer finish()
+				loop.handleResponse(ctx, strata)
+				synctest.Wait()
+				loop.handleResponse(ctx, legacy)
+				if got := echo(); got != "" {
+					t.Errorf("heartbeat echoed %q before a restart could accept it", got)
+				}
+				if tc.version {
+					persisted, err := agent.LoadConfig(loop.configPath)
+					if err != nil || persisted.RuntimeVersions.MeshLLM != legacy.DesiredRuntimeVersions.MeshLLM {
+						t.Fatalf("runtime version not persisted while the restart was blocked: %q, %v", persisted.RuntimeVersions.MeshLLM, err)
+					}
+				}
+				finish()
+				time.Sleep(500 * time.Millisecond) // Resume the in-progress drain.
+				synctest.Wait()
+				if loop.currentManager() != outgoing || outgoing.restartCount() != 0 || slices.Contains(outgoing.eventLog(), "stop") {
+					t.Fatalf("superseded switch disrupted legacy before a fresh heartbeat: %v", outgoing.eventLog())
+				}
+
+				if tc.profileChange {
+					profile := legacy.DesiredProfiles[0]
+					profile.MeshLLM.MaxVramGb = 16
+					legacy.DesiredProfiles = []agent.ModelProfile{profile}
+				}
+				if tc.reactivate {
+					loop.handleResponse(ctx, agent.HeartbeatResponse{Deactivated: true})
+				}
+				finishRestartDrain := loop.activeRequests.Begin()
+				defer finishRestartDrain()
+				retry := legacy
+				if tc.profileChange || tc.reactivate {
+					retry.ReloadNonce = "" // A restart for another reason can accept the pending nonce.
+				}
+				loop.handleResponse(ctx, retry)
+				synctest.Wait()
+				if got := echo(); got != legacy.ReloadNonce || outgoing.restartCount() != 0 {
+					t.Errorf("accepted restart still draining: echo = %q, want %q; events = %v", got, legacy.ReloadNonce, outgoing.eventLog())
+				}
+				finishRestartDrain()
+				time.Sleep(500 * time.Millisecond)
+				synctest.Wait()
+				if loop.currentManager() != outgoing || outgoing.restartCount() != 1 {
+					t.Fatalf("restored legacy did not restart exactly once after drain: %v", outgoing.eventLog())
+				}
+				if len(outgoing.restartInputs) != 1 {
+					t.Fatalf("restart did not render the current assignment: %v", outgoing.eventLog())
+				}
+				input := outgoing.restartInputs[0]
+				if tc.version && input.MeshLLMVersion != legacy.DesiredRuntimeVersions.MeshLLM {
+					t.Errorf("restart version = %q, want %q", input.MeshLLMVersion, legacy.DesiredRuntimeVersions.MeshLLM)
+				}
+				if tc.profileChange && input.MaxVramGb != 16 {
+					t.Errorf("restart VRAM = %v, want 16", input.MaxVramGb)
+				}
+				loop.handleResponse(ctx, legacy)
+				synctest.Wait()
+				if outgoing.restartCount() != 1 {
+					t.Errorf("same heartbeat restarted legacy again: %v", outgoing.eventLog())
+				}
+			})
+		})
+	}
+}
+
 func TestREQRUN027HeartbeatRecoversLegacyAssignmentAfterSupersededStrataSwitch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		loop, outgoing, legacy, strata := legacyStrataSwitchFixture(t)

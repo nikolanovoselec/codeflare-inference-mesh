@@ -419,6 +419,59 @@ describe('D1 store behavioral contracts', () => {
       }
     })
 
+    it.each([
+      ['round trip', 'current'], ['round trip', 'older'],
+      ['settings edit', 'current'], ['settings edit', 'older']
+    ] as const)('REQ-RUN-026: delayed legacy reuse after a peer %s with a %s row', async (change, row) => {
+      const { db, store, add, config } = await setup()
+      const port = 4850
+      const legacyModel = async (modelRef: string, bindPort: number) => {
+        const response = await add({ runtime: 'vllm', modelRef })
+        expect(response.status).toBe(201)
+        const { model: { id } } = await response.json() as { model: { id: string } }
+        expect((await config(id, { vllm: { bindPort } })).status).toBe(200)
+        expect(await store.getProfileById(id)).toMatchObject({ vllm: { bindPort } })
+        return id
+      }
+      const editing = await legacyModel('org/editing', 4900)
+      const peer = await legacyModel('org/peer', port)
+      if (row === 'older') {
+        // Pre-incarnation persisted profile fixture.
+        db.sql.prepare("UPDATE model_profiles SET profile_json = json_remove(profile_json, '$._incarnation') WHERE id = ?").run(peer)
+      }
+      const reuse = { vllm: { bindPort: port } }
+      const boundary = db.pauseNextProfileWrite()
+      const pending = config(editing, reuse)
+      await boundary.pending
+      try {
+        if (change === 'round trip') {
+          expect((await config(peer, { runtime: 'strata', modelRef: 'org/peer-GGUF:IQ4_XS', strata: { bindPort: 4950 } })).status).toBe(200)
+          expect(await store.getProfileById(peer)).toMatchObject({ runtime: 'strata', strata: { bindPort: 4950 } })
+          expect((await config(peer, { runtime: 'vllm', modelRef: 'org/peer', ...reuse })).status).toBe(200)
+        } else {
+          expect((await config(peer, { name: 'Updated peer settings' })).status).toBe(200)
+        }
+        expect(await store.getProfileById(peer)).toMatchObject({ runtime: 'vllm', ...reuse })
+        const committed = await store.listProfiles()
+        const audit = await store.listAudit(30)
+        boundary.release()
+        const result = await pending
+        if (change === 'round trip') {
+          expect(result.status).toBe(409)
+          expect(await result.json()).toMatchObject({ error: 'profile_changed' })
+          expect(await store.listProfiles()).toEqual(committed)
+          expect(await store.listAudit(30)).toEqual(audit)
+          expect((await config(editing, reuse)).status).toBe(200)
+        } else {
+          expect(result.status).toBe(200)
+        }
+        expect(await store.getProfileById(editing)).toMatchObject(reuse)
+        expect(await store.getProfileById(peer)).toEqual(committed.find(({ id }) => id === peer))
+      } finally {
+        boundary.release()
+      }
+    })
+
     it('REQ-RUN-026: a nonconflicting legacy edit keeps established port reuse across an unrelated outgoing Strata conversion', async () => {
       const { db, store, add, config } = await setup()
       const added = await add({ runtime: 'strata', modelRef: 'org/original-GGUF:IQ4_XS' })
@@ -480,6 +533,36 @@ describe('D1 store behavioral contracts', () => {
       expect(await store.getProfileByPublicModel('codeflare-mesh')).toBeUndefined()
       expect((await store.listAudit(30)).filter(({ target, type }) => target === legacy.id && type === 'model_mesh_assigned')).toHaveLength(1)
     })
+  })
+
+  it.each(['round trip', 'settings edit'] as const)('REQ-RUN-026: MemoryStore matches legacy port reuse after a peer %s', async (change) => {
+    const store = new MemoryStore()
+    const editing = buildCustomProfile({ modelRef: 'org/editing', runtime: 'vllm', split: false, existing: [] })
+    const peer = buildCustomProfile({ modelRef: 'org/peer', runtime: 'vllm', split: false, existing: [editing] })
+    const reuse = { ...editing, version: 2, vllm: { ...editing.vllm!, bindPort: peer.vllm!.bindPort } }
+    expect(await store.setProfile(editing)).toBe(true)
+    expect(await store.setProfile(peer)).toBe(true)
+    const catalog = await store.listProfiles()
+    const expected = catalog.find(({ id }) => id === editing.id)!
+    const other = catalog.find(({ id }) => id === peer.id)!
+    if (change === 'round trip') {
+      const modelRef = 'org/peer-GGUF:IQ4_XS'
+      const strata = buildCustomProfile({ modelRef, runtime: 'strata', split: false, existing: catalog, strata: { modelRef, bindPort: 4800 } })
+      expect(await store.setProfileIfCurrent({ ...strata, id: peer.id, version: 2 }, other, catalog)).toBe(true)
+      const checked = await store.listProfiles()
+      expect(await store.setProfileIfCurrent({ ...peer, version: 3 }, checked.find(({ id }) => id === peer.id)!, checked)).toBe(true)
+    } else {
+      expect(await store.setProfileIfCurrent({ ...other, displayName: 'Updated peer settings', version: 2 }, other, catalog)).toBe(true)
+    }
+    if (change === 'round trip') {
+      const fresh = await store.listProfiles()
+      expect(await store.setProfileIfCurrent(reuse, expected, catalog)).toBe(false)
+      expect(await store.listProfiles()).toEqual(fresh)
+      expect(await store.setProfileIfCurrent(reuse, fresh.find(({ id }) => id === editing.id)!, fresh)).toBe(true)
+    } else {
+      expect(await store.setProfileIfCurrent(reuse, expected, catalog)).toBe(true)
+    }
+    expect((await store.listProfiles()).find(({ id }) => id === editing.id)).toEqual(reuse)
   })
 
   it('REQ-RUN-026: D1 preserves shared mesh aliases and legacy-only port reuse', async () => {

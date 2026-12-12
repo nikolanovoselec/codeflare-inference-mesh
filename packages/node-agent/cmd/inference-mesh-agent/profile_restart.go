@@ -40,6 +40,17 @@ func (s *serviceLoop) beginProfileRestart(cfg agent.Config) bool {
 	return ok
 }
 
+// startHeartbeatRestart takes an already-claimed restart slot and a selected
+// profile. Acceptance, not a successful launch or readiness, consumes directives.
+func (s *serviceLoop) startHeartbeatRestart(ctx context.Context, cfg agent.Config, epoch uint64, restartState string) {
+	if s.pendingReloadNonce != "" {
+		s.lastReloadNonce = s.pendingReloadNonce
+		s.pendingReloadNonce = ""
+	}
+	s.pendingRuntimeVersionRestart = false
+	go s.finishProfileRestart(ctx, cfg, epoch, restartState)
+}
+
 func (s *serviceLoop) finishProfileRestart(ctx context.Context, cfg agent.Config, epoch uint64, restartState string) {
 	defer finishRestart(&s.restartMu, &s.restartPending)
 	// Bound the restart so a Stop hung on a mesh-llm ignoring SIGTERM cannot block this
@@ -264,7 +275,7 @@ func restartMeshRuntime(ctx context.Context, cfg agent.Config, profile agent.Mod
 
 // reconcileStrata covers desired-state convergence for the native runtime
 // without changing legacy empty-list, retry or bootstrap behavior.
-func (s *serviceLoop) reconcileStrata(ctx context.Context, cfg agent.Config, epoch uint64, reactivated, reload bool) bool {
+func (s *serviceLoop) reconcileStrata(ctx context.Context, cfg agent.Config, epoch uint64, reactivated bool) bool {
 	manager := s.currentManager()
 	profile, selected := agent.SelectedProfile(cfg)
 	if manager == nil && (!selected || profile.Runtime != "strata") {
@@ -294,7 +305,7 @@ func (s *serviceLoop) reconcileStrata(ctx context.Context, cfg agent.Config, epo
 		}()
 		return true
 	}
-	needsRestart := manager == nil || reactivated || reload
+	needsRestart := manager == nil || reactivated || s.pendingReloadNonce != ""
 	if manager != nil {
 		state := manager.State()
 		desired := profileKey(profile)
@@ -308,7 +319,7 @@ func (s *serviceLoop) reconcileStrata(ctx context.Context, cfg agent.Config, epo
 			manager.SetState("starting")
 		}
 		s.loadState.SetStarting(profile)
-		go s.finishProfileRestart(ctx, cfg, epoch, "starting")
+		s.startHeartbeatRestart(ctx, cfg, epoch, "starting")
 	}
 	return true
 }

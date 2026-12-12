@@ -18,28 +18,30 @@ const gateConfigCache = new WeakMap<D1Database, Map<string, { at: number; value:
  */
 export const OPERATIONAL_EVENT_CHURN_TYPES = ['mesh_state_stored', 'mesh_state_cleared', 'mesh_token_rotated', 'mesh_token_removed'] as const
 
-type StoredProfile = ModelProfile & { readonly _incarnation?: string }
-const profileSnapshots = new WeakMap<ModelProfile, { readonly json: string; readonly incarnation: string | undefined }>()
+type StoredProfile = ModelProfile & { readonly _incarnation?: string | null }
+const profileSnapshots = new WeakMap<ModelProfile, { readonly json: string; readonly incarnation: string | null }>()
 
 // Only the persisted JSON carries the incarnation. Raw profile consumers (including
 // node assignments) see the public shape; the store keeps the exact read separately.
 function profileFromJson(json: string): ModelProfile {
   const { _incarnation, ...data } = parseJson<StoredProfile>(json)
   const profile = normalizeModelProfile(data)
-  profileSnapshots.set(profile, { json, incarnation: _incarnation })
+  profileSnapshots.set(profile, { json, incarnation: _incarnation ?? null })
   return profile
 }
 
 // Strata claims are exclusive, including on an outgoing conversion. For a
 // validated legacy write, reject only competing legacy claims that appeared
-// after validation, not legacy reuse that the caller already saw. The stable
-// alias is deliberately shared when it is the stable alias of both profiles.
+// after validation, not legacy reuse that the caller already saw in the same
+// incarnation. IS also matches two NULLs for older rows. The stable alias is
+// deliberately shared when it is the stable alias of both profiles.
 const PROFILE_CLAIMS_AVAILABLE = `NOT EXISTS (
   SELECT 1 FROM model_profiles AS other
   LEFT JOIN json_each(?) AS known ON known.key = other.id AND json_extract(other.profile_json, '$.runtime') IS NOT 'strata'
+    AND json_extract(other.profile_json, '$._incarnation') IS json_extract(known.value, '$.incarnation')
   WHERE other.id <> ? AND (? = 1 OR json_extract(other.profile_json, '$.runtime') = 'strata')
     AND EXISTS (SELECT 1 FROM json_each(?) AS proposed
-      WHERE proposed.value NOT IN (SELECT value FROM json_each(known.value))
+      WHERE proposed.value NOT IN (SELECT value FROM json_each(known.value, '$.claims'))
         AND CASE WHEN proposed.type = 'text' THEN EXISTS (
           SELECT 1 FROM json_each(other.profile_json, '$.publicAliases') AS alias
           WHERE alias.value = proposed.value AND (alias.value <> ? OR alias.value <> CASE coalesce(json_extract(other.profile_json, '$.meshId'), '${DEFAULT_MESH_ID}')
@@ -62,8 +64,10 @@ function profileClaims(profile: ModelProfile, expected?: ModelProfile | null, ca
   const exclusive = profile.runtime === 'strata' || expected?.runtime === 'strata'
   const known = exclusive ? [] : (catalog ?? []).flatMap((other) => {
     if (other.id === profile.id || other.runtime === 'strata') return []
+    const snapshot = profileSnapshots.get(other)
+    if (!snapshot) return []
     const claims = overlappingProfileClaims(profile, other)
-    return claims.length ? [[other.id, claims] as const] : []
+    return claims.length ? [[other.id, { incarnation: snapshot.incarnation, claims }] as const] : []
   })
   const port = profile[profile.runtime]?.bindPort
   return [JSON.stringify(Object.fromEntries(known)), profile.id, exclusive || catalog !== undefined ? 1 : 0,
@@ -111,7 +115,7 @@ export class D1Store implements Store {
     const result = await this.db.prepare(`INSERT INTO model_profiles (id, profile_json, active, rollout_percent, version, updated_at)
       SELECT ?, ?, ?, ?, ?, ? WHERE ${PROFILE_CLAIMS_AVAILABLE}
       ON CONFLICT(id) DO UPDATE SET profile_json = json_set(excluded.profile_json, '$._incarnation',
-        coalesce(json_extract(model_profiles.profile_json, '$._incarnation'), json_extract(excluded.profile_json, '$._incarnation'))),
+        json_extract(model_profiles.profile_json, '$._incarnation')),
         active = excluded.active, rollout_percent = excluded.rollout_percent, version = excluded.version, updated_at = excluded.updated_at
       WHERE json_extract(model_profiles.profile_json, '$.runtime') IS NOT 'strata'`)
       .bind(normalized.id, JSON.stringify({ ...normalized, _incarnation: crypto.randomUUID() }), normalized.active ? 1 : 0, normalized.rolloutPercent, normalized.version, this.now(), ...profileClaims(normalized))
@@ -123,10 +127,14 @@ export class D1Store implements Store {
     const snapshot = expected ? profileSnapshots.get(expected) : undefined
     if (expected && (!snapshot || expected.id !== profile.id)) return false
     const normalized = normalizeModelProfile(profile)
-    const values = [JSON.stringify({ ...normalized, _incarnation: snapshot?.incarnation ?? crypto.randomUUID() }),
-      normalized.active ? 1 : 0, normalized.rolloutPercent, normalized.version, this.now()]
+    // A conversion out of Strata acquires fresh legacy claims. Ordinary edits
+    // keep the incarnation, including NULL on profiles predating the marker.
+    const incarnation = !snapshot || (expected?.runtime === 'strata' && normalized.runtime !== 'strata')
+      ? crypto.randomUUID() : snapshot.incarnation
+    const values = [JSON.stringify({ ...normalized, _incarnation: incarnation }), normalized.active ? 1 : 0,
+      normalized.rolloutPercent, normalized.version, this.now()]
     const claims = profileClaims(normalized, expected, catalog)
-    // The exact saved bytes include the incarnation (once assigned). Both the row
+    // The exact saved bytes include any incarnation marker. Both the row
     // snapshot and the other rows' claims are checked by the write itself.
     const result = snapshot
       ? await this.db.prepare(`UPDATE model_profiles SET profile_json = ?, active = ?, rollout_percent = ?, version = ?, updated_at = ?
