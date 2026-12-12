@@ -171,16 +171,39 @@ func (c *currentRuntimeController) Restart(ctx context.Context) error {
 	if m == nil {
 		return nil
 	}
-	if _, ok := m.(*agent.StrataManager); !ok {
+	direct, ok := m.(*agent.StrataManager)
+	if !ok {
 		return m.Restart(ctx)
 	}
-	if !c.loop.strataControlAllowed(m) {
+	return c.loop.restartStrataFromDashboard(ctx, direct)
+}
+
+func (s *serviceLoop) restartStrataFromDashboard(ctx context.Context, m *agent.StrataManager) error {
+	// Claim the same ownership as heartbeat replacement before touching the
+	// outgoing lifetime. A profile match alone is not enough during a reload.
+	s.stateMu.RLock()
+	if !s.strataControlAllowedLocked(m) || !beginRestart(&s.restartMu, &s.restartPending) {
+		s.stateMu.RUnlock()
 		return nil
+	}
+	m.SetState("stopping")
+	s.stateMu.RUnlock()
+	defer finishRestart(&s.restartMu, &s.restartPending)
+
+	// A heartbeat can supersede this restart while it drains. Neither lock
+	// is held during drain or Stop, and the final Start rechecks the assignment.
+	if err := waitForDrain(ctx, s.activeRequests, m, s.drainTimeout); err != nil && ctx.Err() != nil {
+		return err
 	}
 	if err := m.Stop(ctx); err != nil {
 		return err
 	}
-	return c.loop.startCurrentRuntime(ctx, m)
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	if !s.strataControlAllowedLocked(m) {
+		return nil
+	}
+	return m.Start(ctx)
 }
 
 func (s *serviceLoop) startCurrentRuntime(ctx context.Context, m agent.RuntimeManager) error {
@@ -188,17 +211,12 @@ func (s *serviceLoop) startCurrentRuntime(ctx context.Context, m agent.RuntimeMa
 		return nil
 	}
 	if direct, ok := m.(*agent.StrataManager); ok {
-		// Check replacement ownership before taking the state lock: an outgoing
-		// manager stays published until the new owner's Start has returned.
-		s.restartMu.Lock()
-		defer s.restartMu.Unlock()
-		if s.restartPending {
-			return nil
-		}
+		// When both locks are needed, acquire stateMu before restartMu.
 		s.stateMu.RLock()
 		defer s.stateMu.RUnlock()
-		profile, selected := agent.SelectedProfile(*s.cfg)
-		if s.strataDeactivated.Load() || s.currentManager() != m || !selected || !direct.MatchesProfile(profile) {
+		s.restartMu.Lock()
+		defer s.restartMu.Unlock()
+		if s.restartPending || !s.strataControlAllowedLocked(direct) {
 			return nil
 		}
 	}
@@ -260,8 +278,16 @@ func (s *serviceLoop) runtimeTarget() string {
 }
 
 func (s *serviceLoop) strataControlAllowed(manager agent.RuntimeManager) bool {
- direct, ok:=manager.(*agent.StrataManager)
- if !ok {return true}
- profile,selected:=agent.SelectedProfile(s.currentConfig())
- return !s.strataDeactivated.Load() && selected && direct.MatchesProfile(profile)
+	direct, ok := manager.(*agent.StrataManager)
+	if !ok {
+		return true
+	}
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	return s.strataControlAllowedLocked(direct)
+}
+
+func (s *serviceLoop) strataControlAllowedLocked(manager *agent.StrataManager) bool {
+	profile, selected := agent.SelectedProfile(*s.cfg)
+	return !s.strataDeactivated.Load() && s.currentManager() == manager && selected && manager.MatchesProfile(profile)
 }

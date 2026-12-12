@@ -1,5 +1,8 @@
+import { readFileSync } from 'node:fs'
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { describe, expect, it } from 'vitest'
-import { DEFAULT_MODEL_PROFILES, nodeMeshId, profileMeshId } from './profiles'
+import { buildCustomProfile, DEFAULT_MODEL_PROFILES, nodeMeshId, profileMeshId } from './profiles'
+import { bearer, mintKey, routerFixture } from './router-test-support'
 import { StoreScheduler } from './scheduler'
 import { D1Store, singleActiveActivation } from './store'
 import { MemoryStore, nodeFixture } from './test-helpers'
@@ -11,9 +14,23 @@ class FakeD1Database {
   configSelects = 0
   readonly config = new Map<string, Row>()
   readonly tokens = new Map<string, Row>()
-  readonly profiles = new Map<string, Row>()
+  readonly sql = new DatabaseSync(':memory:')
   readonly nodes = new Map<string, Row>()
   audit: readonly Row[] = []
+  beforeProfileWrite?: () => Promise<void>
+
+  constructor() {
+    this.sql.exec(readFileSync(new URL('../migrations/0001_initial.sql', import.meta.url), 'utf8'))
+  }
+
+  pauseNextProfileWrite() {
+    let entered!: () => void
+    let release!: () => void
+    const pending = new Promise<void>((resolve) => { entered = resolve })
+    const resumed = new Promise<void>((resolve) => { release = resolve })
+    this.beforeProfileWrite = () => { entered(); return resumed }
+    return { pending, release }
+  }
 
   prepare(query: string): FakeD1Statement {
     return new FakeD1Statement(this, query)
@@ -58,18 +75,10 @@ class FakeD1Statement {
       if (row) this.db.tokens.set(key, { ...row, active: 0 })
       return ok()
     }
-    if (q.startsWith('INSERT OR REPLACE INTO model_profiles') || q.startsWith('INSERT INTO model_profiles')) {
-      if (q.endsWith('ON CONFLICT(id) DO NOTHING') && this.db.profiles.has(text(values[0]))) return ok(0)
-      this.db.profiles.set(text(values[0]), { profile_json: text(values[1]), active: number(values[2]), rollout_percent: number(values[3]), version: number(values[4]), updated_at: number(values[5]) })
-      return ok(1)
+    if (q.includes('model_profiles')) {
+      await this.waitForProfileWrite()
+      return ok(Number(this.db.sql.prepare(q).run(...values as SQLInputValue[]).changes))
     }
-    if (q.startsWith('UPDATE model_profiles SET')) {
-      const id = text(values[5])
-      if (this.db.profiles.get(id)?.profile_json !== values[6]) return ok(0)
-      this.db.profiles.set(id, { profile_json: text(values[0]), active: number(values[1]), rollout_percent: number(values[2]), version: number(values[3]), updated_at: number(values[4]) })
-      return ok(1)
-    }
-    if (q === 'DELETE FROM model_profiles WHERE id = ?') return ok(this.db.profiles.delete(text(values[0])) ? 1 : 0)
     if (q.startsWith('INSERT OR REPLACE INTO nodes')) {
       this.db.nodes.set(text(values[0]), { node_json: text(values[1]), status: text(values[2]), mesh_ip: text(values[3]), inference_port: number(values[4]), in_flight: number(values[5]), capacity: number(values[6]), last_seen_at: number(values[7]), updated_at: number(values[8]) })
       return ok()
@@ -95,7 +104,17 @@ class FakeD1Statement {
   }
 
   async all<T = unknown>(): Promise<D1Result<T>> {
+    if (this.query.includes('model_profiles')) {
+      if (!this.query.startsWith('SELECT')) await this.waitForProfileWrite()
+      return { ...ok(), results: this.db.sql.prepare(this.query).all(...this.values as SQLInputValue[]) as T[] } as D1Result<T>
+    }
     return { ...ok(), results: this.selectRows() as T[] } as D1Result<T>
+  }
+
+  private async waitForProfileWrite(): Promise<void> {
+    const wait = this.db.beforeProfileWrite
+    delete this.db.beforeProfileWrite
+    await wait?.()
   }
 
   private selectRows(): readonly Row[] {
@@ -114,15 +133,6 @@ class FakeD1Statement {
     }
     if (q === 'SELECT id, kind, verifier, active, node_id, created_at, expires_at FROM tokens ORDER BY created_at DESC') {
       return [...this.db.tokens.values()].sort(desc('created_at'))
-    }
-    if (q === 'SELECT profile_json FROM model_profiles WHERE active = 1') {
-      return [...this.db.profiles.values()].filter((row) => row.active === 1).map((row) => pick(row, ['profile_json']))
-    }
-    if (q === 'SELECT profile_json FROM model_profiles WHERE id = ?') {
-      return maybe(this.db.profiles.get(text(values[0])), ['profile_json'])
-    }
-    if (q === 'SELECT profile_json FROM model_profiles ORDER BY id') {
-      return [...this.db.profiles.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([, row]) => pick(row, ['profile_json']))
     }
     if (q === 'SELECT node_json, in_flight FROM nodes ORDER BY id') {
       return [...this.db.nodes.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([, row]) => pick(row, ['node_json', 'in_flight']))
@@ -215,19 +225,120 @@ describe('D1 store behavioral contracts', () => {
   it('REQ-RUN-026 conditionally stores a profile without overwriting a competing generation or recreating a deleted row', async () => {
     const db = new FakeD1Database()
     const store = new D1Store(db as unknown as D1Database, () => 1)
-    const initial = { ...DEFAULT_MODEL_PROFILES[0]!, id: 'strata-conditional', version: 1 }
+    const modelRef = 'org/conditional-GGUF:IQ4_XS'
+    const initial = buildCustomProfile({ modelRef, runtime: 'strata', split: false, existing: [], strata: { modelRef, bindPort: 4800 } })
     const changed = { ...initial, version: 2, displayName: 'Committed edit' }
     expect(await store.setProfileIfCurrent(initial, null)).toBe(true)
+    const snapshot = (await store.getProfileById(initial.id))!
     expect(await store.setProfileIfCurrent({ ...initial, displayName: 'Concurrent insert' }, null)).toBe(false)
-    expect(await store.setProfileIfCurrent(changed, initial)).toBe(true)
-    expect(await store.setProfileIfCurrent({ ...changed, displayName: 'Stale edit' }, initial)).toBe(false)
-    expect(await store.getProfileById(initial.id)).toMatchObject(changed)
+    expect(await store.setProfileIfCurrent(changed, snapshot)).toBe(true)
+    expect(await store.setProfileIfCurrent({ ...changed, displayName: 'Stale edit' }, snapshot)).toBe(false)
+    expect(await store.getProfileById(initial.id)).toEqual(changed)
+    const edited = (await store.getProfileById(initial.id))!
     await store.deleteProfile(initial.id)
-    expect(await store.setProfileIfCurrent({ ...changed, version: 3 }, changed)).toBe(false)
-    const recreated = { ...initial, displayName: 'New profile' }
-    expect(await store.setProfileIfCurrent(recreated, null)).toBe(true)
-    expect(await store.setProfileIfCurrent(changed, initial)).toBe(false)
-    expect(await store.getProfileById(initial.id)).toMatchObject(recreated)
+    expect(await store.setProfileIfCurrent({ ...changed, version: 3 }, edited)).toBe(false)
+    expect(await store.setProfileIfCurrent(initial, null)).toBe(true)
+    expect(await store.setProfileIfCurrent(changed, snapshot)).toBe(false)
+    expect(await store.getProfileById(initial.id)).toEqual(initial)
+    expect(JSON.parse(JSON.stringify((await store.listProfiles())[0]))).toEqual(initial)
+  })
+
+  it.each(['port', 'callable name'] as const)('REQ-RUN-026: D1 rejects a Strata %s claimed before the write commits', async (claim) => {
+    const db = new FakeD1Database()
+    const store = new D1Store(db as unknown as D1Database, () => 1)
+    const concurrent = new D1Store(db as unknown as D1Database, () => 1)
+    const modelRef = 'org/claims-GGUF:IQ4_XS'
+    const profile = buildCustomProfile({ modelRef, runtime: 'strata', split: false, existing: [], strata: { modelRef, bindPort: 4800 } })
+    const legacy = DEFAULT_MODEL_PROFILES[0]!
+    const boundary = db.pauseNextProfileWrite()
+    const pending = store.setProfileIfCurrent(profile, null)
+    await boundary.pending
+    await concurrent.setProfile({ ...legacy,
+      publicAliases: claim === 'callable name' ? profile.publicAliases : legacy.publicAliases,
+      meshllm: { ...legacy.meshllm!, bindPort: claim === 'port' ? 4800 : 4900 }
+    })
+    boundary.release()
+    expect(await pending).toBe(false)
+    expect(await store.getProfileById(profile.id)).toBeUndefined()
+  })
+
+  it.each(['api-enable', 'api-disable', 'admin-activate', 'admin-rollout', 'legacy-enable', 'legacy-rollout'] as const)('REQ-RUN-026: D1 %s preserves a newer Strata pin and settings', async (action) => {
+    const db = new FakeD1Database()
+    const store = new D1Store(db as unknown as D1Database, () => 1)
+    const { router } = routerFixture({ store, strataHubFetcher: async () => Response.json({ sha: 'a'.repeat(40) }) })
+    const { token } = await mintKey(router)
+    const post = (path: string, body: unknown, credential = token) => router(new Request(`https://router.test${path}`, {
+      method: 'POST', headers: { ...bearer(credential), 'content-type': 'application/json' }, body: JSON.stringify(body)
+    }))
+    const added = await post('/api/v1/models', { runtime: 'strata', modelRef: 'org/rollout-GGUF:IQ4_XS' })
+    expect(added.status).toBe(201)
+    const { model: { id } } = await added.json() as { model: { id: string } }
+    const legacy = DEFAULT_MODEL_PROFILES[0]!.id
+    const modelPath = `/api/v1/models/${id}`
+    const activatesLegacy = action === 'legacy-enable' || action === 'legacy-rollout'
+    if (action === 'api-disable' || activatesLegacy) {
+      expect((await post(`${modelPath}/enable`, {})).status).toBe(200)
+    }
+    const boundary = db.pauseNextProfileWrite()
+    const pending = action === 'admin-rollout' || action === 'legacy-rollout'
+      ? post('/admin/profiles/rollout', { profileId: activatesLegacy ? legacy : id, rolloutPercent: 30 }, 'admin-secret')
+      : action === 'admin-activate' ? post('/admin/profiles/activate', { profileId: id }, 'admin-secret')
+      : action === 'legacy-enable' ? post(`/api/v1/models/${legacy}/enable`, {})
+      : post(`${modelPath}/${action === 'api-enable' ? 'enable' : 'disable'}`, {})
+    await boundary.pending
+    const edited = await post(modelPath, { name: 'Committed settings', strata: { revision: 'b'.repeat(40), vision: 'off' } })
+    boundary.release()
+    expect(edited.status).toBe(200)
+    const response = await pending
+    expect(response.status).toBe(200)
+    const rollout = action === 'api-disable' || activatesLegacy ? 0 : action === 'admin-rollout' ? 30 : 100
+    expect(await store.getProfileById(id)).toMatchObject({
+      displayName: 'Committed settings', active: rollout > 0, rolloutPercent: rollout,
+      strata: { resolvedRevision: 'b'.repeat(40), vision: 'off' }
+    })
+    const expectedActive = activatesLegacy ? [legacy] : rollout > 0 ? [id] : []
+    expect((await store.listProfiles()).filter((profile) => profile.active).map((profile) => profile.id)).toEqual(expectedActive)
+    expect((await store.listAudit(20)).filter((event) => event.type === 'profile_configured' && event.target === id)).toHaveLength(1)
+  })
+
+  it('REQ-RUN-016: D1 activation of a concurrently removed target leaves the current active profile untouched', async () => {
+    const db = new FakeD1Database()
+    const store = new D1Store(db as unknown as D1Database, () => 1)
+    const { router } = routerFixture({ store })
+    const { token } = await mintKey(router)
+    const active = DEFAULT_MODEL_PROFILES[0]!
+    const target = { ...active, id: 'target', active: false, rolloutPercent: 0 }
+    await store.setProfile(target)
+    const boundary = db.pauseNextProfileWrite()
+    const pending = router(new Request('https://router.test/api/v1/models/target/enable', { method: 'POST', headers: bearer(token) }))
+    await boundary.pending
+    await store.deleteProfile(target.id)
+    boundary.release()
+    const response = await pending
+    expect(response.status).toBe(404)
+    expect(await response.json()).toMatchObject({ error: 'unknown_profile' })
+    expect(await store.listProfiles()).toEqual([active])
+    expect((await store.listAudit(20)).filter((event) => event.type === 'profile_activated')).toHaveLength(0)
+  })
+
+  it('REQ-RUN-016: D1 concurrent activations preserve exclusivity without losing disjoint mesh actives', async () => {
+    const db = new FakeD1Database()
+    const store = new D1Store(db as unknown as D1Database, () => 1)
+    const { router } = routerFixture({ store })
+    const { token } = await mintKey(router)
+    const base = DEFAULT_MODEL_PROFILES[0]!
+    await store.setProfile({ ...base, id: 'target-a', active: false, rolloutPercent: 0 })
+    await store.setProfile({ ...base, id: 'target-b', active: false, rolloutPercent: 0 })
+    await store.setProfile({ ...base, id: 'disjoint', meshId: 'development', publicAliases: ['codeflare-mesh-development', 'disjoint'] })
+    const enable = (id: string) => router(new Request(`https://router.test/api/v1/models/${id}/enable`, { method: 'POST', headers: bearer(token) }))
+    const boundary = db.pauseNextProfileWrite()
+    const pending = enable('target-a')
+    await boundary.pending
+    const second = await enable('target-b')
+    boundary.release()
+    expect(second.status).toBe(200)
+    expect((await pending).status).toBe(200)
+    expect((await store.listProfiles()).filter((profile) => profile.active).map((profile) => profile.id)).toEqual(['disjoint', 'target-a'])
   })
 
   it('REQ-SEC-002 listNodes excludes revoked tombstone rows that getNode can still reach', async () => {

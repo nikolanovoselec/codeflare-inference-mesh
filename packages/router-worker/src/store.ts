@@ -1,3 +1,4 @@
+import { meshAliasFor } from './meshes'
 import { normalizeModelProfile } from './profiles'
 import type { AuditEvent, CredentialKind, DirectSessionRecord, ModelProfile, NodeRecord, Store, TokenRecord } from './types'
 
@@ -16,6 +17,29 @@ const gateConfigCache = new WeakMap<D1Database, Map<string, { at: number; value:
  * for operational events, not internal mesh-state churn.
  */
 export const OPERATIONAL_EVENT_CHURN_TYPES = ['mesh_state_stored', 'mesh_state_cleared', 'mesh_token_rotated', 'mesh_token_removed'] as const
+
+type StoredProfile = ModelProfile & { readonly _incarnation?: string }
+const profileSnapshots = new WeakMap<ModelProfile, { readonly json: string; readonly incarnation: string | undefined }>()
+
+// Only the persisted JSON carries the incarnation. Raw profile consumers (including
+// node assignments) see the public shape; the store keeps the exact read separately.
+function profileFromJson(json: string): ModelProfile {
+  const { _incarnation, ...data } = parseJson<StoredProfile>(json)
+  const profile = normalizeModelProfile(data)
+  profileSnapshots.set(profile, { json, incarnation: _incarnation })
+  return profile
+}
+
+// A Strata write claims its bind port across runtimes and its own callable names,
+// not the stable alias intentionally shared by profiles in its mesh.
+const STRATA_CLAIMS_AVAILABLE = `NOT EXISTS (
+  SELECT 1 FROM model_profiles AS other WHERE other.id <> ? AND (
+    ? IN (json_extract(other.profile_json, '$.strata.bindPort'), json_extract(other.profile_json, '$.llamacpp.bindPort'),
+          json_extract(other.profile_json, '$.vllm.bindPort'), json_extract(other.profile_json, '$.meshllm.bindPort'))
+    OR EXISTS (SELECT 1 FROM json_each(other.profile_json, '$.publicAliases') AS alias
+               WHERE alias.value IN (SELECT value FROM json_each(?)))
+  )
+)`
 
 export class D1Store implements Store {
   constructor(private readonly db: D1Database, private readonly now: () => number = Date.now) {}
@@ -36,7 +60,7 @@ export class D1Store implements Store {
   async getProfileByPublicModel(publicModel: string): Promise<ModelProfile | undefined> {
     const rows = await this.db.prepare('SELECT profile_json FROM model_profiles WHERE active = 1').all<{ profile_json: string }>()
     for (const row of rows.results ?? []) {
-      const profile = normalizeModelProfile(parseJson<ModelProfile>(row.profile_json))
+      const profile = profileFromJson(row.profile_json)
       if (profile.publicAliases.includes(publicModel)) return profile
     }
     return undefined
@@ -44,42 +68,62 @@ export class D1Store implements Store {
 
   async getProfileById(profileId: string): Promise<ModelProfile | undefined> {
     const row = await this.db.prepare('SELECT profile_json FROM model_profiles WHERE id = ?').bind(profileId).first<{ profile_json: string }>()
-    return row ? normalizeModelProfile(parseJson<ModelProfile>(row.profile_json)) : undefined
+    return row ? profileFromJson(row.profile_json) : undefined
   }
 
   async listProfiles(): Promise<readonly ModelProfile[]> {
     const rows = await this.db.prepare('SELECT profile_json FROM model_profiles ORDER BY id').all<{ profile_json: string }>()
-    return (rows.results ?? []).map((row) => normalizeModelProfile(parseJson<ModelProfile>(row.profile_json)))
+    return (rows.results ?? []).map((row) => profileFromJson(row.profile_json))
   }
 
   async setProfile(profile: ModelProfile): Promise<void> {
     const normalized = normalizeModelProfile(profile)
-    await this.db.prepare('INSERT OR REPLACE INTO model_profiles (id, profile_json, active, rollout_percent, version, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .bind(normalized.id, JSON.stringify(normalized), normalized.active ? 1 : 0, normalized.rolloutPercent, normalized.version, this.now())
+    await this.db.prepare(`INSERT INTO model_profiles (id, profile_json, active, rollout_percent, version, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET profile_json = json_set(excluded.profile_json, '$._incarnation',
+        coalesce(json_extract(model_profiles.profile_json, '$._incarnation'), json_extract(excluded.profile_json, '$._incarnation'))),
+        active = excluded.active, rollout_percent = excluded.rollout_percent, version = excluded.version, updated_at = excluded.updated_at`)
+      .bind(normalized.id, JSON.stringify({ ...normalized, _incarnation: crypto.randomUUID() }), normalized.active ? 1 : 0, normalized.rolloutPercent, normalized.version, this.now())
       .run()
   }
 
   async setProfileIfCurrent(profile: ModelProfile, expected: ModelProfile | null): Promise<boolean> {
+    const snapshot = expected ? profileSnapshots.get(expected) : undefined
+    if (expected && (!snapshot || expected.id !== profile.id)) return false
     const normalized = normalizeModelProfile(profile)
-    const values = [JSON.stringify(normalized), normalized.active ? 1 : 0, normalized.rolloutPercent, normalized.version, this.now()]
-    if (!expected) {
-      const result = await this.db.prepare('INSERT INTO model_profiles (id, profile_json, active, rollout_percent, version, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING')
-        .bind(normalized.id, ...values).run()
-      return result.meta.changes === 1
-    }
-    const row = await this.db.prepare('SELECT profile_json FROM model_profiles WHERE id = ?').bind(normalized.id).first<{ profile_json: string }>()
-    // Compare the normalized snapshot so migrated defaults do not cause false
-    // conflicts. The UPDATE then checks the exact stored bytes atomically.
-    if (!row || JSON.stringify(normalizeModelProfile(parseJson<ModelProfile>(row.profile_json))) !== JSON.stringify(normalizeModelProfile(expected))) return false
-    const result = await this.db.prepare('UPDATE model_profiles SET profile_json = ?, active = ?, rollout_percent = ?, version = ?, updated_at = ? WHERE id = ? AND profile_json = ?')
-      .bind(...values, normalized.id, row.profile_json).run()
+    const values = [JSON.stringify({ ...normalized, _incarnation: snapshot?.incarnation ?? crypto.randomUUID() }),
+      normalized.active ? 1 : 0, normalized.rolloutPercent, normalized.version, this.now()]
+    const claims = [profile.id, profile.strata?.bindPort ?? null, JSON.stringify(ownProfileAliases(profile))]
+    // The exact saved bytes include the incarnation (once assigned). Both the row
+    // snapshot and the other rows' claims are checked by the write itself.
+    const result = snapshot
+      ? await this.db.prepare(`UPDATE model_profiles SET profile_json = ?, active = ?, rollout_percent = ?, version = ?, updated_at = ?
+          WHERE id = ? AND profile_json = ? AND ${STRATA_CLAIMS_AVAILABLE}`).bind(...values, profile.id, snapshot.json, ...claims).run()
+      : await this.db.prepare(`INSERT INTO model_profiles (id, profile_json, active, rollout_percent, version, updated_at)
+          SELECT ?, ?, ?, ?, ?, ? WHERE ${STRATA_CLAIMS_AVAILABLE} ON CONFLICT(id) DO NOTHING`).bind(profile.id, ...values, ...claims).run()
     return result.meta.changes === 1
   }
 
-  async setActiveProfile(profileId: string, rolloutPercent: number): Promise<void> {
-    const profile = await this.getProfileById(profileId)
-    if (!profile) throw new Error(`unknown profile ${profileId}`)
-    await this.setProfile({ ...profile, active: rolloutPercent > 0, rolloutPercent, version: profile.version + 1 })
+  async setActiveProfile(profileId: string, rolloutPercent: number): Promise<readonly string[] | undefined> {
+    const active = rolloutPercent > 0 ? 1 : 0
+    // Patch only rollout fields. Determine displaced actives from the same current
+    // rows as the UPDATE so an activation cannot race an edit or a second rollout.
+    const { results } = await this.db.prepare(`UPDATE model_profiles AS profile SET
+      profile_json = json_set(profile_json, '$.active', json(CASE WHEN profile.id = ? AND ? = 1 THEN 'true' ELSE 'false' END),
+        '$.rolloutPercent', CASE WHEN profile.id = ? THEN ? ELSE 0 END, '$.version', version + 1),
+      active = CASE WHEN profile.id = ? THEN ? ELSE 0 END,
+      rollout_percent = CASE WHEN profile.id = ? THEN ? ELSE 0 END,
+      version = version + 1, updated_at = ?
+      WHERE profile.id = ? OR (? = 1 AND profile.active = 1 AND EXISTS (
+        SELECT 1 FROM model_profiles AS target WHERE target.id = ? AND (
+          coalesce(json_extract(profile.profile_json, '$.meshId'), 'default') = coalesce(json_extract(target.profile_json, '$.meshId'), 'default')
+          OR EXISTS (SELECT 1 FROM json_each(profile.profile_json, '$.publicAliases') AS alias
+                     JOIN json_each(target.profile_json, '$.publicAliases') AS target_alias ON alias.value = target_alias.value)
+        )
+      )) RETURNING id`)
+      .bind(profileId, active, profileId, rolloutPercent, profileId, active, profileId, rolloutPercent,
+        this.now(), profileId, active, profileId).all<{ id: string }>()
+    const ids = results.map((row) => row.id)
+    return ids.includes(profileId) ? ids.filter((id) => id !== profileId).sort() : undefined
   }
 
   async deleteProfile(profileId: string): Promise<void> {
@@ -284,17 +328,22 @@ export function seedDefaultActivation(profile: ModelProfile, existing: readonly 
 // the other actives in ITS mesh, plus any alias-overlapping active anywhere — the
 // alias-exclusive invariant must hold globally or getProfileByPublicModel resolves
 // a shared alias arbitrarily. Other meshes' disjoint active models stay untouched.
-export function singleActiveActivation(profiles: readonly ModelProfile[], profileId: string): { readonly activated: ModelProfile; readonly deactivated: readonly ModelProfile[] } | undefined {
+export function singleActiveActivation(profiles: readonly ModelProfile[], profileId: string, rolloutPercent = 100): { readonly activated: ModelProfile; readonly deactivated: readonly ModelProfile[] } | undefined {
   const target = profiles.find((profile) => profile.id === profileId)
   if (!target) return undefined
   const targetMesh = target.meshId ?? 'default'
   return {
-    activated: { ...target, active: true, rolloutPercent: 100, version: target.version + 1 },
+    activated: { ...target, active: rolloutPercent > 0, rolloutPercent, version: target.version + 1 },
     deactivated: profiles
-      .filter((profile) => profile.id !== target.id && profile.active
+      .filter((profile) => rolloutPercent > 0 && profile.id !== target.id && profile.active
         && ((profile.meshId ?? 'default') === targetMesh || profile.publicAliases.some((alias) => target.publicAliases.includes(alias))))
       .map((profile) => ({ ...profile, active: false, rolloutPercent: 0, version: profile.version + 1 }))
   }
+}
+
+export function ownProfileAliases(profile: ModelProfile): readonly string[] {
+  const shared = meshAliasFor(profile.meshId)
+  return profile.publicAliases.filter((alias) => alias !== shared)
 }
 
 function materializeNode(node: NodeRecord, now: number): NodeRecord {

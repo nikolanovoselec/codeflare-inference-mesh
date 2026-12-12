@@ -1,9 +1,10 @@
 import { normalizeModelProfile } from './profiles'
-import { DEFAULT_PROFILES_SEEDED_KEY, OPERATIONAL_EVENT_CHURN_TYPES, seedDefaultActivation } from './store'
+import { DEFAULT_PROFILES_SEEDED_KEY, OPERATIONAL_EVENT_CHURN_TYPES, ownProfileAliases, seedDefaultActivation, singleActiveActivation } from './store'
 import type { AuditEvent, CredentialKind, DirectSessionRecord, ModelProfile, NodeRecord, Store, TokenRecord } from './types'
 
 export class MemoryStore implements Store {
-  readonly profiles = new Map<string, ModelProfile>()
+  private readonly profiles = new Map<string, { readonly profile: ModelProfile; readonly incarnation: string }>()
+  private readonly profileSnapshots = new WeakMap<ModelProfile, string>()
   readonly nodes = new Map<string, NodeRecord>()
   readonly tokens: TokenRecord[] = []
   readonly config = new Map<string, unknown>()
@@ -12,39 +13,60 @@ export class MemoryStore implements Store {
 
   async seedDefaultProfiles(profiles: readonly ModelProfile[]): Promise<void> {
     if (this.config.get(DEFAULT_PROFILES_SEEDED_KEY)) return
-    const existingProfiles = [...this.profiles.values()]
+    const existingProfiles = [...this.profiles.values()].map(({ profile }) => profile)
     for (const profile of profiles) {
       if (this.profiles.has(profile.id)) continue
       const seeded = seedDefaultActivation(profile, existingProfiles, profiles)
-      this.profiles.set(seeded.id, normalizeModelProfile(seeded))
+      this.writeProfile(seeded)
     }
     this.config.set(DEFAULT_PROFILES_SEEDED_KEY, true)
   }
 
   async getProfileByPublicModel(publicModel: string): Promise<ModelProfile | undefined> {
-    return [...this.profiles.values()].map(normalizeModelProfile).find((profile) => profile.active && profile.publicAliases.includes(publicModel))
+    const row = [...this.profiles.values()].find(({ profile }) => profile.active && profile.publicAliases.includes(publicModel))
+    return row ? this.readProfile(row) : undefined
   }
 
   async listProfiles(): Promise<readonly ModelProfile[]> {
-    return [...this.profiles.values()].map(normalizeModelProfile)
+    return [...this.profiles.values()].map((row) => this.readProfile(row))
+  }
+
+  private readProfile(row: { readonly profile: ModelProfile; readonly incarnation: string }): ModelProfile {
+    const profile = normalizeModelProfile(row.profile)
+    this.profileSnapshots.set(profile, row.incarnation)
+    return profile
+  }
+
+  private writeProfile(profile: ModelProfile): void {
+    const incarnation = this.profiles.get(profile.id)?.incarnation ?? crypto.randomUUID()
+    this.profiles.set(profile.id, { profile: normalizeModelProfile(profile), incarnation })
   }
 
   async setProfile(profile: ModelProfile): Promise<void> {
-    const normalized = normalizeModelProfile(profile)
-    this.profiles.set(normalized.id, normalized)
+    this.writeProfile(profile)
   }
 
   async setProfileIfCurrent(profile: ModelProfile, expected: ModelProfile | null): Promise<boolean> {
     const current = this.profiles.get(profile.id)
-    if (expected ? !current || JSON.stringify(normalizeModelProfile(current)) !== JSON.stringify(normalizeModelProfile(expected)) : current !== undefined) return false
-    this.profiles.set(profile.id, normalizeModelProfile(profile))
+    if (expected ? !current || current.incarnation !== this.profileSnapshots.get(expected)
+      || JSON.stringify(current.profile) !== JSON.stringify(expected) : current !== undefined) return false
+    const port = profile.strata?.bindPort
+    const aliases = ownProfileAliases(profile)
+    for (const { profile: other } of this.profiles.values()) {
+      if (other.id === profile.id) continue
+      if (port !== undefined && [other.strata?.bindPort, other.llamacpp?.bindPort, other.vllm?.bindPort, other.meshllm?.bindPort].includes(port)) return false
+      if (aliases.some((alias) => other.publicAliases.includes(alias))) return false
+    }
+    this.writeProfile(profile)
     return true
   }
 
-  async setActiveProfile(profileId: string, rolloutPercent: number): Promise<void> {
-    const profile = this.profiles.get(profileId)
-    if (!profile) throw new Error(`unknown profile ${profileId}`)
-    this.profiles.set(profileId, { ...profile, rolloutPercent, active: rolloutPercent > 0, version: profile.version + 1 })
+  async setActiveProfile(profileId: string, rolloutPercent: number): Promise<readonly string[] | undefined> {
+    const activation = singleActiveActivation([...this.profiles.values()].map(({ profile }) => profile), profileId, rolloutPercent)
+    if (!activation) return undefined
+    for (const profile of activation.deactivated) this.writeProfile(profile)
+    this.writeProfile(activation.activated)
+    return activation.deactivated.map((profile) => profile.id).sort()
   }
 
   async deleteProfile(profileId: string): Promise<void> {

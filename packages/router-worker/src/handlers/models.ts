@@ -7,17 +7,11 @@ import { json, readJson } from '../http'
 import { listMeshes } from '../meshes'
 import type { ModelProfile, RuntimeKind } from '../types'
 import type { RouterDeps } from '../deps'
-import { singleActiveActivation } from '../store'
 
 export async function handleProfileRollout(request: Request, deps: RouterDeps, requestId: string, now: number, actor: string): Promise<Response> {
   const body = await readJson<{ profileId: string; rolloutPercent: number }>(request)
   if (!body || typeof body.profileId !== 'string' || typeof body.rolloutPercent !== 'number') return json({ error: 'invalid_rollout' }, 400, requestId)
-  if (body.rolloutPercent > 0) {
-    // Alias-exclusive invariant: rollout activation must never leave an alias with two active owners.
-    const activation = singleActiveActivation(await deps.store.listProfiles(), body.profileId)
-    for (const profile of activation?.deactivated ?? []) await deps.store.setProfile(profile)
-  }
-  await deps.store.setActiveProfile(body.profileId, body.rolloutPercent)
+  if (!await deps.store.setActiveProfile(body.profileId, body.rolloutPercent)) throw new Error(`unknown profile ${body.profileId}`)
   await deps.store.appendAudit({ id: requestId, type: 'profile_rollout', at: now, actor, target: body.profileId, detail: { rolloutPercent: body.rolloutPercent } })
   return json({ ok: true }, 200, requestId)
 }
@@ -25,13 +19,7 @@ export async function handleProfileRollout(request: Request, deps: RouterDeps, r
 export async function handleProfileActivate(request: Request, deps: RouterDeps, requestId: string, now: number, actor: string): Promise<Response> {
   const body = await readJson<{ profileId?: string }>(request)
   if (!body || typeof body.profileId !== 'string') return json({ error: 'invalid_activation', requestId }, 400, requestId)
-  const activation = singleActiveActivation(await deps.store.listProfiles(), body.profileId)
-  if (!activation) return json({ error: 'unknown_profile', requestId }, 404, requestId)
-  for (const profile of activation.deactivated) await deps.store.setProfile(profile)
-  await deps.store.setProfile(activation.activated)
-  const deactivatedIds = activation.deactivated.map((profile) => profile.id)
-  await deps.store.appendAudit({ id: requestId, type: 'profile_activated', at: now, actor, target: body.profileId, detail: { deactivated: deactivatedIds } })
-  return json({ ok: true, activated: activation.activated.id, deactivated: deactivatedIds }, 200, requestId)
+  return activateProfile(deps, body.profileId, requestId, now, actor)
 }
 
 // A per-model VRAM budget in GB (0 = no cap; the node agent renders --max-vram
@@ -175,8 +163,16 @@ async function saveOnboardedProfile(deps: RouterDeps, candidate: ModelProfile, r
   }
   const profile = await pinStrataRevision(candidate, undefined, deps.strataHubFetcher)
   if (!profile) return json({ error: 'strata_revision_unavailable', requestId }, 502, requestId)
-  if (!await deps.store.setProfileIfCurrent(profile, null)) return json({ error: 'duplicate_profile', profileId: profile.id, requestId }, 409, requestId)
-  return profile
+  return await insertStrataProfile(deps, profile, requestId) ?? profile
+}
+
+async function insertStrataProfile(deps: RouterDeps, profile: ModelProfile, requestId: string): Promise<Response | undefined> {
+  if (await deps.store.setProfileIfCurrent(profile, null)) return undefined
+  // This read only classifies the rejected write. It never authorizes or retries it.
+  if ((await deps.store.listProfiles()).some(({ id }) => id === profile.id)) {
+    return json({ error: 'duplicate_profile', profileId: profile.id, requestId }, 409, requestId)
+  }
+  return json({ error: 'profile_changed', requestId }, 409, requestId)
 }
 
 function buildOnboardedProfile(input: Omit<Parameters<typeof buildCustomProfile>[0], 'runtime'> & { runtime: RuntimeKind }, body: ModelAddBody): { profile: ModelProfile } | { error: string } {
@@ -318,7 +314,12 @@ export async function duplicateProfileCore(deps: RouterDeps, profileId: string, 
   if (!source) return json({ error: 'unknown_profile', requestId }, 404, requestId)
   const copy = buildDuplicateProfile(source, profiles)
   if (copy.strata && copy.strata.bindPort > 65535) return json({ error: 'bind_port_conflict', requestId }, 409, requestId)
-  await deps.store.setProfile(copy)
+  if (copy.runtime === 'strata') {
+    const conflict = await insertStrataProfile(deps, copy, requestId)
+    if (conflict) return conflict
+  } else {
+    await deps.store.setProfile(copy)
+  }
   await deps.store.appendAudit({ id: requestId, type: 'model_duplicated', at: now, actor, target: copy.id, detail: { from: source.id } })
   return json({ ok: true, profileId: copy.id, model: toApiModel(copy) }, 201, requestId)
 }
@@ -407,20 +408,19 @@ export async function handleApiModelConfigure(request: Request, deps: RouterDeps
 
 export async function handleApiModelEnable(deps: RouterDeps, url: URL, requestId: string, now: number, actor: string): Promise<Response> {
   const profileId = decodeURIComponent(url.pathname.split('/')[4] ?? '')
-  const activation = singleActiveActivation(await deps.store.listProfiles(), profileId)
-  if (!activation) return json({ error: 'unknown_profile', requestId }, 404, requestId)
-  for (const profile of activation.deactivated) await deps.store.setProfile(profile)
-  await deps.store.setProfile(activation.activated)
-  const deactivatedIds = activation.deactivated.map((profile) => profile.id)
-  await deps.store.appendAudit({ id: requestId, type: 'profile_activated', at: now, actor: actor, target: profileId, detail: { deactivated: deactivatedIds } })
-  return json({ ok: true, activated: activation.activated.id, deactivated: deactivatedIds }, 200, requestId)
+  return activateProfile(deps, profileId, requestId, now, actor)
+}
+
+async function activateProfile(deps: RouterDeps, profileId: string, requestId: string, now: number, actor: string): Promise<Response> {
+  const deactivated = await deps.store.setActiveProfile(profileId, 100)
+  if (!deactivated) return json({ error: 'unknown_profile', requestId }, 404, requestId)
+  await deps.store.appendAudit({ id: requestId, type: 'profile_activated', at: now, actor, target: profileId, detail: { deactivated } })
+  return json({ ok: true, activated: profileId, deactivated }, 200, requestId)
 }
 
 export async function handleApiModelDisable(deps: RouterDeps, url: URL, requestId: string, now: number, actor: string): Promise<Response> {
   const profileId = decodeURIComponent(url.pathname.split('/')[4] ?? '')
-  const existing = (await deps.store.listProfiles()).find((profile) => profile.id === profileId)
-  if (!existing) return json({ error: 'unknown_profile', requestId }, 404, requestId)
-  await deps.store.setActiveProfile(profileId, 0)
+  if (!await deps.store.setActiveProfile(profileId, 0)) return json({ error: 'unknown_profile', requestId }, 404, requestId)
   await deps.store.appendAudit({ id: requestId, type: 'profile_rollout', at: now, actor: actor, target: profileId, detail: { rolloutPercent: 0 } })
   return json({ ok: true, id: profileId }, 200, requestId)
 }

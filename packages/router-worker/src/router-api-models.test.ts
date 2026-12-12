@@ -398,6 +398,89 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
     expect(store.audit.filter((event) => event.type === 'profile_configured' && event.target === model.id)).toHaveLength(1)
   })
 
+  it('REQ-RUN-026: rejects a delayed edit after an identical delete and recreate', async () => {
+    const { create, config, list, remove, pauseHub, store } = await setup()
+    const body = { modelRef: 'owner/Recreated-GGUF:IQ4_XS' }
+    const original = await create(body)
+    const lookup = pauseHub()
+    const delayed = config(original.id, { name: 'Stale edit', strata: { revision: 'v2' } })
+    await lookup.entered
+    expect((await remove(original.id)).status).toBe(200)
+    expect(await create(body)).toEqual(original)
+    lookup.release('b'.repeat(40))
+    const refused = await delayed
+    expect(refused.status).toBe(409)
+    expect(await refused.json()).toMatchObject({ error: 'profile_changed' })
+    expect((await list()).find((entry) => entry.id === original.id)).toEqual(original)
+    expect(store.audit.filter((event) => event.type === 'profile_configured' && event.target === original.id)).toHaveLength(0)
+  })
+
+  it('REQ-RUN-026: distinct delayed adds cannot commit the same automatic bind port', async () => {
+    const { add, create, list, pauseHub, store } = await setup()
+    const lookup = pauseHub()
+    const delayed = add({ modelRef: 'owner/Delayed-GGUF:IQ4_XS' })
+    await lookup.entered
+    const winner = await create({ modelRef: 'owner/Winner-GGUF:IQ4_XS' })
+    lookup.release('b'.repeat(40))
+    const refused = await delayed
+    expect(refused.status).toBe(409)
+    expect(await refused.json()).toMatchObject({ error: 'profile_changed' })
+    expect((await list()).filter((entry) => entry.runtime === 'strata')).toEqual([winner])
+    expect(store.audit.filter((event) => event.type === 'profile_added').map((event) => event.target)).toEqual([winner.id])
+  })
+
+  it('REQ-RUN-026 REQ-ADM-027: overlapping edits in distinct meshes cannot claim the same callable name', async () => {
+    const { create, config, list, mutate, pauseHub, store } = await setup()
+    await store.putConfig('meshes', [{ name: 'Development', createdAt: 1 }])
+    const first = await create({ modelRef: 'owner/First-GGUF:IQ4_XS' })
+    const second = await create({ modelRef: 'owner/Second-GGUF:IQ4_XS', meshId: 'development' })
+    for (const { id } of [first, second]) {
+      expect((await mutate(`/api/v1/models/${id}/enable`, '/admin/profiles/activate', { profileId: id })).status).toBe(200)
+    }
+    const lookup = pauseHub()
+    const delayed = config(first.id, { callName: 'racing-alias', strata: { revision: 'v2' } })
+    await lookup.entered
+    expect((await config(second.id, { callName: 'racing-alias' })).status).toBe(200)
+    lookup.release('b'.repeat(40))
+    const refused = await delayed
+    expect(refused.status).toBe(409)
+    expect(await refused.json()).toMatchObject({ error: 'profile_changed' })
+    const models = await list()
+    expect(models.find((entry) => entry.id === first.id)).toMatchObject({ ...first, active: true, rolloutPercent: 100 })
+    expect(models.find((entry) => entry.id === second.id)).toMatchObject({ active: true, callableNames: ['codeflare-mesh-development', 'racing-alias'] })
+    expect(store.audit.filter((event) => event.type === 'profile_configured').map((event) => event.target)).toEqual([second.id])
+  })
+
+  it('REQ-RUN-026 REQ-API-005: overlapping duplicates cannot replace an already committed Strata copy', async () => {
+    const { create, config, list, mutate, store } = await setup()
+    const source = await create({ modelRef: 'owner/Copy-GGUF:IQ4_XS' })
+    const duplicate = () => mutate(`/api/v1/models/${source.id}/duplicate`, '/admin/profiles/duplicate', { profileId: source.id })
+    const read = store.listProfiles.bind(store)
+    let entered!: () => void
+    let release!: () => void
+    const reading = new Promise<void>((resolve) => { entered = resolve })
+    const resume = new Promise<void>((resolve) => { release = resolve })
+    store.listProfiles = async () => {
+      store.listProfiles = read
+      const snapshot = await read()
+      entered()
+      await resume
+      return snapshot
+    }
+    const delayed = duplicate()
+    await reading
+    const winner = await duplicate()
+    expect(winner.status).toBe(201)
+    const { profileId: copyId } = await winner.json() as { profileId: string }
+    expect((await config(copyId, { name: 'Committed copy' })).status).toBe(200)
+    release()
+    const refused = await delayed
+    expect(refused.status).toBe(409)
+    expect(await refused.json()).toMatchObject({ error: 'duplicate_profile', profileId: copyId })
+    expect((await list()).find((entry) => entry.id === copyId)).toMatchObject({ displayName: 'Committed copy' })
+    expect(store.audit.filter((event) => event.type === 'model_duplicated').map((event) => event.target)).toEqual([copyId])
+  })
+
   it('REQ-RUN-026: does not save a custom profile when the provider cannot pin its revision', async () => {
     const { add, list, moveHubRef } = await setup()
     moveHubRef('not-an-immutable-commit')

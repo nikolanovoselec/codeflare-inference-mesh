@@ -151,13 +151,21 @@ func (s *serviceLoop) handleResponse(ctx context.Context, response agent.Heartbe
 	}
 	next, _, profilesRestart, err := agent.ApplyDesiredProfiles(*s.cfg, response.DesiredProfiles, s.configPath)
 	if err == nil {
+		if profilesRestart {
+			if manager := s.currentManager(); manager != nil && manager.Runtime() == "strata" &&
+				selectedProfileKey(*s.cfg) != selectedProfileKey(next) {
+				// Strata's state change revokes the lifetime's foreground launch
+				// permission without cancelling it. Drain and Stop stay outside stateMu.
+				manager.SetState("stopping")
+			}
+		}
 		*s.cfg = next
 	}
 	s.stateMu.Unlock()
- if err==nil && versionErr==nil && s.reconcileStrata(ctx,next,reactivated,reloadRequested) {
-  s.maybeSelfUpdate(ctx,response.DesiredAgentVersion)
-  return
- }
+	if err == nil && versionErr == nil && s.reconcileStrata(ctx, next, reactivated, reloadRequested) {
+		s.maybeSelfUpdate(ctx, response.DesiredAgentVersion)
+		return
+	}
 	if manager := s.currentManager(); manager != nil {
 		coordinator, isMesh := manager.(agent.MeshCoordinator)
 		if isMesh {

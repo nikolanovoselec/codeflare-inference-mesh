@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nikolanovoselec/codeflare-inference-mesh/packages/node-agent/internal/agent"
@@ -172,6 +173,188 @@ func TestREQRUN027HeartbeatWithdrawalDrainsAndStopsStrataWithoutReplacement(t *t
 			}
 		})
 	}
+}
+
+// Pause reconciliation at its first state read, before it can drain or stop.
+// This models a provisioner returning while the manager still owns the launch gate.
+type strataPreparingRuntime struct {
+	*strataWithdrawalRuntime
+	reconciling chan struct{}
+	resume      chan struct{}
+	paused      atomic.Bool
+}
+
+func (r *strataPreparingRuntime) State() string {
+	if r.paused.CompareAndSwap(false, true) {
+		close(r.reconciling)
+		<-r.resume
+	}
+	return r.RuntimeManager.State()
+}
+
+func TestREQRUN027HeartbeatRevokesStrataLaunchBeforePublishingAssignment(t *testing.T) {
+	profile := agent.ModelProfile{ID: "strata-profile", Version: 3, UpstreamModel: "qwen4-35b-a3b:Balanced", Runtime: "strata", Active: true}
+	replacement := profile
+	replacement.ID = "replacement-profile"
+	changed := profile
+	changed.ContextWindow = 8192
+	for _, tc := range []struct {
+		name     string
+		profiles []agent.ModelProfile
+	}{
+		{"withdrawal", []agent.ModelProfile{}},
+		{"replacement", []agent.ModelProfile{replacement}},
+		{"same-version launch settings", []agent.ModelProfile{changed}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg := agent.Config{Profiles: []agent.ModelProfile{profile}, ActiveProfileIDs: []string{profile.ID}}
+				counter := &agent.ActiveCounter{}
+				manager := &strataPreparingRuntime{
+					strataWithdrawalRuntime: &strataWithdrawalRuntime{RuntimeManager: newFakeMeshRuntime(counter), counter: counter, drained: make(chan int, 1)},
+					reconciling:            make(chan struct{}),
+					resume:                 make(chan struct{}),
+				}
+				manager.SetState("downloading")
+				loop := newLoopForTest(t, cfg, counter, manager, nil, nil)
+				loop.loadState.SetStarting(profile)
+				finish := counter.Begin()
+				ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+				defer cancel()
+				prepared, launched := make(chan struct{}), make(chan bool, 1)
+				go func() {
+					<-prepared
+					launched <- manager.RuntimeManager.State() == "downloading"
+				}()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					loop.handleResponse(ctx, agent.HeartbeatResponse{DesiredProfiles: tc.profiles})
+				}()
+
+				select {
+				case <-manager.reconciling:
+				case <-ctx.Done():
+					t.Error("heartbeat did not reach reconciliation")
+					close(prepared)
+					close(manager.resume)
+					finish()
+					return
+				}
+				current, selected := agent.SelectedProfile(loop.currentConfig())
+				if selected != (len(tc.profiles) > 0) || (selected && profileKey(current) != profileKey(tc.profiles[0])) {
+					t.Errorf("precondition: heartbeat did not publish the desired assignment: %+v", current)
+				}
+				// Release the simulated preparation after observing publication.
+				// The manager-package test exercises the concrete gate with a fake provisioner and Control launcher.
+				close(prepared)
+				if <-launched {
+					t.Error("outgoing Strata preparation launched Control after publication")
+				}
+				close(manager.resume)
+				synctest.Wait()
+				select {
+				case <-manager.drained:
+					t.Error("outgoing Strata stopped before the active request drained")
+				default:
+				}
+				finish()
+				select {
+				case pending := <-manager.drained:
+					if pending != 0 {
+						t.Errorf("Strata stopped with %d active requests", pending)
+					}
+				case <-ctx.Done():
+					t.Error("outgoing Strata did not stop after drain")
+				}
+				<-done
+			})
+		})
+	}
+}
+
+func TestREQRUN027DashboardRestartPreservesStrataDrainDuringSameProfileReload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		loop, outgoing, handler := strataDashboardFixture(t)
+		finish := loop.activeRequests.Begin()
+		defer finish()
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		loop.handleResponse(ctx, agent.HeartbeatResponse{ReloadNonce: "reload-same-profile"})
+		synctest.Wait()
+
+		out := strataDashboardRestart(ctx, handler)
+		if out.Code != http.StatusOK {
+			t.Errorf("dashboard Restart = HTTP %d: %s", out.Code, out.Body.String())
+		}
+		if outgoing.State() == "stopped" {
+			t.Error("dashboard Restart stopped outgoing Strata while the reload's request was in flight")
+		}
+		finish()
+		// Wait for the reload to drain and publish, rather than cancelling it.
+		for loop.currentManager() == outgoing && ctx.Err() == nil {
+			time.Sleep(100 * time.Millisecond)
+		}
+		if loop.currentManager() == outgoing || outgoing.State() != "stopped" {
+			t.Error("heartbeat reload did not stop and replace outgoing Strata after drain")
+		}
+	})
+}
+
+func TestREQRUN027HeartbeatWithdrawalWinsDuringDashboardStrataRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		loop, outgoing, handler := strataDashboardFixture(t)
+		finish := loop.activeRequests.Begin()
+		defer finish()
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		dashboard := make(chan *httptest.ResponseRecorder, 1)
+		go func() { dashboard <- strataDashboardRestart(ctx, handler) }()
+		synctest.Wait()
+		select {
+		case <-dashboard:
+			t.Fatal("dashboard Restart completed before the active request could drain")
+		default:
+		}
+		loop.handleResponse(ctx, agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{}})
+		if _, selected := agent.SelectedProfile(loop.currentConfig()); selected {
+			t.Error("heartbeat did not withdraw Strata while dashboard Restart waited for drain")
+		}
+		finish()
+		select {
+		case out := <-dashboard:
+			if out.Code != http.StatusOK {
+				t.Errorf("dashboard Restart = HTTP %d: %s", out.Code, out.Body.String())
+			}
+		case <-ctx.Done():
+			t.Fatal("dashboard Restart did not settle after drain")
+		}
+		if got := outgoing.State(); got != "stopped" {
+			t.Errorf("dashboard Restart relaunched withdrawn Strata: state = %q", got)
+		}
+	})
+}
+
+func strataDashboardFixture(t *testing.T) (*serviceLoop, *agent.StrataManager, http.Handler) {
+	t.Helper()
+	// Missing Strata settings fail provisioning before hardware or network I/O,
+	// so a stray Start is observable without a native runtime installation.
+	profile := agent.ModelProfile{ID: "strata-profile", Version: 3, UpstreamModel: "qwen4-35b-a3b:Balanced", Runtime: "strata", Active: true}
+	const address, token = "127.0.0.1:17777", "test-dashboard-token"
+	cfg := agent.Config{Profiles: []agent.ModelProfile{profile}, ActiveProfileIDs: []string{profile.ID}, DashboardAddress: address, DashboardToken: token}
+	outgoing := agent.NewStrataManager(profile, t.TempDir())
+	outgoing.SetState("ready")
+	loop := newLoopForTest(t, cfg, &agent.ActiveCounter{}, outgoing, nil, nil)
+	loop.loadState.Set(profile)
+	return loop, outgoing, agent.DashboardHandler(func() agent.DashboardStatus { return loop.dashboardStatus("test") }, &currentRuntimeController{loop: loop})
+}
+
+func strataDashboardRestart(ctx context.Context, handler http.Handler) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:17777/api/runtime/restart", nil).WithContext(ctx)
+	req.Header.Set("x-inference-mesh-dashboard-token", "test-dashboard-token")
+	out := httptest.NewRecorder()
+	handler.ServeHTTP(out, req)
+	return out
 }
 
 type strataPausedStopRuntime struct {

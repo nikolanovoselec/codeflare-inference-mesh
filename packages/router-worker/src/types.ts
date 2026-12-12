@@ -422,8 +422,10 @@ export interface Store {
   getProfileByPublicModel(publicModel: string): Promise<ModelProfile | undefined>
   listProfiles(): Promise<readonly ModelProfile[]>
   setProfile(profile: ModelProfile): Promise<void>
+  /** Guard a Strata write against the exact store snapshot (null = insert) and current catalog claims. */
   setProfileIfCurrent(profile: ModelProfile, expected: ModelProfile | null): Promise<boolean>
-  setActiveProfile(profileId: string, rolloutPercent: number): Promise<void>
+  /** Patch rollout, returning displaced profile IDs or undefined if the target is missing. */
+  setActiveProfile(profileId: string, rolloutPercent: number): Promise<readonly string[] | undefined>
   deleteProfile(profileId: string): Promise<void>
   listNodes(now: number): Promise<readonly NodeRecord[]>
   getNode(nodeId: string): Promise<NodeRecord | undefined>
