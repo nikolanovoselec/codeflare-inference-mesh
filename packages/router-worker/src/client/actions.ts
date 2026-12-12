@@ -442,6 +442,10 @@ export const CLIENT_ACTIONS = `\
       const runtime = mode === 'split' ? 'meshllm' : (runtimeSelect && runtimeSelect.value ? runtimeSelect.value : 'meshllm');
       const payload = { modelRef: ref, mode: mode, runtime: runtime };
       if (name) payload.name = name;
+      if (runtime === 'strata' && ref.includes('/')) {
+        const revision = readInput('model-add-revision');
+        if (revision) payload.strata = { revision };
+      }
       await request('/admin/profiles/add', { method: 'POST', headers: headers(true), body: JSON.stringify(payload) });
       setOutput(out, 'Model added.');
       await refreshStatus().catch(() => undefined);

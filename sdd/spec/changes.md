@@ -2,6 +2,7 @@
 
 ## 2026-12-12
 
+- Add Model accepts a Hugging Face revision for custom Strata sources. A full commit SHA lets operators save the inactive profile without a revision lookup. ([REQ-RUN-026](runtime-profiles.md#req-run-026-direct-strata-profiles))
 - The Linux service now uses compatible private storage for Strata when its normal state directory is blocked by Strata Control. ([REQ-NODE-018](node-agent.md#req-node-018-strata-native-provisioning))
 - Select signed Strata bundles under Runtime binaries. Load available versions rechecks the node-agent releases without changing the fleet selection. ([REQ-ADM-033](setup-admin.md#req-adm-033-runtime-binary-version-and-install-visibility), [REQ-ADM-008](setup-admin.md#req-adm-008-agent-version-management))
 

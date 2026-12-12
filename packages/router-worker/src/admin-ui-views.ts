@@ -236,6 +236,9 @@ ${field({ id: 'model-add-runtime', label: 'Runtime', control: '<span class="slot
 <div class="form-grid">
 ${field({ id: 'model-add-ref', label: 'Model reference', control: textInput({ id: 'model-add-ref', name: 'modelRef', placeholder: 'e.g. unsloth/Qwen3-14B-GGUF:Q4_K_M' }), hint: 'The Hugging Face model to serve. The reference format follows the selected runtime.' })}
 </div>
+<div id="model-add-revision-field" hidden>
+${field({ id: 'model-add-revision', label: 'Hugging Face revision (optional)', control: textInput({ id: 'model-add-revision', name: 'revision', placeholder: 'Commit SHA, tag, or branch', describedBy: true }), hint: 'Use a full commit SHA to pin exact weights without a revision lookup. Leave blank to resolve main.' })}
+</div>
 <div class="model-sources" id="model-add-sources" data-model-sources="single">
 <h4>Where to find models</h4>
 <p class="source-format" data-source-format="gguf">Reference format: <code>repo:quant</code> — for example <code>unsloth/Qwen3-14B-GGUF:Q4_K_M</code></p>

@@ -219,6 +219,43 @@ describe('model drawer and model management contracts', () => {
 describe('Strata in the existing Models console', () => {
   afterEach(resetDashboardEnvironment)
 
+  it('REQ-RUN-026: adds a custom Strata profile at a pinned commit when the Hub lookup is unavailable', async () => {
+    const { router } = routerFixture({
+      releasesFetcher: githubReleasesFetcher([]),
+      strataHubFetcher: async () => new Response(null, { status: 503 })
+    })
+    const { token } = await mintKey(router)
+    const html = adminUiHtml('https://router.test', { view: 'dashboard', phase: 'complete', customDomain: 'router.test', recovery: false })
+    const harness = adminUiHarness(html, (path, init) => router(new Request(new URL(path, 'https://router.test'), init)), { sessionToken: 'admin-secret', hostname: 'router.test' })
+    harness.run()
+    await harness.flush(10)
+
+    const modelRef = 'nokeepai/Qwen4-35B-A3B-Unbound-GGUF:IQ4_XS'
+    const revision = 'dfff6911c8723190bcb8429b2b0b36b42cb264df'
+    const runtime = harness.byId('model-add-runtime')
+    runtime.dataset.modelAddRuntime = 'true'
+    runtime.value = 'strata'
+    harness.byId('model-add-mode').value = 'single'
+    await harness.change(runtime)
+    const ref = harness.byId('model-add-ref')
+    expect.soft(harness.byId('model-add-revision-field').hidden).toBe(true)
+    ref.value = modelRef
+    await harness.change(ref)
+    expect.soft(harness.byId('model-add-revision-field').hidden).toBe(false)
+    await harness.clickAction('model-add')
+    expect.soft(harness.byId('model-add-output').textContent).toMatch(/Hugging Face.*commit SHA.*request/i)
+
+    harness.byId('model-add-revision').value = revision
+    await harness.clickAction('model-add')
+    expect.soft(harness.byId('model-add-output').textContent).toBe('Model added.')
+    const listed = await router(new Request('https://router.test/api/v1/models', { headers: bearer(token) }))
+    expect(listed.status).toBe(200)
+    const { models } = await listed.json() as { models: Array<{ modelRef: string }> }
+    expect(models.find((model) => model.modelRef === modelRef)).toMatchObject({
+      runtime: 'strata', active: false, strata: { revision, resolvedRevision: revision }
+    })
+  })
+
   it('REQ-RUN-026: adds and edits Strata through the existing console with defaults and resets visible in the API', async () => {
     const { router } = routerFixture({ releasesFetcher: githubReleasesFetcher([]) })
     const { token } = await mintKey(router)
@@ -240,6 +277,8 @@ describe('Strata in the existing Models console', () => {
     harness.byId('model-add-runtime').value = 'strata'
     harness.byId('model-add-ref').value = modelRef
     harness.byId('model-add-name').value = 'Strata Coding'
+    // Switching to a catalog reference must not submit a previous custom revision.
+    harness.byId('model-add-revision').value = 'a'.repeat(40)
     await harness.clickAction('model-add')
     const model = (await profiles()).find((entry) => entry.runtime === 'strata')!
     expect(model).toMatchObject({

@@ -68,6 +68,7 @@ export const CLIENT_EVENTS = `\
   document.addEventListener('input', (event) => {
     const search = event.target.closest('[data-node-search]');
     if (search) applyNodeSearch(search.value);
+    if (event.target.id === 'model-add-ref') applyModelAddContext();
   });
   // Contextual model guidance: single serving shows GGUF files, split shows layer
   // packages + the prepare guide, and the vLLM runtime shows plain-repository
@@ -83,9 +84,12 @@ export const CLIENT_EVENTS = `\
     if (sources) sources.dataset.modelSources = key;
     const ref = byId('model-add-ref');
     if (ref) ref.placeholder = key === 'vllm' ? 'e.g. Qwen/Qwen3.8-27B-FP8' : key === 'strata' ? 'e.g. qwen4-35b-a3b:UD-IQ4_XS' : 'e.g. unsloth/Qwen3-14B-GGUF:Q4_K_M';
+    const revision = byId('model-add-revision-field');
+    if (revision) revision.hidden = key !== 'strata' || !readInput('model-add-ref').includes('/');
   }
 
   document.addEventListener('change', (event) => {
+    if (event.target.id === 'model-add-ref') { applyModelAddContext(); return; }
     const search = event.target.closest('[data-node-search]');
     if (search) { applyNodeSearch(search.value); return; }
     const installer = event.target.closest('[data-installer-platform]');
