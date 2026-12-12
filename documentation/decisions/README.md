@@ -87,7 +87,7 @@ This ledger records binding technical choices for the first implementation. It i
 
 **Rationale:** Grouping at the mesh level keeps the stable-alias contract per audience while server-side gates preserve routing correctness even when an agent lags a reassignment.
 
-**Consequences:** When a node moves to a mesh with no active model, its legacy runtime ignores the empty assignment and keeps running locally. An outgoing Strata runtime drains and stops. ([REQ-RUN-027](../../sdd/spec/runtime-profiles.md#req-run-027-managed-native-strata-lifecycle)) The router still routes only to nodes belonging to the profile's mesh. A reassigned model arrives switched off in its new mesh; orphaned gateway routes remain until an operator removes them in the Cloudflare dashboard.
+**Consequences:** When a node moves to a mesh with no active model, its legacy runtime ignores the empty assignment and keeps running locally. An outgoing Strata runtime drains and stops if still withdrawn; see [pre-Stop recovery](../lanes/architecture.md#meshes). ([REQ-RUN-027](../../sdd/spec/runtime-profiles.md#req-run-027-managed-native-strata-lifecycle)) The router still routes only to nodes belonging to the profile's mesh. A reassigned model arrives switched off in its new mesh; orphaned gateway routes remain until an operator removes them in the Cloudflare dashboard.
 
 **Related requirements:** [REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership), [REQ-RUN-001](../../sdd/spec/runtime-profiles.md#req-run-001-stable-public-model), [REQ-RUN-009](../../sdd/spec/runtime-profiles.md#req-run-009-profile-seeding-and-activation-exclusivity)
 

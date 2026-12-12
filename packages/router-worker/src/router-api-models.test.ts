@@ -539,6 +539,19 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
     expect((await list()).find((entry) => entry.id === model.id)).toEqual(model)
   })
 
+  it('REQ-RUN-026: rejects a conflicting Strata context reset and accepts matching nulls', async () => {
+    const { create, config, list } = await setup()
+    const model = await create({ strata: { contextWindow: 262144 } })
+    const rejected = await config(model.id, { contextWindow: null, strata: { contextWindow: 327680 } })
+    expect(rejected.status).toBe(400)
+    expect(await rejected.json()).toMatchObject({ error: 'invalid_contextWindow' })
+    expect((await list()).find((entry) => entry.id === model.id)).toEqual(model)
+
+    const reset = await config(model.id, { contextWindow: null, strata: { contextWindow: null } })
+    expect(reset.status).toBe(200)
+    expect(await reset.json()).toMatchObject({ model: { contextWindow: 327680, strata: { contextWindow: 327680 } } })
+  })
+
   it('REQ-RUN-026: applies explicit settings on create and resolves the remaining defaults', async () => {
     const { create } = await setup()
     const strata = { vramReserveMib: 0, drafting: 'dflash2', vision: 'cpu' }

@@ -44,6 +44,7 @@ type strataLifetime struct {
 	blocked          bool
 	stopping         bool
 	assignmentPaused bool
+	served           bool // This lifetime has published successful live readiness.
 	observationEpoch uint64
 }
 
@@ -91,14 +92,14 @@ func (m *StrataManager) blockLifetimeLocked() {
 }
 
 // PauseForReconcile closes ingress and revokes foreground launch pending
-// Stop authorization. Only an already-launched, unblocked process can resume.
+// Stop authorization. Only an unblocked process that has served can resume.
 func (m *StrataManager) PauseForReconcile(state string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.state = state
 	m.clearReady()
 	if run := m.lifetime; run != nil {
-		if !run.blocked && !run.stopping && run.proc != nil {
+		if !run.blocked && !run.stopping && run.served {
 			run.assignmentPaused = true
 		}
 		run.blocked = true
@@ -242,6 +243,7 @@ func (m *StrataManager) run(ctx context.Context,run *strataLifetime,p ModelProfi
      if hasReady {check.Reset(45*time.Minute);hasReady=false}
     }else{
      if !hasReady{check.Stop();hasReady=true}
+     run.served = true
      live.StrataControlVersion=m.live.StrataControlVersion;live.StrataEngineVersion=m.live.StrataEngineVersion
      m.live=live;m.state="ready";m.lastError=""
     }

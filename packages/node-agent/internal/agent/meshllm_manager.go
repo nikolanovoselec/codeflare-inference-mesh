@@ -125,6 +125,10 @@ func (m *MeshLLMManager) Start(ctx context.Context) error {
 	}
 	args := RenderMeshLLMArgs(input)
 	env := MeshLLMEnv(os.Environ(), input.Tunables.ToolEmulation, meshLLMNativeRuntimeManifestURL(input.MeshLLMVersion, input.MeshLLMRepository))
+	if err := authorizeRuntimeLaunch(ctx); err != nil {
+		m.mu.Unlock()
+		return err
+	}
 	processCtx, cancel := context.WithCancel(context.Background())
 	m.state = "starting"
 	m.lastError = ""

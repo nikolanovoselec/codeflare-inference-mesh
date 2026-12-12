@@ -998,6 +998,8 @@ func TestREQRUN027OutgoingStrataSwitchLosesOwnership(t *testing.T) {
 				go func() {
 					defer close(finished)
 					loop.finishProfileRestartWithStarter(ctx, cfg, 0, "starting", 0, func(context.Context, agent.Config, agent.ModelProfile, *agent.MeshBootstrap) (agent.RuntimeManager, string, error) {
+						// This fake replacement has already launched when paused. A
+						// later invalidation must still stop it before returning.
 						launched.Store(true)
 						if pause == "start" {
 							close(paused)
@@ -1199,20 +1201,30 @@ func TestREQRUN027SupersededHardMeshLLMStartDoesNotCrashAndReconciles(t *testing
 				}
 			}()
 			loop.finishProfileRestartWithStarter(ctx, cfg, 0, "starting", 0, func(ctx context.Context, cfg agent.Config, p agent.ModelProfile, b *agent.MeshBootstrap) (agent.RuntimeManager, string, error) {
-				started, installError, err := startRuntimeForProfile(ctx, cfg, p, b)
+				started, _, err := startRuntimeForProfile(ctx, cfg, p, b)
 				if err == nil || !strings.Contains(err.Error(), "write mesh-llm config:") {
 					t.Fatalf("fixture did not produce the hard MeshLLM config-write failure: %v", err)
 				}
-				// Change assignment before the failed result is offered for publication.
-				loop.handleResponse(ctx, agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{strata}})
 				if started != nil {
 					t.Errorf("hard start returned a non-nil runtime (%T) despite not starting a process", started)
 				}
-				return started, installError, err
+				select {
+				case <-outgoing.drained:
+				default:
+					t.Error("outgoing Strata teardown had not completed before the starter returned")
+				}
+				// Change assignment before the failed result is offered for publication.
+				loop.handleResponse(ctx, agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{strata}})
+				// The real hard failure above has no install diagnostic. Supply one
+				// on the stale result so accidental publication is distinguishable.
+				return started, "stale MeshLLM install diagnostic", err
 			})
 		}()
-		if loop.currentManager() != outgoing || outgoing.State() != "stopped" {
-			t.Fatal("superseded result replaced or changed the stopped outgoing runtime")
+		if current, installError := loop.managerSnapshot(); current != outgoing || installError != "" {
+			t.Errorf("superseded result published manager %T or install error %q", current, installError)
+		}
+		if runtimeError := outgoing.LastError(); runtimeError != "" {
+			t.Errorf("superseded start failure escaped into the outgoing manager: %q", runtimeError)
 		}
 		assertFreshStrataReconcile(t, loop, outgoing)
 	})

@@ -120,7 +120,7 @@ POST /node/claim
 
 ### POST /node/heartbeat
 
-Renews the node lease, records reported runtime metrics, and returns current desired state. Only eligible, current MeshLLM reports can update the mesh invite set.
+Renews the node lease and returns current desired state. Only eligible, current MeshLLM reports can update the mesh invite set.
 
 ```http
 POST /node/heartbeat
@@ -136,7 +136,7 @@ POST /node/heartbeat
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | The node lease is refreshed. Strata readiness can change only from a report for the current membership while the node is not deactivated. A current, eligible MeshLLM report can also update its mesh invite. | `ok`, `desiredProfiles`, optional `meshBootstrap`, optional `desiredAgentVersion`, `desiredRuntimeVersions`, optional `reloadNonce` (current reload directive), and `deactivated: true` when deactivated. |
+| `200` | The lease is renewed and the report is applied, except that an old-membership or deactivated Strata heartbeat leaves the current report unchanged and cannot shorten the lease. | `ok`, `desiredProfiles`, optional `meshBootstrap`, optional `desiredAgentVersion`, `desiredRuntimeVersions`, optional `reloadNonce` (current reload directive), and `deactivated: true` when deactivated. |
 | `400` | `nodeId` is missing. | `{ "error": "invalid_heartbeat" }` |
 | `401` | Node token is invalid. | `{ "error": "unauthorized" }` |
 | `403` | Node is revoked and cannot restore eligibility. | `{ "error": "node_revoked" }` |
@@ -146,7 +146,9 @@ POST /node/heartbeat
 
 **Notes:** Invite-token values (`meshToken`, `joinTokens`) are stored encrypted, never logged, and never surfaced through any admin or status response. ([REQ-SEC-006](../../sdd/spec/security.md)) The `metrics` and `meshBootstrap` shapes are detailed below.
 
-A `reloadNonce` echo acknowledges acceptance, not runtime readiness. Responses to deactivated nodes omit the reload directive. ([REQ-NODE-012](../../sdd/spec/node-agent.md#req-node-012-on-demand-runtime-reload)) `desiredRuntimeVersions` carries runtime selections, not observed installed versions. It may include `meshllm`, `llamacpp`, `vllm`, and `meshllmRepository`. ([REQ-NODE-013](../../sdd/spec/node-agent.md#req-node-013-runtime-binary-bootstrap), [REQ-NODE-014](../../sdd/spec/node-agent.md#req-node-014-configurable-runtime-release-source))
+After a membership change, Strata needs a fresh ready heartbeat before routing. ([REQ-ADM-030](../../sdd/spec/setup-admin.md#req-adm-030-node-deactivation-and-activation))
+
+A `reloadNonce` echo acknowledges acceptance, not runtime readiness. The Worker retires only an exact current match, even when it skips the Strata report. Responses to deactivated nodes omit the reload directive. ([REQ-NODE-012](../../sdd/spec/node-agent.md#req-node-012-on-demand-runtime-reload)) `desiredRuntimeVersions` carries runtime selections, not observed installed versions. It may include `meshllm`, `llamacpp`, `vllm`, and `meshllmRepository`. ([REQ-NODE-013](../../sdd/spec/node-agent.md#req-node-013-runtime-binary-bootstrap), [REQ-NODE-014](../../sdd/spec/node-agent.md#req-node-014-configurable-runtime-release-source))
 
 #### Heartbeat `metrics` fields
 
@@ -160,7 +162,7 @@ A `reloadNonce` echo acknowledges acceptance, not runtime readiness. Responses t
 - `meshllmVersion` and `llamacppVersion` — installed release backed by runtime or installer evidence, when known. These are separate from `desiredRuntimeVersions`. ([REQ-NODE-013](../../sdd/spec/node-agent.md#req-node-013-runtime-binary-bootstrap))
 - `llamacppBackend` — verified managed backend family; `unknown` for a custom or host binary whose build is not verified by the installer.
 - `vllmVersion` — the installed vLLM version (read from the node's completion marker, so it can disagree with the desired selection mid-upgrade) when the node runs a direct vLLM profile.
-- `strataControlVersion` and `strataEngineVersion` report the installed native components. `strataContextWindow`, `strataDrafting`, and `strataVision` report observed effective settings. Strata needs a live `strataContextWindow` of at least 262,144 tokens, or the configured window if higher, to count as ready or receive traffic. The minimum applies in Auto. After a membership change, Strata needs a fresh ready heartbeat; an older report cannot restore or replace current readiness. ([REQ-ADM-030](../../sdd/spec/setup-admin.md#req-adm-030-node-deactivation-and-activation)) ([REQ-RUN-027](../../sdd/spec/runtime-profiles.md#req-run-027-managed-native-strata-lifecycle))
+- `strataControlVersion` and `strataEngineVersion` report installed components. `strataContextWindow`, `strataDrafting`, and `strataVision` report effective settings. Readiness requires at least 262,144 observed context tokens in Auto or fixed mode, or the configured window if higher. ([REQ-RUN-027](../../sdd/spec/runtime-profiles.md#req-run-027-managed-native-strata-lifecycle))
 - `platform` and `cudaAvailable` — observed host OS and NVIDIA CUDA probe results; absent when the agent has not probed. ([REQ-NODE-016](../../sdd/spec/node-agent.md#req-node-016-direct-runtime-backend-identity))
 - The scheduler's vLLM capability gate fails closed on absent capabilities, so an observed `false` is a real answer distinct from "not reported". ([REQ-SCH-003](../../sdd/spec/state-scheduling.md#req-sch-003-node-eligibility-and-scheduler-miss-responses))
 - `multimodal` — true when the current direct model cannot use llama.cpp's cross-divergence reuse optimization; ordinary text prefix caching remains separate.
@@ -945,7 +947,7 @@ Custom model responses include the read-only `strata.resolvedRevision` commit. O
 
 #### Strata validation errors
 
-If both `contextWindow` and `strata.contextWindow` are supplied, they must match; otherwise the request returns `400 invalid_contextWindow`. To reset with top-level `contextWindow: null`, omit `strata.contextWindow` or set it to `null` too.
+If both `contextWindow` and `strata.contextWindow` are supplied, they must match; otherwise the request returns `400 invalid_contextWindow`. To reset with top-level `contextWindow: null`, omit `strata.contextWindow` or set it to `null` too. ([REQ-RUN-026](../../sdd/spec/runtime-profiles.md#req-run-026-direct-strata-profiles)) <!-- @impl: packages/router-worker/src/strata-profile.ts::resolveStrataSettings -->
 
 On Strata add or configure, invalid references return `invalid_model_ref`; a conflicting reference or carried artifact override returns `model_source_mismatch`. Split mode returns `split_requires_meshllm`; incompatible runtime settings blocks or fields return `invalid_model_config`. Invalid settings return `invalid_strata`, `invalid_strata_shards`, `invalid_strata_artifacts`, or `invalid_<field>`; Strata port conflicts detected during validation return `400 bind_port_conflict`. A new competing claim at commit returns `409 profile_changed`. Duplicate operations report port exhaustion separately. ([REQ-RUN-026](../../sdd/spec/runtime-profiles.md#req-run-026-direct-strata-profiles)) A custom source whose immutable revision cannot be resolved returns `strata_revision_unavailable`; no profile change is saved.
 

@@ -151,7 +151,23 @@ func (s *serviceLoop) finishProfileRestartWithStarter(ctx context.Context, cfg a
 			manager.SetFailure(stopErr)
 			return
 		}
-		started, installError, err := start(ctx, cfg, profile, nil)
+		startCtx := ctx
+		if outgoingStrata {
+			// Provision without stateMu. Commit to launch only after preparation;
+			// an invalidation after that commitment is handled by result cleanup.
+			startCtx = agent.WithRuntimeLaunchGuard(ctx, func() error {
+				s.stateMu.RLock()
+				defer s.stateMu.RUnlock()
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if !s.ownsLegacyAssignmentLocked(profile, epoch) || s.currentManager() != manager {
+					return errors.New("legacy launch superseded during Strata switch")
+				}
+				return nil
+			})
+		}
+		started, installError, err := start(startCtx, cfg, profile, nil)
 		if outgoingStrata {
 			if !s.publishLegacyAfterStrata(ctx, profile, manager, epoch, started, installError, err) && started != nil {
 				stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -426,14 +442,20 @@ func (s *serviceLoop) reconcileStrata(ctx context.Context, cfg agent.Config, epo
 	return true
 }
 
+// ownsLegacyAssignmentLocked checks the assignment at launch commitment and
+// publication. The caller must hold stateMu.
+func (s *serviceLoop) ownsLegacyAssignmentLocked(profile agent.ModelProfile, epoch uint64) bool {
+	current, selected := agent.SelectedProfile(*s.cfg)
+	return epoch == s.assignmentEpoch && !s.strataDeactivated.Load() && selected && profileKey(profile) == profileKey(current)
+}
+
 // Legacy Start may block. Do not expose its result if the Strata switch lost
 // ownership while unlocked; the caller stops an unpublished replacement.
 func (s *serviceLoop) publishLegacyAfterStrata(ctx context.Context, profile agent.ModelProfile, outgoing agent.RuntimeManager, epoch uint64,
 	started agent.RuntimeManager, installError string, startErr error) bool {
 	s.stateMu.RLock()
 	defer s.stateMu.RUnlock()
-	current, selected := agent.SelectedProfile(*s.cfg)
-	if epoch != s.assignmentEpoch || s.strataDeactivated.Load() || !selected || profileKey(profile) != profileKey(current) {
+	if !s.ownsLegacyAssignmentLocked(profile, epoch) {
 		s.clearStaleStrataTargetLocked(outgoing)
 		return false
 	}

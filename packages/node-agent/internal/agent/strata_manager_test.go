@@ -440,6 +440,67 @@ func (f strataProbeTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	return f(req)
 }
 
+func TestREQRUN027LaunchedStrataCannotResumeBeforeFirstReadiness(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const model = "qwen4-35b-a3b:Balanced"
+		const port = 4419
+		profile := strataProfileFixture(t, model, `{"modelRef":"qwen4-35b-a3b:Balanced","bindPort":4419,"drafting":"off","vision":"off"}`)
+		launches := make(chan strataLaunch, 1)
+		manager := managerWithStrataFixture(t, profile, "component:strata-q4-lite/strata-q4-lite", []string{"--model", "model.strata", "--ple-gguf", "ple.gguf"}, false, launches)
+		live := strataLiveFixture{
+			model: model, modelState: "loaded", drafting: "off", instanceID: "10bf71f2392a46cc95e5f87d068a0a2e",
+			modelContext: 327680, statusContext: 327680, loaded: true,
+		}
+		firstProbe, allowReady := make(chan struct{}), make(chan struct{})
+		probeReached := sync.OnceFunc(func() { close(firstProbe) })
+		releaseReady := sync.OnceFunc(func() { close(allowReady) })
+		manager.client.Transport = strataProbeTransport(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/v1/telemetry" {
+				probeReached()
+				select {
+				case <-allowReady:
+				case <-req.Context().Done():
+					return nil, req.Context().Err()
+				}
+			}
+			out := httptest.NewRecorder()
+			live.serve(out, req)
+			return out.Result(), nil
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		if err := manager.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer manager.Stop(context.Background())
+		defer releaseReady()
+		publishStrataReadyFixture(t, waitForStrataLaunch(t, ctx, launches), port, model)
+		select {
+		case <-firstProbe:
+		case <-ctx.Done():
+			t.Fatal("launched Strata did not reach its first live probe")
+		}
+		if manager.APIReady() || manager.TargetURL() != "" {
+			t.Fatal("precondition: Strata advertised readiness before its first probe completed")
+		}
+
+		// Simulate withdrawal and restoration while drain has not yet authorized Stop.
+		manager.PauseForReconcile("stopping")
+		if manager.ResumeLiveProfile(profile) {
+			t.Error("restoration resumed a launched Strata process that had never served")
+		}
+		releaseReady()
+		// Give a mistakenly resumed process time for fresh probes too: dropping
+		// only the outstanding observation must not let it begin serving later.
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if metrics := manager.Metrics(); metrics.APIReady || len(metrics.ReadyModels) != 0 || manager.TargetURL() != "" {
+			t.Errorf("superseded process became routable after withdrawal/restoration: %+v", metrics)
+		}
+	})
+}
+
 func TestREQRUN027RestoredStrataRequiresFreshLiveProbes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const model = "qwen4-35b-a3b:Balanced"
