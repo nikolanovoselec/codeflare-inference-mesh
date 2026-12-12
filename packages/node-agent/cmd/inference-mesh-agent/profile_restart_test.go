@@ -21,7 +21,7 @@ func TestREQRUN010CrossRuntimeSwitchDoesNotStartOverBusyStop(t *testing.T) {
 	manager := &stopBusyRuntime{fakeMeshRuntime: newFakeMeshRuntime(counter)}
 	loop := newLoopForTest(t, cfg, counter, manager, &fakeUpdater{}, nil)
 
-	loop.finishProfileRestart(context.Background(), cfg, "starting")
+	loop.finishProfileRestart(context.Background(), cfg, 0, "starting")
 
 	if got := loop.currentManager(); got != manager {
 		t.Fatal("a busy stop must keep the old manager current, not publish a replacement")
@@ -49,7 +49,7 @@ func TestREQRUN010RestartLatchReleasedWhenRuntimeHangs(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		loop.finishProfileRestart(context.Background(), cfg, "starting")
+		loop.finishProfileRestart(context.Background(), cfg, 0, "starting")
 		close(done)
 	}()
 	select {
@@ -80,7 +80,7 @@ func TestREQRUN010UnmanagedManagerKindRestartsInPlaceForMeshProfile(t *testing.T
 	cfg := agent.Config{RuntimeModel: "kind-upstream", ActiveProfileIDs: []string{"kind-profile"}, Profiles: []agent.ModelProfile{profile}}
 	loop := newLoopForTest(t, cfg, counter, manager, &fakeUpdater{}, nil)
 
-	loop.finishProfileRestart(context.Background(), cfg, "starting")
+	loop.finishProfileRestart(context.Background(), cfg, 0, "starting")
 
 	if got := loop.currentManager(); got != agent.RuntimeManager(manager) {
 		t.Fatal("in-place restart must keep the live manager; a kind-resolved match is not a runtime switch")
@@ -103,7 +103,7 @@ func TestREQRUN010ManagerWithoutRestartSeamFailsClosed(t *testing.T) {
 	}
 
 	loop := newLoopForTest(t, cfg, counter, manager, &fakeUpdater{}, nil)
-	loop.finishProfileRestart(context.Background(), cfg, "starting")
+	loop.finishProfileRestart(context.Background(), cfg, 0, "starting")
 	if got := manager.State(); got != "failed" {
 		t.Fatalf("expected failed state after restart without a seam, got %q", got)
 	}
@@ -138,7 +138,7 @@ func TestREQRUN010ProfileRestartContinuesAfterStaleDrainCounter(t *testing.T) {
 	loop := newLoopForTest(t, cfg, counter, manager, &fakeUpdater{}, nil)
 	loop.drainTimeout = 20 * time.Millisecond
 
-	loop.finishProfileRestart(context.Background(), cfg, "starting")
+	loop.finishProfileRestart(context.Background(), cfg, 0, "starting")
 
 	if manager.restartCount() != 1 {
 		t.Fatalf("expected stale counter to stop blocking profile restart, got %d restarts", manager.restartCount())

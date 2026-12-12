@@ -11,7 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
- "sync/atomic"
+	"sync/atomic"
 	"time"
 
 	"github.com/nikolanovoselec/codeflare-inference-mesh/packages/node-agent/internal/agent"
@@ -46,10 +46,12 @@ type agentUpdater interface {
 // metrics assembly, the heartbeat exchange, desired-profile and mesh
 // bootstrap reconciliation, and the router-driven self-update.
 type serviceLoop struct {
- strataDeactivated atomic.Bool
-	configPath string
-	stateMu    *sync.RWMutex
-	cfg        *agent.Config
+	serviceCtx        context.Context
+	strataDeactivated atomic.Bool
+	configPath        string
+	stateMu           *sync.RWMutex
+	cfg               *agent.Config
+	assignmentEpoch   uint64 // guarded by stateMu; invalidates pending Strata restarts
 	// manager is the CURRENT runtime manager. Runtime-mode switches replace it, so
 	// every consumer (dashboard, proxy, controls, shutdown) must go through
 	// currentManager()/setManager — a startup-captured copy goes stale and reports
@@ -178,28 +180,46 @@ func (c *currentRuntimeController) Restart(ctx context.Context) error {
 	return c.loop.restartStrataFromDashboard(ctx, direct)
 }
 
-func (s *serviceLoop) restartStrataFromDashboard(ctx context.Context, m *agent.StrataManager) error {
+func (s *serviceLoop) restartStrataFromDashboard(requestCtx context.Context, m *agent.StrataManager) error {
 	// Claim the same ownership as heartbeat replacement before touching the
 	// outgoing lifetime. A profile match alone is not enough during a reload.
 	s.stateMu.RLock()
+	if err := requestCtx.Err(); err != nil {
+		s.stateMu.RUnlock()
+		return err
+	}
+	if err := s.serviceCtx.Err(); err != nil {
+		s.stateMu.RUnlock()
+		return err
+	}
 	if !s.strataControlAllowedLocked(m) || !beginRestart(&s.restartMu, &s.restartPending) {
 		s.stateMu.RUnlock()
 		return nil
 	}
+	epoch := s.assignmentEpoch
 	m.SetState("stopping")
 	s.stateMu.RUnlock()
 	defer finishRestart(&s.restartMu, &s.restartPending)
 
-	// A heartbeat can supersede this restart while it drains. Neither lock
-	// is held during drain or Stop, and the final Start rechecks the assignment.
+	// Once accepted, the restart belongs to the service, not the HTTP
+	// request. Heartbeats may still supersede it while drain and Stop run.
+	ctx, cancel := s.restartCtx(s.serviceCtx)
+	defer cancel()
 	if err := waitForDrain(ctx, s.activeRequests, m, s.drainTimeout); err != nil && ctx.Err() != nil {
 		return err
 	}
-	if err := m.Stop(ctx); err != nil {
-		return err
-	}
+	stopCtx, stopCancel := context.WithTimeout(ctx, 10*time.Second)
+	err := m.Stop(stopCtx)
+	stopCancel()
 	s.stateMu.RLock()
 	defer s.stateMu.RUnlock()
+	if epoch != s.assignmentEpoch {
+		s.clearStaleStrataTargetLocked(m)
+		return err
+	}
+	if err != nil {
+		return err
+	}
 	if !s.strataControlAllowedLocked(m) {
 		return nil
 	}

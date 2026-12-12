@@ -1,5 +1,6 @@
+import { meshAliasFor } from './meshes'
 import { normalizeModelProfile } from './profiles'
-import { DEFAULT_PROFILES_SEEDED_KEY, OPERATIONAL_EVENT_CHURN_TYPES, ownProfileAliases, seedDefaultActivation, singleActiveActivation } from './store'
+import { DEFAULT_PROFILES_SEEDED_KEY, OPERATIONAL_EVENT_CHURN_TYPES, seedDefaultActivation, singleActiveActivation } from './store'
 import type { AuditEvent, CredentialKind, DirectSessionRecord, ModelProfile, NodeRecord, Store, TokenRecord } from './types'
 
 export class MemoryStore implements Store {
@@ -17,7 +18,7 @@ export class MemoryStore implements Store {
     for (const profile of profiles) {
       if (this.profiles.has(profile.id)) continue
       const seeded = seedDefaultActivation(profile, existingProfiles, profiles)
-      this.writeProfile(seeded)
+      await this.setProfile(seeded)
     }
     this.config.set(DEFAULT_PROFILES_SEEDED_KEY, true)
   }
@@ -42,22 +43,28 @@ export class MemoryStore implements Store {
     this.profiles.set(profile.id, { profile: normalizeModelProfile(profile), incarnation })
   }
 
-  async setProfile(profile: ModelProfile): Promise<void> {
-    this.writeProfile(profile)
+  async setProfile(profile: ModelProfile): Promise<boolean> {
+    if (this.profiles.get(profile.id)?.profile.runtime === 'strata') return false
+    return this.writeIfClaimsAvailable(profile)
   }
 
   async setProfileIfCurrent(profile: ModelProfile, expected: ModelProfile | null): Promise<boolean> {
     const current = this.profiles.get(profile.id)
     if (expected ? !current || current.incarnation !== this.profileSnapshots.get(expected)
       || JSON.stringify(current.profile) !== JSON.stringify(expected) : current !== undefined) return false
-    const port = profile.strata?.bindPort
-    const aliases = ownProfileAliases(profile)
+    return this.writeIfClaimsAvailable(profile, expected?.runtime === 'strata')
+  }
+
+  private writeIfClaimsAvailable(profile: ModelProfile, fromStrata = false): boolean {
+    const normalized = normalizeModelProfile(profile)
+    const port = normalized[normalized.runtime]?.bindPort
     for (const { profile: other } of this.profiles.values()) {
-      if (other.id === profile.id) continue
+      if (other.id === profile.id || (!fromStrata && normalized.runtime !== 'strata' && other.runtime !== 'strata')) continue
       if (port !== undefined && [other.strata?.bindPort, other.llamacpp?.bindPort, other.vllm?.bindPort, other.meshllm?.bindPort].includes(port)) return false
-      if (aliases.some((alias) => other.publicAliases.includes(alias))) return false
+      if (normalized.publicAliases.some((alias) => other.publicAliases.includes(alias) &&
+        (alias !== meshAliasFor(normalized.meshId) || alias !== meshAliasFor(other.meshId)))) return false
     }
-    this.writeProfile(profile)
+    this.writeProfile(normalized)
     return true
   }
 

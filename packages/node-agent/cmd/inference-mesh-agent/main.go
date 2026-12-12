@@ -123,6 +123,7 @@ func runService(args []string) error {
 	var stateMu sync.RWMutex
 	telemetry := &runtimeTelemetry{}
 	loop := &serviceLoop{
+		serviceCtx:     serviceCtx,
 		configPath:     agent.ConfigPath(),
 		stateMu:        &stateMu,
 		cfg:            &cfg,

@@ -42,7 +42,7 @@ func TestREQNODE010ProfileRestartProvisionsMeshPeerFirewall(t *testing.T) {
 	loop.goos = "linux"
 	loop.warpIface = "CloudflareWARP"
 
-	loop.finishProfileRestart(context.Background(), cfg, "starting")
+	loop.finishProfileRestart(context.Background(), cfg, 0, "starting")
 
 	mu.Lock()
 	got := allow

@@ -1,5 +1,5 @@
-import { meshAliasFor } from './meshes'
-import { normalizeModelProfile } from './profiles'
+import { DEFAULT_MESH_ID, meshAliasFor } from './meshes'
+import { normalizeModelProfile, STABLE_PUBLIC_MODEL } from './profiles'
 import type { AuditEvent, CredentialKind, DirectSessionRecord, ModelProfile, NodeRecord, Store, TokenRecord } from './types'
 
 // The host gate reads these two config keys on every request; cache them
@@ -30,16 +30,25 @@ function profileFromJson(json: string): ModelProfile {
   return profile
 }
 
-// A Strata write claims its bind port across runtimes and its own callable names,
-// not the stable alias intentionally shared by profiles in its mesh.
+// A claim is exclusive when either side involves Strata. The stable alias is
+// deliberately shared, but only when it is the stable alias of both profiles.
 const STRATA_CLAIMS_AVAILABLE = `NOT EXISTS (
-  SELECT 1 FROM model_profiles AS other WHERE other.id <> ? AND (
+  SELECT 1 FROM model_profiles AS other WHERE other.id <> ?
+    AND (? = 1 OR json_extract(other.profile_json, '$.runtime') = 'strata') AND (
     ? IN (json_extract(other.profile_json, '$.strata.bindPort'), json_extract(other.profile_json, '$.llamacpp.bindPort'),
           json_extract(other.profile_json, '$.vllm.bindPort'), json_extract(other.profile_json, '$.meshllm.bindPort'))
     OR EXISTS (SELECT 1 FROM json_each(other.profile_json, '$.publicAliases') AS alias
-               WHERE alias.value IN (SELECT value FROM json_each(?)))
+               JOIN json_each(?) AS proposed ON proposed.value = alias.value
+               WHERE alias.value <> ? OR alias.value <> CASE coalesce(json_extract(other.profile_json, '$.meshId'), '${DEFAULT_MESH_ID}')
+                 WHEN '${DEFAULT_MESH_ID}' THEN '${STABLE_PUBLIC_MODEL}'
+                 ELSE '${STABLE_PUBLIC_MODEL}-' || json_extract(other.profile_json, '$.meshId') END)
   )
 )`
+
+function profileClaims(profile: ModelProfile, expected?: ModelProfile | null) {
+  return [profile.id, profile.runtime === 'strata' || expected?.runtime === 'strata' ? 1 : 0,
+    profile[profile.runtime]?.bindPort ?? null, JSON.stringify(profile.publicAliases), meshAliasFor(profile.meshId)]
+}
 
 export class D1Store implements Store {
   constructor(private readonly db: D1Database, private readonly now: () => number = Date.now) {}
@@ -76,14 +85,19 @@ export class D1Store implements Store {
     return (rows.results ?? []).map((row) => profileFromJson(row.profile_json))
   }
 
-  async setProfile(profile: ModelProfile): Promise<void> {
+  async setProfile(profile: ModelProfile): Promise<boolean> {
     const normalized = normalizeModelProfile(profile)
-    await this.db.prepare(`INSERT INTO model_profiles (id, profile_json, active, rollout_percent, version, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+    // Legacy upserts keep their semantics unless a Strata claim conflicts or
+    // the row being replaced is Strata (possibly converted since the caller read it).
+    const result = await this.db.prepare(`INSERT INTO model_profiles (id, profile_json, active, rollout_percent, version, updated_at)
+      SELECT ?, ?, ?, ?, ?, ? WHERE ${STRATA_CLAIMS_AVAILABLE}
       ON CONFLICT(id) DO UPDATE SET profile_json = json_set(excluded.profile_json, '$._incarnation',
         coalesce(json_extract(model_profiles.profile_json, '$._incarnation'), json_extract(excluded.profile_json, '$._incarnation'))),
-        active = excluded.active, rollout_percent = excluded.rollout_percent, version = excluded.version, updated_at = excluded.updated_at`)
-      .bind(normalized.id, JSON.stringify({ ...normalized, _incarnation: crypto.randomUUID() }), normalized.active ? 1 : 0, normalized.rolloutPercent, normalized.version, this.now())
+        active = excluded.active, rollout_percent = excluded.rollout_percent, version = excluded.version, updated_at = excluded.updated_at
+      WHERE json_extract(model_profiles.profile_json, '$.runtime') IS NOT 'strata'`)
+      .bind(normalized.id, JSON.stringify({ ...normalized, _incarnation: crypto.randomUUID() }), normalized.active ? 1 : 0, normalized.rolloutPercent, normalized.version, this.now(), ...profileClaims(normalized))
       .run()
+    return result.meta.changes === 1
   }
 
   async setProfileIfCurrent(profile: ModelProfile, expected: ModelProfile | null): Promise<boolean> {
@@ -92,7 +106,7 @@ export class D1Store implements Store {
     const normalized = normalizeModelProfile(profile)
     const values = [JSON.stringify({ ...normalized, _incarnation: snapshot?.incarnation ?? crypto.randomUUID() }),
       normalized.active ? 1 : 0, normalized.rolloutPercent, normalized.version, this.now()]
-    const claims = [profile.id, profile.strata?.bindPort ?? null, JSON.stringify(ownProfileAliases(profile))]
+    const claims = profileClaims(normalized, expected)
     // The exact saved bytes include the incarnation (once assigned). Both the row
     // snapshot and the other rows' claims are checked by the write itself.
     const result = snapshot
@@ -339,11 +353,6 @@ export function singleActiveActivation(profiles: readonly ModelProfile[], profil
         && ((profile.meshId ?? 'default') === targetMesh || profile.publicAliases.some((alias) => target.publicAliases.includes(alias))))
       .map((profile) => ({ ...profile, active: false, rolloutPercent: 0, version: profile.version + 1 }))
   }
-}
-
-export function ownProfileAliases(profile: ModelProfile): readonly string[] {
-  const shared = meshAliasFor(profile.meshId)
-  return profile.publicAliases.filter((alias) => alias !== shared)
 }
 
 function materializeNode(node: NodeRecord, now: number): NodeRecord {

@@ -335,6 +335,192 @@ func TestREQRUN027HeartbeatWithdrawalWinsDuringDashboardStrataRestart(t *testing
 	})
 }
 
+func TestREQRUN027DashboardStrataRestartSurvivesRequestCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		loop, outgoing, handler := strataDashboardFixture(t)
+		finish := loop.activeRequests.Begin()
+		defer finish()
+		requestCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			strataDashboardRestart(requestCtx, handler)
+		}()
+		synctest.Wait()
+		if got := outgoing.State(); got != "stopping" {
+			t.Fatalf("accepted restart did not begin draining: state = %q", got)
+		}
+
+		cancel()
+		synctest.Wait()
+		if got := outgoing.State(); got != "stopping" {
+			t.Errorf("request cancellation interrupted drain: state = %q", got)
+		}
+		finish()
+		<-done
+		synctest.Wait()
+		// The fixture deliberately lacks settings; reaching provisioning proves
+		// Start ran without requiring the native runtime or hardware.
+		if got := outgoing.State(); got != "failed" {
+			t.Errorf("accepted restart did not reach provisioning after drain: state = %q", got)
+		}
+	})
+}
+
+func TestREQRUN027DashboardStrataRestartRejectsReinstatedAssignment(t *testing.T) {
+	for _, reason := range []string{"withdrawal", "replacement", "deactivation"} {
+		t.Run(reason, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				loop, outgoing, handler := strataDashboardFixture(t)
+				ctx := context.Background()
+				finish := loop.activeRequests.Begin()
+				defer finish()
+				done := make(chan *httptest.ResponseRecorder, 1)
+				go func() { done <- strataDashboardRestart(ctx, handler) }()
+				synctest.Wait()
+				if got := outgoing.State(); got != "stopping" {
+					t.Fatalf("restart was not draining: state = %q", got)
+				}
+
+				reinstateStrataAssignment(t, loop, reason)
+				finish()
+				if out := <-done; out.Code != http.StatusOK {
+					t.Errorf("superseded restart returned HTTP %d: %s", out.Code, out.Body.String())
+				}
+				synctest.Wait()
+				if got := outgoing.State(); got != "stopped" {
+					t.Errorf("old restart relaunched Strata on a reinstated assignment: state = %q", got)
+				}
+				assertFreshStrataReconcile(t, loop, outgoing)
+			})
+		})
+	}
+}
+
+func TestREQRUN027HeartbeatStrataRestartRejectsReinstatedAssignment(t *testing.T) {
+	for _, tc := range []struct{ outgoingKind, reason string }{
+		{"strata", "replacement"},
+		{"legacy", "withdrawal"},
+		{"no manager", "deactivation"},
+	} {
+		t.Run(tc.outgoingKind+"/"+tc.reason, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				loop, strata, _ := strataDashboardFixture(t)
+				profile, _ := agent.SelectedProfile(loop.currentConfig())
+				var outgoing agent.RuntimeManager = strata
+				switch tc.outgoingKind {
+				case "legacy":
+					outgoing = newFakeMeshRuntime(loop.activeRequests)
+					loop = newLoopForTest(t, agent.Config{}, loop.activeRequests, outgoing, nil, nil)
+				case "no manager":
+					outgoing = nil
+					loop = newLoopForTest(t, agent.Config{}, loop.activeRequests, nil, nil, nil)
+				}
+				// Pause entry to the restart attempt, before it can drain or
+				// publish a successor (including when there is nothing to stop).
+				paused := &strataRestartPause{Context: context.Background(), resume: make(chan struct{})}
+				loop.handleResponse(paused, agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{profile}, ReloadNonce: "first-restart"})
+				synctest.Wait()
+				reinstateStrataAssignment(t, loop, tc.reason)
+				close(paused.resume)
+				synctest.Wait()
+				if loop.currentManager() != outgoing {
+					t.Error("old heartbeat restart published a manager on a reinstated assignment")
+				}
+				assertFreshStrataReconcile(t, loop, outgoing)
+			})
+		})
+	}
+}
+
+func TestREQRUN027HeartbeatRecoversLegacyAssignmentAfterSupersededStrataSwitch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		legacy := agent.ModelProfile{ID: "legacy-profile", Version: 1, Runtime: "meshllm", Active: true}
+		strata := agent.ModelProfile{ID: "strata-profile", Version: 1, Runtime: "strata", Active: true}
+		counter := &agent.ActiveCounter{}
+		outgoing := newFakeMeshRuntime(counter)
+		cfg := agent.Config{Profiles: []agent.ModelProfile{legacy}, ActiveProfileIDs: []string{legacy.ID}}
+		loop := newLoopForTest(t, cfg, counter, outgoing, nil, nil)
+		loop.loadState.Set(legacy)
+		paused := &strataRestartPause{Context: context.Background(), resume: make(chan struct{})}
+		loop.handleResponse(paused, agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{strata}})
+		synctest.Wait()
+		legacyAssignment := agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{legacy}}
+		loop.handleResponse(context.Background(), legacyAssignment)
+		close(paused.resume)
+		synctest.Wait()
+		if loop.currentManager() != outgoing || outgoing.restartCount() != 0 {
+			t.Fatal("superseded switch launched a runtime despite the restored legacy assignment")
+		}
+		loop.handleResponse(context.Background(), legacyAssignment)
+		synctest.Wait()
+		if loop.currentManager() != outgoing || outgoing.restartCount() != 1 {
+			t.Fatal("fresh heartbeat did not restore the legacy runtime after a superseded Strata switch")
+		}
+	})
+}
+
+// A restart's bounded context consults its parent deadline before attempting I/O.
+type strataRestartPause struct {
+	context.Context
+	resume chan struct{}
+}
+
+func (ctx *strataRestartPause) Deadline() (time.Time, bool) {
+	<-ctx.resume
+	return ctx.Context.Deadline()
+}
+
+func reinstateStrataAssignment(t *testing.T, loop *serviceLoop, reason string) {
+	t.Helper()
+	profile, _ := agent.SelectedProfile(loop.currentConfig())
+	ctx := context.Background()
+	switch reason {
+	case "withdrawal":
+		loop.handleResponse(ctx, agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{}})
+	case "replacement":
+		replacement := profile
+		replacement.ID = "replacement-profile"
+		loop.handleResponse(ctx, agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{replacement}})
+	case "deactivation":
+		// Skip waiting on the same in-flight request a second time for
+		// deactivation; its Stop is still performed.
+		deactivateCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		loop.handleResponse(deactivateCtx, agent.HeartbeatResponse{Deactivated: true})
+	}
+	loop.handleResponse(ctx, agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{profile}})
+}
+
+func assertFreshStrataReconcile(t *testing.T, loop *serviceLoop, outgoing agent.RuntimeManager) {
+	t.Helper()
+	loop.handleResponse(context.Background(), agent.HeartbeatResponse{})
+	synctest.Wait()
+	if manager := loop.currentManager(); manager == outgoing || manager == nil || manager.Runtime() != "strata" {
+		t.Error("fresh heartbeat did not reconcile the reinstated Strata assignment")
+	}
+}
+
+func TestREQRUN027UnchangedHeartbeatPreservesDashboardStrataStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		loop, outgoing, handler := strataDashboardFixture(t)
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:17777/api/runtime/stop", nil)
+		req.Header.Set("x-inference-mesh-dashboard-token", "test-dashboard-token")
+		out := httptest.NewRecorder()
+		handler.ServeHTTP(out, req)
+		if out.Code != http.StatusOK || outgoing.State() != "stopped" {
+			t.Fatalf("dashboard Stop failed: HTTP %d, state = %q", out.Code, outgoing.State())
+		}
+		profile, _ := agent.SelectedProfile(loop.currentConfig())
+		loop.handleResponse(context.Background(), agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{profile}})
+		synctest.Wait()
+		if loop.currentManager() != outgoing || outgoing.State() != "stopped" {
+			t.Error("unchanged heartbeat resurrected Strata after dashboard Stop")
+		}
+	})
+}
+
 func strataDashboardFixture(t *testing.T) (*serviceLoop, *agent.StrataManager, http.Handler) {
 	t.Helper()
 	// Missing Strata settings fail provisioning before hardware or network I/O,
@@ -404,7 +590,7 @@ func TestREQRUN027StrataRestartDoesNotLaunchAfterDeactivation(t *testing.T) {
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		loop.finishStrataRestart(ctx, cfg, profile, manager, func(context.Context, agent.Config, agent.ModelProfile, *agent.MeshBootstrap) (agent.RuntimeManager, string, error) {
+		loop.finishStrataRestart(ctx, cfg, profile, manager, 0, func(context.Context, agent.Config, agent.ModelProfile, *agent.MeshBootstrap) (agent.RuntimeManager, string, error) {
 			launched.Store(true)
 			return manager, "", nil
 		})
@@ -464,7 +650,7 @@ func TestREQRUN027DashboardStartLeavesOutgoingStrataStoppedDuringSameProfileRelo
 		go func() {
 			defer close(finished)
 			defer finishRestart(&loop.restartMu, &loop.restartPending)
-			loop.finishStrataRestart(ctx, cfg, profile, outgoing, func(context.Context, agent.Config, agent.ModelProfile, *agent.MeshBootstrap) (agent.RuntimeManager, string, error) {
+			loop.finishStrataRestart(ctx, cfg, profile, outgoing, 0, func(context.Context, agent.Config, agent.ModelProfile, *agent.MeshBootstrap) (agent.RuntimeManager, string, error) {
 				close(stopped)
 				<-resume
 				return replacement, "", nil

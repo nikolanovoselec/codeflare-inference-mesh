@@ -421,8 +421,9 @@ export interface Store {
   seedDefaultProfiles(profiles: readonly ModelProfile[]): Promise<void>
   getProfileByPublicModel(publicModel: string): Promise<ModelProfile | undefined>
   listProfiles(): Promise<readonly ModelProfile[]>
-  setProfile(profile: ModelProfile): Promise<void>
-  /** Guard a Strata write against the exact store snapshot (null = insert) and current catalog claims. */
+  /** Upsert unless blocked by a current Strata row or a Strata claim. */
+  setProfile(profile: ModelProfile): Promise<boolean>
+  /** Check the exact store snapshot (null = insert) and any Strata claims before saving. */
   setProfileIfCurrent(profile: ModelProfile, expected: ModelProfile | null): Promise<boolean>
   /** Patch rollout, returning displaced profile IDs or undefined if the target is missing. */
   setActiveProfile(profileId: string, rolloutPercent: number): Promise<readonly string[] | undefined>

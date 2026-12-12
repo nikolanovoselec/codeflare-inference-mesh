@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { describe, expect, it } from 'vitest'
-import { buildCustomProfile, DEFAULT_MODEL_PROFILES, nodeMeshId, profileMeshId } from './profiles'
+import { buildCustomProfile, buildDuplicateProfile, DEFAULT_MODEL_PROFILES, nodeMeshId, profileMeshId } from './profiles'
 import { bearer, mintKey, routerFixture } from './router-test-support'
 import { StoreScheduler } from './scheduler'
 import { D1Store, singleActiveActivation } from './store'
@@ -262,6 +262,129 @@ describe('D1 store behavioral contracts', () => {
     expect(await store.getProfileById(profile.id)).toBeUndefined()
   })
 
+  describe.each(['API', 'console'] as const)('D1 profile claims through the %s', (surface) => {
+    async function setup() {
+      const db = new FakeD1Database()
+      const store = new D1Store(db as unknown as D1Database, () => 1)
+      const { router } = routerFixture({ store, strataHubFetcher: async () => Response.json({ sha: 'a'.repeat(40) }) })
+      const { token } = await mintKey(router)
+      const post = (api: string, admin: string, body: unknown) => router(new Request(`https://router.test${surface === 'API' ? api : admin}`, {
+        method: 'POST', headers: { ...bearer(surface === 'API' ? token : 'admin-secret'), 'content-type': 'application/json' }, body: JSON.stringify(body)
+      }))
+      const add = (body: Record<string, unknown>) => post('/api/v1/models', '/admin/profiles/add', body)
+      const config = (id: string, body: Record<string, unknown>) => post(`/api/v1/models/${id}`, '/admin/profiles/config', { profileId: id, ...body })
+      const duplicate = (id: string) => post(`/api/v1/models/${id}/duplicate`, '/admin/profiles/duplicate', { profileId: id })
+      return { db, store, add, config, duplicate }
+    }
+
+    it.each([
+      ['add', 'port'], ['add', 'callable name'], ['add', 'ID'],
+      ['duplicate', 'port'], ['duplicate', 'callable name'], ['duplicate', 'ID'],
+      ['config', 'port'], ['config', 'callable name'], ['config', 'ID']
+    ] as const)('REQ-RUN-026: delayed legacy %s loses when Strata commits the %s first', async (action, claim) => {
+      const { db, store, add, config, duplicate } = await setup()
+      const modelRef = 'org/legacy-GGUF:IQ4_XS'
+      const initial = await store.listProfiles()
+      const legacy = buildCustomProfile({ modelRef, runtime: 'llamacpp', split: false, existing: initial })
+      if (action !== 'add') expect((await add({ modelRef, runtime: 'llamacpp' })).status).toBe(201)
+      const candidate = action === 'duplicate' ? buildDuplicateProfile(legacy, await store.listProfiles()) : legacy
+      const port = action === 'config' ? 4850 : candidate.llamacpp!.bindPort
+      const callName = action === 'config' ? 'racing-name' : candidate.publicAliases[1]!
+      const configBody = claim === 'port' ? { llamacpp: { bindPort: port } } : claim === 'callable name' ? { callName } : { name: 'Stale legacy edit' }
+      const boundary = db.pauseNextProfileWrite()
+      const pending = action === 'add' ? add({ modelRef, runtime: 'llamacpp' }) : action === 'duplicate' ? duplicate(legacy.id) : config(legacy.id, configBody)
+      await boundary.pending
+      try {
+        let winnerId = candidate.id
+        if (claim === 'ID') {
+          if (action === 'add') expect((await add({ modelRef, runtime: 'llamacpp' })).status).toBe(201)
+          if (action === 'duplicate') expect((await duplicate(legacy.id)).status).toBe(201)
+          expect((await config(candidate.id, { runtime: 'strata', name: 'Committed Strata', modelRef: 'org/committed-GGUF:IQ4_XS' })).status).toBe(200)
+        } else {
+          const ref = claim === 'callable name' && action === 'add' ? modelRef : 'org/committed-GGUF:IQ4_XS'
+          const created = await add({ modelRef: ref, runtime: 'strata', strata: { bindPort: claim === 'port' ? port : 4900 } })
+          expect(created.status).toBe(201)
+          const { model } = await created.json() as { model: { id: string } }
+          winnerId = model.id
+          if (claim === 'callable name' && action !== 'add') expect((await config(winnerId, { callName })).status).toBe(200)
+        }
+        const committed = await store.listProfiles()
+        const audit = await store.listAudit(30)
+        expect(committed.find(({ id }) => id === winnerId)).toMatchObject({ runtime: 'strata', strata: { resolvedRevision: 'a'.repeat(40) } })
+        boundary.release()
+        const refused = await pending
+        expect(refused.status).toBe(409)
+        expect(await refused.json()).toMatchObject(claim === 'ID' && action !== 'config'
+          ? { error: 'duplicate_profile', profileId: candidate.id } : { error: 'profile_changed' })
+        expect(await store.listProfiles()).toEqual(committed)
+        expect(await store.listAudit(30)).toEqual(audit)
+      } finally {
+        boundary.release()
+      }
+    })
+
+    it.each(['llamacpp', 'vllm'] as const)('REQ-RUN-026: outgoing Strata conversion to %s rejects an identical replacement incarnation', async (runtime) => {
+      const { db, store, add, config } = await setup()
+      const body = { runtime: 'strata', modelRef: 'org/original-GGUF:IQ4_XS' }
+      const added = await add(body)
+      expect(added.status).toBe(201)
+      const { model: { id } } = await added.json() as { model: { id: string } }
+      const original = await store.getProfileById(id)
+      const boundary = db.pauseNextProfileWrite()
+      const pending = config(id, { runtime, modelRef: 'org/destination' })
+      await boundary.pending
+      try {
+        await store.deleteProfile(id)
+        expect((await add(body)).status).toBe(201)
+        expect(await store.getProfileById(id)).toEqual(original)
+      } finally {
+        boundary.release()
+      }
+      const refused = await pending
+      expect(refused.status).toBe(409)
+      expect(await refused.json()).toMatchObject({ error: 'profile_changed' })
+      expect(await store.getProfileById(id)).toEqual(original)
+      expect((await store.listAudit(30)).filter(({ type }) => type === 'profile_configured')).toEqual([])
+    })
+
+    it.each(['port', 'callable name'] as const)('REQ-RUN-026: outgoing Strata conversion checks the destination %s against a committed legacy claim', async (claim) => {
+      const { db, store, add, config } = await setup()
+      const added = await add({ runtime: 'strata', modelRef: 'org/original-GGUF:IQ4_XS' })
+      expect(added.status).toBe(201)
+      const { model: { id } } = await added.json() as { model: { id: string } }
+      const original = await store.getProfileById(id)
+      const boundary = db.pauseNextProfileWrite()
+      const pending = config(id, { runtime: 'vllm', modelRef: 'org/destination', vllm: { bindPort: 4800 }, callName: 'destination-name' })
+      await boundary.pending
+      try {
+        const legacy = await add({ runtime: 'vllm', modelRef: 'org/legacy' })
+        expect(legacy.status).toBe(201)
+        const { model } = await legacy.json() as { model: { id: string } }
+        expect((await config(model.id, claim === 'port' ? { vllm: { bindPort: 4800 } } : { callName: 'destination-name' })).status).toBe(200)
+      } finally {
+        boundary.release()
+      }
+      const refused = await pending
+      expect(refused.status).toBe(409)
+      expect(await refused.json()).toMatchObject({ error: 'profile_changed' })
+      expect(await store.getProfileById(id)).toEqual(original)
+      expect((await store.listAudit(30)).filter(({ type, target }) => type === 'profile_configured' && target === id)).toEqual([])
+    })
+  })
+
+  it('REQ-RUN-026: D1 preserves shared mesh aliases and legacy-only port reuse', async () => {
+    const db = new FakeD1Database()
+    const store = new D1Store(db as unknown as D1Database, () => 1)
+    const first = DEFAULT_MODEL_PROFILES[0]!
+    const second = { ...first, id: 'legacy-sibling', publicAliases: ['codeflare-mesh', 'sibling'] }
+    const modelRef = 'org/shared-mesh-GGUF:IQ4_XS'
+    const strata = buildCustomProfile({ modelRef, runtime: 'strata', split: false, existing: [], strata: { modelRef, bindPort: 4800 } })
+    await store.setProfile(first)
+    expect(await store.setProfileIfCurrent(strata, null)).toBe(true)
+    await store.setProfile(second)
+    expect(await store.listProfiles()).toEqual([strata, second, first])
+  })
+
   it.each(['api-enable', 'api-disable', 'admin-activate', 'admin-rollout', 'legacy-enable', 'legacy-rollout'] as const)('REQ-RUN-026: D1 %s preserves a newer Strata pin and settings', async (action) => {
     const db = new FakeD1Database()
     const store = new D1Store(db as unknown as D1Database, () => 1)
@@ -339,6 +462,24 @@ describe('D1 store behavioral contracts', () => {
     expect(second.status).toBe(200)
     expect((await pending).status).toBe(200)
     expect((await store.listProfiles()).filter((profile) => profile.active).map((profile) => profile.id)).toEqual(['disjoint', 'target-a'])
+  })
+
+  it('REQ-RUN-016: D1 activation displaces cross-mesh alias overlaps and same-mesh actives but preserves disjoint actives', async () => {
+    const db = new FakeD1Database()
+    const store = new D1Store(db as unknown as D1Database, () => 1)
+    const base = DEFAULT_MODEL_PROFILES[0]!
+    const target = { ...base, id: 'target', active: false, rolloutPercent: 0, publicAliases: ['codeflare-mesh', 'shared'] }
+    await store.setProfile(target)
+    await store.setProfile({ ...base, id: 'same-mesh', publicAliases: ['same'] })
+    await store.setProfile({ ...base, id: 'overlapping', meshId: 'operations', publicAliases: ['codeflare-mesh-operations', 'shared'] })
+    const disjoint = { ...base, id: 'disjoint', meshId: 'development', publicAliases: ['codeflare-mesh-development', 'other'] }
+    await store.setProfile(disjoint)
+    expect(await store.setActiveProfile(target.id, 100)).toEqual(['overlapping', 'same-mesh'])
+    expect(await store.getProfileByPublicModel('shared')).toMatchObject({ id: target.id, active: true, rolloutPercent: 100 })
+    for (const id of ['same-mesh', 'overlapping']) {
+      expect(await store.getProfileById(id)).toMatchObject({ active: false, rolloutPercent: 0, version: base.version + 1 })
+    }
+    expect(await store.getProfileById(disjoint.id)).toEqual(disjoint)
   })
 
   it('REQ-SEC-002 listNodes excludes revoked tombstone rows that getNode can still reach', async () => {
