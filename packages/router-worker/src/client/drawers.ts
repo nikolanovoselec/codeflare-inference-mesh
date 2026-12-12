@@ -133,7 +133,7 @@ export const CLIENT_DRAWERS = `\
     else if (metrics.splitEnabled || metrics.stageCount) bodyEl.appendChild(drawerField('stages', 'Stages', reportedText(metrics.stageCount), metrics.stageCount == null ? '' : String(metrics.stageCount)));
     const apiState = readinessText(metrics.apiReady);
     if (isStrata) {
-      const withdrawn = ['unloaded', 'restarting', 'failed'].includes(metrics.strataRecovery);
+      const withdrawn = metrics.runtimeState === 'failed' || ['unloaded', 'restarting', 'failed'].includes(metrics.strataRecovery);
       bodyEl.appendChild(drawerField('reachability', 'Inference readiness', metrics.apiReady === false || (metrics.apiReady == null && withdrawn) ? 'not ready' : apiState));
     } else if (isDirectRuntime && typeof metrics.consoleReady !== 'boolean') {
       bodyEl.appendChild(drawerField('reachability', 'Runtime API', apiState, 'api:' + apiState));
@@ -151,7 +151,7 @@ export const CLIENT_DRAWERS = `\
     if (isStrata) {
       const recoveryLabel = {
         unloaded: 'Last observation: Control responded with no loaded engine',
-        restarting: 'Restarting after the engine unloaded',
+        restarting: 'Last observation: restart in progress after engine unload',
         recovered: 'Last recovery: engine returned to service',
         failed: 'Recovery failed; inspect the runtime error or reload the model'
       }[metrics.strataRecovery];

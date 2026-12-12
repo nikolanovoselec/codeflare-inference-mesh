@@ -872,7 +872,7 @@ func TestREQRUN027StrataManagerClearsTargetOnExitAndCanRestart(t *testing.T) {
 }
 
 func TestREQRUN028StrataRecoversUnloadedEngineWithoutInference(t *testing.T) {
-	for _, nextFailure := range []string{"unload", "exit"} {
+	for _, nextFailure := range []string{"unload", "exit", "exit-before-ready"} {
 		t.Run(nextFailure, func(t *testing.T) { testStrataRecovery(t, nextFailure) })
 	}
 }
@@ -902,17 +902,21 @@ func testStrataRecovery(t *testing.T, nextFailure string) {
 	if manager.APIReady() || manager.TargetURL() != "" {
 		t.Fatal("replacement routed before fresh evidence")
 	}
-	live.Store(&healthy)
-	publishStrataReadyFixture(t, replacement, port, model)
-	awaitStrata(t, ctx, "replacement not ready", manager.APIReady)
-	if got := manager.(*StrataManager).Metrics().StrataRecovery; got != "recovered" {
-		t.Errorf("recovery report = %q, want recovered", got)
-	}
-	// Either failure before stable serving exhausts this incident's retry.
-	if nextFailure == "exit" {
-		replacement.proc.exitNow(errors.New("replacement Control exited"))
+	if nextFailure == "exit-before-ready" {
+		replacement.proc.exitNow(errors.New("replacement Control exited before readiness"))
 	} else {
-		live.Store(&failed)
+		live.Store(&healthy)
+		publishStrataReadyFixture(t, replacement, port, model)
+		awaitStrata(t, ctx, "replacement not ready", manager.APIReady)
+		if got := manager.(*StrataManager).Metrics().StrataRecovery; got != "recovered" {
+			t.Errorf("recovery report = %q, want recovered", got)
+		}
+		// Either failure before stable serving exhausts this incident's retry.
+		if nextFailure == "exit" {
+			replacement.proc.exitNow(errors.New("replacement Control exited"))
+		} else {
+			live.Store(&failed)
+		}
 	}
 	awaitStrata(t, ctx, "failed recovery does not settle out of rotation", func() bool {
 		return manager.State() == "failed" && !manager.APIReady() && manager.TargetURL() == ""

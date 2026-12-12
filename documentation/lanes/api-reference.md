@@ -592,7 +592,7 @@ GET /api/v1/nodes?status={status}&q={search}&limit={n}&cursor={id}
 
 `NodeProjection.runtimeInstall` reports the node runtime binary state for automation and UI parity: `{ "runtime": "meshllm" | "llamacpp" | "vllm" | "strata", "desiredVersion"?: string, "installedVersion": string | null, "state": "pending" | "installing" | "installed" | "failed", "error": string | null }`. For Strata, `desiredVersion` and `installedVersion` are bundle tags; the installed tag is unknown until reported by the agent. `metrics` keeps the separately observed Control and engine versions.
 
-When reported, `metrics.strataRecovery` distinguishes `unloaded` (Control reported no loaded engine at the last observation), `restarting`, `recovered` (last recovery succeeded), and `failed`. These are last-reported observations, not live health checks or evidence of a CUDA or OOM cause. The drawer shows unloaded, restarting, or failed recovery as not ready even if the heartbeat omitted a false `apiReady` bit. ([REQ-OBS-015](../../sdd/spec/observability.md#req-obs-015-strata-recovery-diagnostics))
+When reported, `metrics.strataRecovery` distinguishes `unloaded` (Control reported no loaded engine at the last observation), `restarting`, `recovered` (last recovery succeeded), and `failed`. These are last-reported observations, not live health checks or evidence of a CUDA or OOM cause. ([REQ-OBS-015](../../sdd/spec/observability.md#req-obs-015-strata-recovery-diagnostics))
 
 `NodeProjection.meshId` is the machine group the node serves; a newly claimed node joins the default mesh, and reassignment goes through `POST /api/v1/nodes/{id}/reconfigure`. ([REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership))
 

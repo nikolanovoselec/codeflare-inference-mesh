@@ -482,14 +482,15 @@ describe('nodes table and node drawer contracts', () => {
   })
 
   it.each([
-    ['unloaded', undefined, 'Last observation: Control responded with no loaded engine'],
-    ['restarting', undefined, 'Restarting after the engine unloaded'],
-    ['recovered', true, 'Last recovery: engine returned to service'],
-    ['failed', undefined, 'Recovery failed; inspect the runtime error or reload the model']
-  ] as const)('REQ-OBS-015 distinguishes Strata recovery from inference readiness (%s)', async (strataRecovery, apiReady, label) => {
+    ['unloaded', undefined, 'starting', 'online', 'Last observation: Control responded with no loaded engine'],
+    ['restarting', undefined, 'starting', 'offline', 'Last observation: restart in progress after engine unload'],
+    ['recovered', true, 'ready', 'online', 'Last recovery: engine returned to service'],
+    ['recovered', undefined, 'failed', 'online', 'Last recovery: engine returned to service'],
+    ['failed', undefined, 'failed', 'online', 'Recovery failed; inspect the runtime error or reload the model']
+  ] as const)('REQ-OBS-015 distinguishes Strata recovery from inference readiness (%s)', async (strataRecovery, apiReady, runtimeState, status, label) => {
     const nodes = [{
-      id: 'strata-node', status: 'online', runtime: 'strata',
-      metrics: { runtimeKind: 'strata', runtimeState: apiReady ? 'ready' : 'starting', activeRequests: 0, apiReady, strataRecovery }
+      id: 'strata-node', status, runtime: 'strata',
+      metrics: { runtimeKind: 'strata', runtimeState, activeRequests: 0, apiReady, strataRecovery }
     }]
     const harness = await dashboardHarness({ status: statusFixture({ nodes }) })
     await harness.clickAction('node-detail', { nodeId: 'strata-node' })
