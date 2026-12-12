@@ -192,13 +192,17 @@ describe('settings, API keys and version control contracts', () => {
     ])
   })
 
-  it.each([0, -60_000, 60_000])('REQ-ADM-033 omits an expired Strata choice across repeated applies (browser offset %i ms)', async (offset) => {
+  it.each([
+    { offset: 0, rollback: 0 }, { offset: -60_000, rollback: 0 },
+    { offset: 60_000, rollback: 0 }, { offset: 0, rollback: 500 }
+  ])('REQ-ADM-033 omits an expired Strata choice across repeated applies (offset $offset ms, rollback $rollback ms)', async ({ offset, rollback }) => {
     const baseline = 'v0.2.29'
     const alternate = 'v0.2.28'
     const fetchedAt = Date.UTC(2026, 11, 6)
     const expiresAt = fetchedAt + 10 * 60 * 1000
     let workerTime = expiresAt - 1_000
     const clock = vi.spyOn(Date, 'now').mockReturnValue(workerTime + offset)
+    const monotonic = vi.spyOn(performance, 'now').mockReturnValue(0)
     let savedStrata = baseline
     const harness = await dashboardHarness({ respond: (path, init) => {
       if (path !== '/admin/runtime-versions') return undefined
@@ -222,17 +226,27 @@ describe('settings, API keys and version control contracts', () => {
     await apply()
     expect(savedStrata).toBe(alternate)
 
-    workerTime = expiresAt
-    clock.mockReturnValue(workerTime + offset)
+    await harness.click(harness.query('[data-nav="settings"]'))
     llama.value = 'b9900'
+    await harness.click(harness.query('[data-nav="overview"]'))
+    expect(harness.byId('settings').dataset.active).toBe('false')
+    workerTime = expiresAt
+    clock.mockReturnValue(workerTime + offset - rollback)
+    monotonic.mockReturnValue(1_000)
+    await harness.click(harness.query('[data-nav="settings"]'))
+    expect(harness.byId('settings').dataset.active).toBe('true')
+    const expectExpiredSelection = () => {
+      const selected = strata.children.find((option) => option.value === strata.value)
+      expect.soft(selected?.textContent).toContain(alternate)
+      expect.soft(selected?.disabled).toBe(true)
+    }
     await apply()
-    const selected = strata.children.find((option) => option.value === strata.value)
-    expect.soft(selected?.textContent).toContain(alternate)
-    expect.soft(selected?.disabled).toBe(true)
+    expectExpiredSelection()
     expect.soft(strata.children.find((option) => option.value === baseline)?.disabled).toBe(false)
     expect.soft(harness.byId('runtime-version-output').textContent).toContain('Runtime versions saved.')
     llama.value = 'b9912'
     await apply()
+    expectExpiredSelection()
     expect.soft(savedStrata).toBe(alternate)
     strata.value = baseline
     await apply()
@@ -240,6 +254,38 @@ describe('settings, API keys and version control contracts', () => {
     expect(writes.map((entry) => JSON.parse(String(entry.init?.body)))).toEqual([
       { llamacpp: 'b9912', strata: alternate }, { llamacpp: 'b9900' }, { llamacpp: 'b9912' }, { llamacpp: 'b9912', strata: baseline }
     ])
+  })
+
+  it('REQ-ADM-033 preserves a baseline chosen before leaving Settings across expiry', async () => {
+    const baseline = 'v0.2.29'
+    const alternate = 'v0.2.28'
+    const now = Date.UTC(2026, 11, 6)
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+    // The monotonic clock can pause during device sleep.
+    vi.spyOn(performance, 'now').mockReturnValue(0)
+    const harness = await dashboardHarness({ respond: (path, init) => {
+      if (path !== '/admin/runtime-versions') return undefined
+      if (init?.method === 'POST') return Response.json({ ok: true })
+      return Response.json({
+        llamacpp: { tags: ['b9912', 'b9900'], desired: 'b9912', stale: false },
+        strata: { tags: [baseline, alternate], desired: alternate, stale: false, freshForMs: 1_000 }
+      })
+    } })
+    const strata = harness.byId(ADMIN_UI_RUNTIME_VERSION.strataSelectId)
+    expect(strata.value).toBe(alternate)
+    await harness.click(harness.query('[data-nav="settings"]'))
+    strata.value = baseline
+    harness.byId(ADMIN_UI_RUNTIME_VERSION.llamacppSelectId).value = 'b9900'
+    await harness.click(harness.query('[data-nav="overview"]'))
+    expect(harness.byId('settings').dataset.active).toBe('false')
+    clock.mockReturnValue(now + 1_000)
+    await harness.click(harness.query('[data-nav="settings"]'))
+    expect(harness.byId('settings').dataset.active).toBe('true')
+    await harness.clickAction('runtime-versions-set', { out: 'runtime-version-output' })
+    expect(strata.value).toBe(baseline)
+    expect(strata.children.find((option) => option.value === alternate)?.disabled).toBe(true)
+    const write = harness.fetchCalls.find((entry) => entry.path === '/admin/runtime-versions' && entry.init?.method === 'POST')
+    expect(JSON.parse(String(write?.init?.body))).toEqual({ llamacpp: 'b9900', strata: baseline })
   })
 
   it('REQ-ADM-033 does not send an empty runtime update on repeated Apply', async () => {

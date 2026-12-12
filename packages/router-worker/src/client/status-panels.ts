@@ -298,13 +298,14 @@ export const CLIENT_STATUS_PANELS = `\
     slot.appendChild(select);
   }
   let updateExpiredStrataOptions = () => false;
-  function renderRuntimeVersions(view, requestedAt) {
+  function renderRuntimeVersions(view, requestedAt, monotonicStart) {
     const freshForMs = view && view.strata && view.strata.freshForMs;
-    // Use browser elapsed time, not browser time minus a Worker timestamp.
-    // Start at request dispatch to conservatively account for transit time.
+    // Measure from dispatch. The monotonic clock resists wall-clock rollback;
+    // wall time also accounts for sleep on platforms where that clock pauses.
     const strataExpired = () => {
-      const elapsed = Date.now() - requestedAt;
-      return !Number.isFinite(freshForMs) || elapsed < 0 || elapsed >= freshForMs;
+      const wallElapsed = Date.now() - requestedAt;
+      return !Number.isFinite(freshForMs) || wallElapsed < 0
+        || Math.max(wallElapsed, performance.now() - monotonicStart) >= freshForMs;
     };
     const populate = (kind, selectId) => {
       const select = byId(selectId);
@@ -482,8 +483,9 @@ export const CLIENT_STATUS_PANELS = `\
   }
   async function loadRuntimeVersions() {
     const requestedAt = Date.now();
+    const monotonicStart = performance.now();
     const view = await request('/admin/runtime-versions', { headers: headers(false) });
-    renderRuntimeVersions(view, requestedAt);
+    renderRuntimeVersions(view, requestedAt, monotonicStart);
     const meshCount = view && view.meshllm && view.meshllm.tags ? view.meshllm.tags.length : 0;
     const llamaCount = view && view.llamacpp && view.llamacpp.tags ? view.llamacpp.tags.length : 0;
     const vllmCount = view && view.vllm && view.vllm.tags ? view.vllm.tags.length : 0;
