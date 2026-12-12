@@ -1029,7 +1029,7 @@ GET /admin/runtime-versions
 
 #### Runtime version list
 
-The response contains `meshllm`, `llamacpp`, `vllm`, and `strata`. Each entry has `tags: string[]`, `desired: string`, `stale: boolean`, optional `fetchedAt: number`, and optional `error: string`. Stale Strata alternatives are for display only. The embedded `v0.2.29` baseline remains selectable.
+The response contains `meshllm`, `llamacpp`, `vllm`, and `strata`. Each entry has `tags: string[]`, `desired: string`, `stale: boolean`, optional `fetchedAt: number`, and optional `error: string`. Stale Strata alternatives are for display only. The embedded `v0.2.29` baseline remains selectable. The `strata` entry also includes `freshForMs: number`, the remaining freshness at response generation, or zero when stale.
 
 `meshllm` also includes `source` (`official` or `fork`), `officialRepository`, and `forkRepository` when a fork is configured. vLLM tags come from `vllm-project/vllm` (for example `v0.27.1`).
 

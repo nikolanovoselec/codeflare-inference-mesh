@@ -87,6 +87,29 @@ describe('Strata release bundle parity', () => {
     return { list, write, store, fetchedAt }
   }
 
+  it('REQ-ADM-033 reports remaining Strata list freshness on the Worker clock', async () => {
+    const fetchedAt = Date.UTC(2026, 11, 6)
+    const expiresAt = fetchedAt + 10 * 60 * 1000
+    let now = fetchedAt
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const healthy = strataReleaseFetcher()
+    const { router } = routerFixture({ now: () => now, releasesFetcher: async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input)
+      if (now >= expiresAt && url.pathname === `/repos/${publisher}/releases`) return new Response(null, { status: 503 })
+      return healthy(input, init)
+    } })
+    const list = async () => {
+      const response = await router(new Request('https://router.test/admin/runtime-versions', { headers: bearer('admin-secret') }))
+      expect(response.status).toBe(200)
+      return await response.json()
+    }
+    expect.soft(await list()).toMatchObject({ strata: { stale: false, freshForMs: 600_000 } })
+    now = expiresAt - 1_000
+    expect.soft(await list()).toMatchObject({ strata: { stale: false, freshForMs: 1_000 } })
+    now = expiresAt
+    expect(await list()).toMatchObject({ strata: { stale: true, freshForMs: 0 } })
+  })
+
   it.each(versionRoutes)('REQ-ADM-033 REQ-API-010 lists only compatible published bundle tags and selects the signed alternative at $path', async ({ path, method }) => {
     const { router } = routerFixture({ releasesFetcher: strataReleaseFetcher() })
     const token = method === 'POST' ? 'admin-secret' : (await mintKey(router)).token

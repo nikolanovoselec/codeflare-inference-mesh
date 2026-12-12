@@ -413,8 +413,8 @@ export const CLIENT_ACTIONS = `\
       const strataExpired = updateExpiredStrataOptions(strata);
       if (!strataExpired && strata && strata.value) versionsBody.strata = strata.value;
       const strataNotice = 'Strata release list expired; the Strata version was not changed.';
-      if (strataExpired && !Object.keys(versionsBody).length) {
-        setOutput(out, strataNotice);
+      if (!Object.keys(versionsBody).length) {
+        setOutput(out, 'No runtime versions changed.' + (strataExpired ? ' ' + strataNotice : ''));
         return;
       }
       await request('/admin/runtime-versions', { method: 'POST', headers: headers(true), body: JSON.stringify(versionsBody) });

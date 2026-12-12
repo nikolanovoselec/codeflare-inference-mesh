@@ -298,9 +298,14 @@ export const CLIENT_STATUS_PANELS = `\
     slot.appendChild(select);
   }
   let updateExpiredStrataOptions = () => false;
-  function renderRuntimeVersions(view) {
-    const strataFetchTime = view && view.strata && view.strata.fetchedAt;
-    const strataExpired = () => Number.isFinite(strataFetchTime) && Date.now() - strataFetchTime >= config.runtimeVersion.cacheTtlMs;
+  function renderRuntimeVersions(view, requestedAt) {
+    const freshForMs = view && view.strata && view.strata.freshForMs;
+    // Use browser elapsed time, not browser time minus a Worker timestamp.
+    // Start at request dispatch to conservatively account for transit time.
+    const strataExpired = () => {
+      const elapsed = Date.now() - requestedAt;
+      return !Number.isFinite(freshForMs) || elapsed < 0 || elapsed >= freshForMs;
+    };
     const populate = (kind, selectId) => {
       const select = byId(selectId);
       if (!select) return false;
@@ -335,14 +340,22 @@ export const CLIENT_STATUS_PANELS = `\
       select.value = unavailable ? '' : (info.desired || firstAvailable || '');
       return true;
     };
-    // Apply may follow a long-idle or suspended tab. Re-render only Strata,
-    // keeping pending legacy edits and any explicit choice of the baseline.
+    // Apply may follow a suspended tab. Disable alternatives in place so the
+    // visible selection never jumps back to the version from the last read.
     updateExpiredStrataOptions = (select) => {
       if (!select || select.getAttribute(config.runtimeVersion.staleAttribute) === 'true' || !strataExpired()) return false;
       const choice = select.value;
-      populate('strata', config.runtimeVersion.strataSelectId);
-      if (choice === config.runtimeVersion.strataBaseline) select.value = choice;
-      return Boolean(choice && choice !== config.runtimeVersion.strataBaseline);
+      const expiredChoice = Boolean(choice && choice !== config.runtimeVersion.strataBaseline);
+      for (const option of select.children) {
+        const tag = option.value;
+        if (!tag || tag === config.runtimeVersion.strataBaseline) continue;
+        option.disabled = true;
+        option.textContent = tag + ' (stale)';
+        if (tag === choice) option.value = '';
+      }
+      if (expiredChoice) select.value = '';
+      select.setAttribute(config.runtimeVersion.staleAttribute, 'true');
+      return expiredChoice;
     };
     // The mesh-llm source selector: two options (official upstream, configured fork)
     // when a fork is available, hidden entirely when none is configured.
@@ -468,8 +481,9 @@ export const CLIENT_STATUS_PANELS = `\
     setOutput('runtime-version-output', 'MeshLLM binary source set to ' + source + '.');
   }
   async function loadRuntimeVersions() {
+    const requestedAt = Date.now();
     const view = await request('/admin/runtime-versions', { headers: headers(false) });
-    renderRuntimeVersions(view);
+    renderRuntimeVersions(view, requestedAt);
     const meshCount = view && view.meshllm && view.meshllm.tags ? view.meshllm.tags.length : 0;
     const llamaCount = view && view.llamacpp && view.llamacpp.tags ? view.llamacpp.tags.length : 0;
     const vllmCount = view && view.vllm && view.vllm.tags ? view.vllm.tags.length : 0;

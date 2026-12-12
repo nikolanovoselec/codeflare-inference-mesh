@@ -3,7 +3,7 @@ import { DEFAULT_STRATA_VERSION, STRATA_RELEASE_REPOSITORY, fetchStrataReleaseTa
 import type { Store } from './types'
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' }
-export const RUNTIME_CACHE_TTL_MS = 10 * 60 * 1000
+const RUNTIME_CACHE_TTL_MS = 10 * 60 * 1000
 const GITHUB_USER_AGENT = 'codeflare-inference-mesh-router'
 
 export const DEFAULT_MESHLLM_VERSION = 'v0.72.2'
@@ -138,7 +138,9 @@ export async function handleRuntimeVersionsList(request: Request, store: Store, 
     runtimeList('strata', desired.strata, store, fetcher),
     meshllmReleaseSource(env, store)
   ])
-  return json({ meshllm: { ...meshllm, ...source }, llamacpp, vllm, strata }, 200)
+  const freshForMs = strata.stale || strata.fetchedAt === undefined
+    ? 0 : Math.max(0, RUNTIME_CACHE_TTL_MS - (Date.now() - strata.fetchedAt))
+  return json({ meshllm: { ...meshllm, ...source }, llamacpp, vllm, strata: { ...strata, stale: freshForMs === 0, freshForMs } }, 200)
 }
 
 export async function handleRuntimeVersionsSelect(request: Request, store: Store, fetcher: typeof fetch = globalThis.fetch, actor = 'admin', env: MeshllmSourceEnv = {}): Promise<Response> {
