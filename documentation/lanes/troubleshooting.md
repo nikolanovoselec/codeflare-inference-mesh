@@ -25,7 +25,7 @@
 - [AI Gateway sync fails with an actionable message](#ai-gateway-sync-fails-with-an-actionable-message)
 - [Clients get "Model execution failed" from the dynamic route while the playground works](#clients-get-model-execution-failed-from-the-dynamic-route-while-the-playground-works)
 - [Requests return 429 rate_limited](#requests-return-429-rate_limited)
-- [Update staging checksum mismatch](#update-staging-checksum-mismatch)
+- [Agent update checksum mismatch](#agent-update-checksum-mismatch)
 - [Source anchors and specification backlinks](#source-anchors-and-specification-backlinks)
 
 ## AI Gateway returns authentication errors
@@ -233,13 +233,13 @@ srv  llama_server: exiting due to model loading error
 
 **Fix:** Wait the `Retry-After` interval and retry. If legitimate traffic is being limited, raise the affected bucket's `limit` in `wrangler.toml` (values are per Cloudflare location per 60s) and redeploy. Confirm production inference flows through the AI Gateway so it uses the high provider-token bucket rather than the low anonymous one. <!-- @impl: packages/router-worker/src/rate-limit.ts::isRateLimited -->
 
-## Update staging checksum mismatch
+## Agent update checksum mismatch
 
-**Symptom:** Update staging refuses an agent archive.
+**Symptom:** An agent self-update is rejected before it is applied.
 
-**Cause:** The downloaded archive hash does not match the expected SHA-256.
+**Cause:** Either the downloaded archive fails its `checksums.txt` check before extraction, or the binary bytes written to staging do not match the digest computed from the extracted binary.
 
-**Fix:** Re-download the artifact and `checksums.txt` from the same release tag, then stage the update again. ([REQ-NODE-005](../../sdd/spec/node-agent.md))
+**Fix:** Check the agent log to identify which step failed. For an archive mismatch, verify the platform archive against `checksums.txt` from the same release tag. The agent leaves the running version in place on either failure. ([REQ-NODE-005](../../sdd/spec/node-agent.md#req-node-005-agent-update-staging))
 
 ## Source anchors and specification backlinks
 
