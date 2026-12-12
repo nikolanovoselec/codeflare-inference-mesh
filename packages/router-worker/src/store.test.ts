@@ -2,8 +2,8 @@ import { readFileSync } from 'node:fs'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { describe, expect, it } from 'vitest'
 import { createTokenRecord, hashToken } from './auth'
-import { encryptJson, importMeshStateKey } from './mesh-crypto'
-import type { MeshStateRecord } from './mesh-state'
+import { decryptJson, encryptJson, importMeshStateKey, type EncryptedEnvelope } from './mesh-crypto'
+import { electSeedIfAbsent, removeNodeMeshTokens, type MeshStateRecord } from './mesh-state'
 import { buildCustomProfile, buildDuplicateProfile, DEFAULT_MODEL_PROFILES, nodeMeshId, profileMeshId } from './profiles'
 import { bearer, heartbeatBody, MESH_STATE_KEY_B64, mintKey, routerFixture } from './router-test-support'
 import { StoreScheduler } from './scheduler'
@@ -11,16 +11,14 @@ import { D1Store, singleActiveActivation } from './store'
 import { MemoryStore, nodeFixture } from './test-helpers'
 import type { AuditEvent, ModelProfile, TokenRecord } from './types'
 
-type Row = Record<string, unknown>
-
 class FakeD1Database {
   configSelects = 0
-  readonly tokens = new Map<string, Row>()
   readonly sql = new DatabaseSync(':memory:')
-  audit: readonly Row[] = []
   beforeProfileWrite?: () => Promise<void>
   beforeNodeWrite?: () => Promise<void>
   beforeMeshWrite?: () => Promise<void>
+  afterFleetRead?: () => Promise<void> | undefined
+  afterTokenRead?: () => Promise<void> | undefined
   afterConfigRead?: (key: string) => Promise<void> | undefined
 
   pauseConfigRead(key: string, occurrence: number) {
@@ -62,6 +60,19 @@ class FakeD1Database {
     return { pending, release }
   }
 
+  async batch<T = unknown>(statements: FakeD1Statement[]): Promise<D1Result<T>[]> {
+    for (const statement of statements) await statement.beforeBatch()
+    this.sql.exec('BEGIN')
+    try {
+      const results = statements.map((statement) => statement.execute<T>())
+      this.sql.exec('COMMIT')
+      return results
+    } catch (error) {
+      this.sql.exec('ROLLBACK')
+      throw error
+    }
+  }
+
   prepare(query: string): FakeD1Statement {
     return new FakeD1Statement(this, query)
   }
@@ -83,27 +94,11 @@ class FakeD1Statement {
     const values = this.values
 
     if (/^INSERT(?: OR REPLACE)? INTO router_config\b/.test(q)) {
-      if (text(values[0]).startsWith('mesh_state:')) await this.waitForWrite('beforeMeshWrite')
+      if (String(values[0]).startsWith('mesh_state:')) await this.waitForWrite('beforeMeshWrite')
       return ok(Number(this.db.sql.prepare(q).run(...values as SQLInputValue[]).changes))
     }
-    if (q.startsWith('INSERT OR REPLACE INTO tokens')) {
-      const row = {
-        kind: text(values[0]),
-        id: text(values[1]),
-        verifier: text(values[2]),
-        active: number(values[3]),
-        node_id: nullableText(values[4]),
-        created_at: number(values[5]),
-        expires_at: nullableNumber(values[6])
-      }
-      this.db.tokens.set(tokenKey(row.kind, row.id), row)
-      return ok()
-    }
-    if (q.startsWith('UPDATE tokens SET active = 0')) {
-      const key = tokenKey(text(values[0]), text(values[1]))
-      const row = this.db.tokens.get(key)
-      if (row) this.db.tokens.set(key, { ...row, active: 0 })
-      return ok()
+    if (/^(INSERT OR REPLACE INTO tokens|UPDATE tokens|INSERT INTO audit_events|DELETE FROM router_config)\b/.test(q)) {
+      return ok(Number(this.db.sql.prepare(q).run(...values as SQLInputValue[]).changes))
     }
     if (q.includes('model_profiles')) {
       await this.waitForWrite('beforeProfileWrite')
@@ -113,12 +108,15 @@ class FakeD1Statement {
       await this.waitForWrite('beforeNodeWrite')
       return ok(Number(this.db.sql.prepare(q).run(...values as SQLInputValue[]).changes))
     }
-    if (q.startsWith('INSERT INTO audit_events')) {
-      this.db.audit = [...this.db.audit, { id: text(values[0]), event_json: text(values[1]), type: text(values[2]), at: number(values[3]), actor: text(values[4]), target: nullableText(values[5]) }]
-      return ok()
-    }
-
     throw new Error(`Unhandled D1 run query: ${q}`)
+  }
+
+  async beforeBatch(): Promise<void> {
+    if (this.query.startsWith('UPDATE nodes')) await this.waitForWrite('beforeNodeWrite')
+  }
+
+  execute<T>(): D1Result<T> {
+    return { ...ok(), results: this.db.sql.prepare(this.query).all(...this.values as SQLInputValue[]) as T[] } as D1Result<T>
   }
 
   async first<T = unknown>(): Promise<T | null> {
@@ -131,13 +129,13 @@ class FakeD1Statement {
       if (!this.query.startsWith('SELECT')) await this.waitForWrite('beforeProfileWrite')
       return { ...ok(), results: this.db.sql.prepare(this.query).all(...this.values as SQLInputValue[]) as T[] } as D1Result<T>
     }
-    if (/\b(FROM|UPDATE) nodes\b/.test(this.query)) {
-      if (!this.query.startsWith('SELECT')) await this.waitForWrite('beforeNodeWrite')
-      return { ...ok(), results: this.db.sql.prepare(this.query).all(...this.values as SQLInputValue[]) as T[] } as D1Result<T>
-    }
-    const results = this.selectRows() as T[]
+    if (/\b(FROM|UPDATE) nodes\b/.test(this.query) && !this.query.startsWith('SELECT')) await this.waitForWrite('beforeNodeWrite')
+    const results = this.db.sql.prepare(this.query).all(...this.values as SQLInputValue[]) as T[]
+    if (this.query === 'SELECT node_json, in_flight FROM nodes ORDER BY id') await this.db.afterFleetRead?.()
+    if (this.query.startsWith('SELECT id, kind, verifier, active, node_id, created_at, expires_at FROM tokens WHERE kind = ? ORDER BY') && this.values[0] === 'node') await this.db.afterTokenRead?.()
     if (this.query === 'SELECT value_json FROM router_config WHERE key = ?') {
-      await this.db.afterConfigRead?.(text(this.values[0]))
+      this.db.configSelects += 1
+      await this.db.afterConfigRead?.(String(this.values[0]))
     }
     return { ...ok(), results } as D1Result<T>
   }
@@ -147,66 +145,10 @@ class FakeD1Statement {
     delete this.db[slot]
     await wait?.()
   }
-
-  private selectRows(): readonly Row[] {
-    const q = this.query
-    const values = this.values
-
-    if (q === 'SELECT value_json FROM router_config WHERE key = ?') {
-      this.db.configSelects += 1
-      return this.db.sql.prepare(q).all(...values as SQLInputValue[])
-    }
-    if (q === 'SELECT id, kind, verifier, active, node_id, created_at, expires_at FROM tokens WHERE kind = ? AND id = ?') {
-      return maybe(this.db.tokens.get(tokenKey(text(values[0]), text(values[1]))))
-    }
-    if (q === 'SELECT id, kind, verifier, active, node_id, created_at, expires_at FROM tokens WHERE kind = ? ORDER BY created_at DESC') {
-      return [...this.db.tokens.values()].filter((row) => row.kind === text(values[0])).sort(desc('created_at'))
-    }
-    if (q === 'SELECT id, kind, verifier, active, node_id, created_at, expires_at FROM tokens ORDER BY created_at DESC') {
-      return [...this.db.tokens.values()].sort(desc('created_at'))
-    }
-    if (q === 'SELECT event_json FROM audit_events ORDER BY at DESC LIMIT ?') {
-      return [...this.db.audit].sort(desc('at')).slice(0, number(values[0])).map((row) => pick(row, ['event_json']))
-    }
-
-    throw new Error(`Unhandled D1 select query: ${q}`)
-  }
 }
 
 function ok(changes = 0): D1Result {
   return { success: true, meta: { changes } } as D1Result
-}
-
-function tokenKey(kind: string, id: string): string {
-  return `${kind}:${id}`
-}
-
-function text(value: unknown): string {
-  return String(value)
-}
-
-function nullableText(value: unknown): string | null {
-  return value === null || value === undefined ? null : String(value)
-}
-
-function number(value: unknown): number {
-  return Number(value)
-}
-
-function nullableNumber(value: unknown): number | null {
-  return value === null || value === undefined ? null : Number(value)
-}
-
-function maybe(row: Row | undefined, keys?: readonly string[]): readonly Row[] {
-  return row ? [keys ? pick(row, keys) : row] : []
-}
-
-function pick(row: Row, keys: readonly string[]): Row {
-  return Object.fromEntries(keys.map((key) => [key, row[key]]))
-}
-
-function desc(key: string): (left: Row, right: Row) => number {
-  return (left, right) => number(right[key]) - number(left[key])
 }
 
 describe('D1 store behavioral contracts', () => {
@@ -510,6 +452,132 @@ describe('D1 store behavioral contracts', () => {
       expect(await result.json()).toEqual({ error })
     })
 
+    const meshEnv = { MESH_STATE_KEY: MESH_STATE_KEY_B64 }
+    const at = 1_700_000_000_000
+
+    async function readMesh(store: D1Store) {
+      const envelope = await store.getConfig<EncryptedEnvelope>(meshConfigKey)
+      return envelope && decryptJson<MeshStateRecord>(await importMeshStateKey(MESH_STATE_KEY_B64), envelope)
+    }
+
+    async function writeMesh(store: D1Store, state: MeshStateRecord) {
+      await store.putConfig(meshConfigKey, await encryptJson(await importMeshStateKey(MESH_STATE_KEY_B64), state))
+    }
+
+    it.each(['peer withdrawal', 'membership-only withdrawal', 'rotation', 'profile replacement'] as const)('REQ-SEC-006 REQ-ADM-030 drops selected bootstrap after a committed %s', async (change) => {
+      const { db, store, postAdmin, heartbeat } = await setup()
+      await store.upsertNode(nodeFixture({ id: 'node-b', nodeTokenVerifier: await hashToken('node-secret') }))
+      expect((await heartbeat({ nodeId: 'node-b', meshToken: 'peer-invite' })).status).toBe(200)
+      expect(await (await heartbeat()).json()).toMatchObject({ meshBootstrap: { joinTokens: ['peer-invite'] } })
+      let reads = 0
+      db.afterFleetRead = async () => {
+        if (++reads !== 2) return
+        delete db.afterFleetRead
+        if (change === 'peer withdrawal') {
+          expect((await postAdmin('nodes/node-b/deactivate')).status).toBe(200)
+        } else if (change === 'membership-only withdrawal') {
+          db.beforeMeshWrite = async () => { throw new Error('injected encrypted-state write failure') }
+          expect((await postAdmin('nodes/node-b/deactivate')).status).toBe(500)
+          expect((await readMesh(store))?.tokens.map(({ token }) => token)).toContain('peer-invite')
+        } else if (change === 'rotation') {
+          expect((await postAdmin('mesh/rotate', { profileId: DEFAULT_MODEL_PROFILES[0]!.id })).status).toBe(200)
+        } else {
+          const profile = (await store.getProfileById(DEFAULT_MODEL_PROFILES[0]!.id))!
+          await store.deleteProfile(profile.id)
+          expect(await store.setProfile(profile)).toBe(true)
+        }
+      }
+      const result = await heartbeat()
+      expect(result.status).toBe(200)
+      expect(reads).toBe(2)
+      expect(await result.json()).not.toHaveProperty('meshBootstrap')
+    })
+
+    it('REQ-ADM-030 departure cleanup preserves an unrelated expired seed and surviving invite', async () => {
+      const { store } = await setup()
+      await store.setProfile(DEFAULT_MODEL_PROFILES[0]!)
+      const survivor = { nodeId: 'node-b', token: 'surviving-invite', updatedAt: at + 59_000 }
+      const state = { rotation: 7, meshId: 'runtime-mesh', seedNodeId: 'unrelated-seed', seedElectedAt: at,
+        tokens: [survivor, { nodeId: 'node-a', token: 'departed-invite', updatedAt: at }] }
+      await writeMesh(store, state)
+      await removeNodeMeshTokens(store, meshEnv, 'node-a', at + 61_000, { generation: undefined })
+      expect(await readMesh(store)).toEqual({ ...state, tokens: [survivor] })
+      expect((await store.listAudit(20)).filter(({ type }) => type === 'mesh_state_cleared')).toEqual([])
+    })
+
+    it.each(['retains seed', 'elects seed', 'expires seed'] as const)('REQ-OBS-006 election audits committed peer removal and only actual resets (%s)', async (mode) => {
+      const { store } = await setup()
+      const profile = DEFAULT_MODEL_PROFILES[0]!
+      await store.setProfile(profile)
+      await store.upsertNode(nodeFixture({ id: 'node-b' }))
+      const seedNodeId = mode === 'elects seed' ? null : 'node-b'
+      await writeMesh(store, { rotation: 7, meshId: null, seedNodeId,
+        seedElectedAt: seedNodeId ? at - (mode === 'expires seed' ? 61_000 : 0) : null,
+        tokens: [{ nodeId: 'departed-peer', token: 'departed-invite', updatedAt: at }] })
+      expect(await electSeedIfAbsent(store, meshEnv, profile.id, 'node-a', at)).toEqual({
+        rotation: 7, seedNodeId: mode === 'retains seed' ? 'node-b' : 'node-a'
+      })
+      const events = await store.listAudit(20)
+      expect(events.filter(({ type }) => type === 'mesh_token_removed')).toEqual([
+        expect.objectContaining({ target: 'departed-peer', detail: { profileId: profile.id, nodeId: 'departed-peer', rotation: 7 } })
+      ])
+      expect(events.filter(({ type }) => type === 'mesh_state_cleared')).toHaveLength(mode === 'expires seed' ? 1 : 0)
+    })
+
+    it('REQ-SEC-006 a revoked legacy credential cannot publish at the encrypted write boundary', async () => {
+      const { store, heartbeat, overlap, meshTokenCount } = await setup()
+      await store.upsertNode(nodeFixture())
+      const credential = await createTokenRecord('node', 'node-secret', 1, 'node-a')
+      await store.putToken(credential)
+      const result = await overlap(() => heartbeat({ meshToken: 'late-legacy-invite' }), async () => {
+        await store.revokeToken('node', credential.id, at)
+      }, 'mesh')
+      expect(result.status).toBe(401)
+      expect(await result.json()).toEqual({ error: 'unauthorized' })
+      expect(await meshTokenCount()).toBe(0)
+    })
+
+    it('REQ-SEC-006 final legacy authorization requires the exact authenticated credential', async () => {
+      const { db, store, heartbeat } = await setup()
+      await store.upsertNode(nodeFixture())
+      const credential = await createTokenRecord('node', 'node-secret', 1, 'node-a')
+      await store.putToken(credential)
+      db.afterTokenRead = async () => {
+        delete db.afterTokenRead
+        await store.revokeToken('node', credential.id, at)
+        await store.putToken(await createTokenRecord('node', 'node-secret', 2, 'node-a'))
+      }
+      const result = await heartbeat({ runtime: 'strata' })
+      expect(result.status).toBe(401)
+      expect(await result.json()).toEqual({ error: 'unauthorized' })
+      expect((await heartbeat({ runtime: 'strata' })).status).toBe(200)
+    })
+
+    it.each(['assignment', 'console deactivation', 'API deactivation'] as const)('REQ-ADM-023 REQ-ADM-030 commits %s audit before failed cleanup and retries the exact departure', async (action) => {
+      const { db, store, router, operator } = await setup()
+      await addDevelopment(store)
+      await installLegacyMesh(store)
+      const { token } = await mintKey(router)
+      const type = action === 'assignment' ? 'node_mesh_assigned' : 'node_deactivated'
+      const apply = (route: typeof router) => route(new Request(`https://router.test/${action === 'API deactivation'
+        ? 'api/v1/nodes/node-a/deactivate' : `admin/nodes/node-a/${action === 'assignment' ? 'config' : 'deactivate'}`}`, {
+        method: 'POST', headers: { ...bearer(action === 'API deactivation' ? token : 'admin-secret'), 'content-type': 'application/json' },
+        ...(action === 'assignment' ? { body: JSON.stringify({ meshId: 'development' }) } : {})
+      }))
+      db.beforeMeshWrite = async () => { throw new Error('injected encrypted-state write failure') }
+      expect((await apply(router)).status).toBe(500)
+      expect(await store.getNode('node-a')).toMatchObject(action === 'assignment' ? { meshId: 'development' } : { deactivated: true })
+      expect((await readMesh(store))?.tokens.map(({ token }) => token)).toEqual(['legacy-invite'])
+      const audit = (await store.listAudit(20)).filter((event) => event.type === type)
+      const restarted = new D1Store(db as unknown as D1Database, () => at + 1)
+      const retry = routerFixture({ store: restarted, now: () => at + 1, requestId: () => crypto.randomUUID(), env: meshEnv }).router
+      expect((await apply(retry)).status).toBe(200)
+      expect(await readMesh(restarted)).toMatchObject({ seedNodeId: null, tokens: [] })
+      expect(audit).toEqual([expect.objectContaining({ at, target: 'node-a', detail: action === 'assignment' ? { from: 'default', to: 'development' } : {} })])
+      expect((await restarted.listAudit(20)).filter((event) => event.type === type)).toEqual(audit)
+      if (action !== 'assignment') expect((await operator('activate')).status).toBe(200)
+    })
+
     it('REQ-ADM-030 REQ-NODE-011 a late heartbeat cannot overwrite another node’s invite withdrawal', async () => {
       const { store, postAdmin, heartbeat, advanceClock, overlap, meshTokenCount } = await setup()
       await store.upsertNode(nodeFixture({ id: 'node-b', nodeTokenVerifier: await hashToken('node-secret') }))
@@ -687,7 +755,7 @@ describe('D1 store behavioral contracts', () => {
     async function setup() {
       const db = new FakeD1Database()
       const store = new D1Store(db as unknown as D1Database, () => 1)
-      const { router } = routerFixture({ store, strataHubFetcher: async () => Response.json({ sha: 'a'.repeat(40) }) })
+      const { router } = routerFixture({ store, requestId: () => crypto.randomUUID(), strataHubFetcher: async () => Response.json({ sha: 'a'.repeat(40) }) })
       const { token } = await mintKey(router)
       const post = (api: string, admin: string, body: unknown) => router(new Request(`https://router.test${surface === 'API' ? api : admin}`, {
         method: 'POST', headers: { ...bearer(surface === 'API' ? token : 'admin-secret'), 'content-type': 'application/json' }, body: JSON.stringify(body)
@@ -1002,7 +1070,7 @@ describe('D1 store behavioral contracts', () => {
   it.each(['api-enable', 'api-disable', 'admin-activate', 'admin-rollout', 'legacy-enable', 'legacy-rollout'] as const)('REQ-RUN-026: D1 %s preserves a newer Strata pin and settings', async (action) => {
     const db = new FakeD1Database()
     const store = new D1Store(db as unknown as D1Database, () => 1)
-    const { router } = routerFixture({ store, strataHubFetcher: async () => Response.json({ sha: 'a'.repeat(40) }) })
+    const { router } = routerFixture({ store, requestId: () => crypto.randomUUID(), strataHubFetcher: async () => Response.json({ sha: 'a'.repeat(40) }) })
     const { token } = await mintKey(router)
     const post = (path: string, body: unknown, credential = token) => router(new Request(`https://router.test${path}`, {
       method: 'POST', headers: { ...bearer(credential), 'content-type': 'application/json' }, body: JSON.stringify(body)
@@ -1041,7 +1109,7 @@ describe('D1 store behavioral contracts', () => {
   it('REQ-RUN-016: D1 activation of a concurrently removed target leaves the current active profile untouched', async () => {
     const db = new FakeD1Database()
     const store = new D1Store(db as unknown as D1Database, () => 1)
-    const { router } = routerFixture({ store })
+    const { router } = routerFixture({ store, requestId: () => crypto.randomUUID() })
     const { token } = await mintKey(router)
     const active = DEFAULT_MODEL_PROFILES[0]!
     const target = { ...active, id: 'target', active: false, rolloutPercent: 0 }
@@ -1061,7 +1129,7 @@ describe('D1 store behavioral contracts', () => {
   it('REQ-RUN-016: D1 concurrent activations preserve exclusivity without losing disjoint mesh actives', async () => {
     const db = new FakeD1Database()
     const store = new D1Store(db as unknown as D1Database, () => 1)
-    const { router } = routerFixture({ store })
+    const { router } = routerFixture({ store, requestId: () => crypto.randomUUID() })
     const { token } = await mintKey(router)
     const base = DEFAULT_MODEL_PROFILES[0]!
     await store.setProfile({ ...base, id: 'target-a', active: false, rolloutPercent: 0 })

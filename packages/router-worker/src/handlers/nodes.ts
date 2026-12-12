@@ -30,12 +30,8 @@ export async function handleNodeRevoke(deps: RouterDeps, url: URL, requestId: st
 }
 
 export async function setNodeDeactivated(deps: RouterDeps, nodeId: string, deactivated: boolean, actor: string, requestId: string, now: number): Promise<Response> {
-  const updated = await deps.store.patchNodeOperator(nodeId, { deactivated })
+  const updated = await changeNodeDeactivation(deps, nodeId, deactivated, actor, now)
   if (!updated) return json({ error: 'unknown_node', requestId }, 404, requestId)
-  // Deactivation stops mesh-llm, so drop the node's now-dead invite token from every mesh; on
-  // reactivation the node re-adds its token through heartbeats once mesh-llm relaunches.
-  if (updated.departed) await removeNodeMeshTokens(deps.store, deps.env, nodeId, now, updated.departed)
-  await deps.store.appendAudit({ id: requestId, type: deactivated ? 'node_deactivated' : 'node_activated', at: now, actor, target: nodeId, detail: {} })
   return json({ ok: true, deactivated }, 200, requestId)
 }
 
@@ -44,7 +40,7 @@ export async function setNodeDeactivated(deps: RouterDeps, nodeId: string, deact
 // completion, so the router can retire the matching nonce. REQ-NODE-012.
 export async function requestNodeReload(deps: RouterDeps, nodeId: string, actor: string, requestId: string, now: number): Promise<Response> {
   const reloadNonce = crypto.randomUUID()
-  if (!await deps.store.patchNodeOperator(nodeId, { reloadNonce })) return json({ error: 'unknown_node', requestId }, 404, requestId)
+  if (!await deps.store.patchNodeOperator(nodeId, { reloadNonce }, { actor, at: now })) return json({ error: 'unknown_node', requestId }, 404, requestId)
   await deps.store.appendAudit({ id: requestId, type: 'node_reload_requested', at: now, actor, target: nodeId, detail: { reloadNonce } })
   return json({ ok: true, reloadNonce }, 200, requestId)
 }
@@ -76,13 +72,9 @@ async function reconfigureNode(deps: RouterDeps, node: NodeRecord, body: NodeCon
     }
     patch = { ...patch, meshId: body.meshId }
   }
-  const updated = await deps.store.patchNodeOperator(node.id, patch)
-  if (!updated) return json({ error: 'unknown_node', requestId }, 404, requestId)
-  const { node: committed, departed } = updated
-  if (departed) {
-    await removeNodeMeshTokens(deps.store, deps.env, node.id, now, departed)
-    await deps.store.appendAudit({ id: crypto.randomUUID(), type: 'node_mesh_assigned', at: now, actor, target: node.id, detail: { from: departed.meshId, to: nodeMeshId(committed) } })
-  }
+  const committed = await deps.store.patchNodeOperator(node.id, patch, { actor, at: now })
+  if (!committed) return json({ error: 'unknown_node', requestId }, 404, requestId)
+  if (patch.meshId !== undefined) await finishMeshDepartures(deps, node.id, now)
   await deps.store.appendAudit({ id: requestId, type: 'node_reconfigured', at: now, actor, target: node.id, detail: { displayName: committed.displayName, maxVramGbOverride: committed.maxVramGbOverride ?? null, meshId: nodeMeshId(committed) } })
   return committed
 }
@@ -151,9 +143,23 @@ export async function handleApiNodeDecommission(deps: RouterDeps, url: URL, requ
 // The automation twin of setNodeDeactivated. Same state change, different response contract:
 // this one returns the machine-facing node projection the /api/v1 surface promises.
 export async function apiSetNodeDeactivated(deps: RouterDeps, nodeId: string, deactivated: boolean, requestId: string, now: number, actor: string): Promise<Response> {
-  const updated = await deps.store.patchNodeOperator(nodeId, { deactivated })
+  const updated = await changeNodeDeactivation(deps, nodeId, deactivated, actor, now)
   if (!updated) return json({ error: 'unknown_node', requestId }, 404, requestId)
-  if (updated.departed) await removeNodeMeshTokens(deps.store, deps.env, nodeId, now, updated.departed)
-  await deps.store.appendAudit({ id: requestId, type: deactivated ? 'node_deactivated' : 'node_activated', at: now, actor: actor, target: nodeId, detail: {} })
-  return json({ ok: true, node: await apiNodeWithReadiness(deps, updated.node, now) }, 200, requestId)
+  return json({ ok: true, node: await apiNodeWithReadiness(deps, updated, now) }, 200, requestId)
+}
+
+
+async function changeNodeDeactivation(deps: RouterDeps, nodeId: string, deactivated: boolean, actor: string, now: number): Promise<NodeRecord | undefined> {
+  const node = await deps.store.patchNodeOperator(nodeId, { deactivated }, { actor, at: now })
+  if (node) await finishMeshDepartures(deps, nodeId, now)
+  return node
+}
+
+// A retry (including a no-op) picks up the committed departure, not the current
+// membership. CAS and the departed generation make competing retries harmless.
+async function finishMeshDepartures(deps: RouterDeps, nodeId: string, now: number): Promise<void> {
+  for (const departure of await deps.store.listMeshDepartures(nodeId)) {
+    await removeNodeMeshTokens(deps.store, deps.env, nodeId, now, departure)
+    await deps.store.completeMeshDeparture(nodeId, departure.id)
+  }
 }

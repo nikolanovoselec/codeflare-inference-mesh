@@ -438,12 +438,29 @@ export interface DepartedMembership {
   readonly meshId?: string
 }
 
-export interface NodeOperatorResult {
-  readonly node: NodeRecord
-  readonly departed?: DepartedMembership
+export interface PendingMeshDeparture extends DepartedMembership {
+  readonly id: string
 }
 
-export type MeshStateReporter = Pick<NodeRecord, 'id' | 'nodeTokenVerifier' | 'lastSeenAt' | typeof membershipGeneration> & { readonly meshId: string }
+export type OperatorAudit = Pick<AuditEvent, 'actor' | 'at'>
+export type LegacyNodeCredential = Pick<TokenRecord, 'id' | 'verifier' | 'createdAt'>
+export type MeshStateReporter = Pick<NodeRecord, 'id' | 'nodeTokenVerifier' | 'lastSeenAt' | typeof membershipGeneration> & {
+  readonly meshId: string
+  readonly legacyCredential?: LegacyNodeCredential
+}
+
+export interface MeshBootstrapFence {
+  readonly profile: ModelProfile
+  readonly envelope: EncryptedEnvelope | undefined
+  readonly members: readonly { readonly nodeId: string; readonly generation: string | undefined }[]
+}
+
+export interface NodeDirectiveSnapshot {
+  readonly node: NodeRecord | undefined
+  readonly profiles: readonly ModelProfile[]
+  readonly legacyCredentialCurrent: boolean
+  readonly bootstrapCurrent: boolean
+}
 
 export interface Store {
   seedDefaultProfiles(profiles: readonly ModelProfile[]): Promise<void>
@@ -459,8 +476,12 @@ export interface Store {
   listNodes(now: number): Promise<readonly NodeRecord[]>
   getNode(nodeId: string): Promise<NodeRecord | undefined>
   upsertNode(node: NodeRecord): Promise<void>
-  /** Patch an existing non-revoked row and return any membership it withdrew. */
-  patchNodeOperator(nodeId: string, patch: NodeOperatorPatch): Promise<NodeOperatorResult | undefined>
+  /** Commit membership changes with their audit and any exact departure still needing cleanup. */
+  patchNodeOperator(nodeId: string, patch: NodeOperatorPatch, audit: OperatorAudit): Promise<NodeRecord | undefined>
+  listMeshDepartures(nodeId: string): Promise<readonly PendingMeshDeparture[]>
+  completeMeshDeparture(nodeId: string, id: string): Promise<void>
+  /** One snapshot for final directive authorization; no secrets are decrypted here. */
+  readNodeDirectives(nodeId: string, now: number, legacy?: LegacyNodeCredential, bootstrap?: MeshBootstrapFence): Promise<NodeDirectiveSnapshot>
   /** Agent writes must still match the verifier observed during authentication. */
   updateNodeHeartbeat(update: NodeHeartbeatUpdate, verifier: string | undefined): Promise<NodeRecord | undefined>
   unregisterNode(nodeId: string, now: number, verifier: string | undefined): Promise<boolean>

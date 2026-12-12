@@ -847,7 +847,7 @@ func TestREQNODE006DownloadsOnlyPinnedReleaseURLs(t *testing.T) {
 			t.Fatalf("%s: parse requested url: %v", key, parseErr)
 		}
 		if parsed.Scheme != "https" || parsed.Host != "github.com" {
-			t.Errorf("%s: install-time egress must stay on https://github.com, got %s://%s", key, parsed.Scheme, parsed.Host)
+			t.Errorf("%s: initial release URL must use https://github.com, got %s://%s", key, parsed.Scheme, parsed.Host)
 		}
 	}
 }

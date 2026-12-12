@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { decryptJson, encryptJson, importMeshStateKey, type EncryptedEnvelope } from './mesh-crypto'
-import { applyHeartbeatMeshState, electSeedIfAbsent, handleMeshRotate, meshBootstrapFor, meshHealth, removeNodeMeshTokens, type MeshStateRecord } from './mesh-state'
+import { applyHeartbeatMeshState, electSeedIfAbsent, handleMeshRotate, meshBootstrapFor as bootstrapCandidate, meshHealth, removeNodeMeshTokens, type MeshStateRecord } from './mesh-state'
 import { MemoryStore, nodeFixture } from './test-helpers'
 import type { HeartbeatRequest, ModelProfile, NodeRecord, RouterEnv } from './types'
 
@@ -9,6 +9,10 @@ const MESH_STATE_KEY = 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8='
 const PROFILE_ID = 'mesh-default-qwen36-35b'
 const UPSTREAM_MODEL = 'unsloth/Qwen3.6-35B-A3B-GGUF:UD-IQ3_S'
 const STATE_CONFIG_KEY = `mesh_state:${PROFILE_ID}`
+
+async function meshBootstrapFor(...args: Parameters<typeof bootstrapCandidate>) {
+  return (await bootstrapCandidate(...args))?.bootstrap
+}
 
 function meshProfile(overrides: Partial<ModelProfile> = {}): ModelProfile {
   return {
@@ -312,7 +316,7 @@ describe('mesh state core', () => {
     expect(auditTypes(store)).toContain('mesh_state_cleared')
   })
 
-  it('REQ-SEC-001 delivers mesh bootstrap only in node-token-authenticated heartbeat responses', async () => {
+  it('REQ-SEC-006 selects join bootstrap for online non-revoked members only', async () => {
     const nodeA = meshNode('node-a')
     const { store, env, profile } = await meshFixture(nodeA)
     await meshBootstrapFor(store, env, nodeA, profile, NOW)

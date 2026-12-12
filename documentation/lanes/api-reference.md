@@ -116,11 +116,11 @@ POST /node/claim
 
 **Implements:** [REQ-ADM-003](../../sdd/spec/setup-admin.md), [REQ-NODE-002](../../sdd/spec/node-agent.md), [REQ-NODE-007](../../sdd/spec/node-agent.md), [REQ-RUN-008](../../sdd/spec/runtime-profiles.md)
 
-**Notes:** `meshBootstrap` and `desiredAgentVersion` follow the same contract as `POST /node/heartbeat` responses. Mesh material never rides the installer or enrollment path itself; it is returned only inside this credentialed claim response and later node-token-authenticated heartbeat responses. ([REQ-SEC-006](../../sdd/spec/security.md))
+**Notes:** `desiredAgentVersion` follows the heartbeat contract. A claim may return a non-secret `meshBootstrap` directive (`create` or `wait`), but never peer invite credentials. Join material requires a subsequent node-token-authenticated heartbeat. ([REQ-SEC-006](../../sdd/spec/security.md))
 
 ### POST /node/heartbeat
 
-Refreshes node lease, runtime metrics, mesh membership state, and desired profile state.
+Renews the node lease, records reported runtime metrics, and returns current desired state. Only eligible, current MeshLLM reports can update the mesh invite set.
 
 ```http
 POST /node/heartbeat
@@ -170,9 +170,9 @@ A `reloadNonce` echo acknowledges acceptance, not runtime readiness. Responses t
 
 Computed per node as `{ "action": "create" | "join" | "wait", "rotation": number, "meshId"?: string, "joinTokens"?: string[] }`:
 
-- The elected seed receives `create`.
-- Every node receives `join` with all live invite tokens once tokens are stored.
-- Non-seed nodes receive `wait` before then.
+- The elected seed receives `create`. An eligible node’s sole self-token does not block election when there is no live seed.
+- An authorized non-seed heartbeat receives `join` only when there is an eligible peer invite. It never receives its own invite as a join target.
+- A non-seed without a join target receives `wait` if no election gives it `create`. A setup-token claim never returns join credentials. ([REQ-RUN-008](../../sdd/spec/runtime-profiles.md#req-run-008-router-mesh-membership-authority), [REQ-SEC-006](../../sdd/spec/security.md#req-sec-006-mesh-token-lifecycle))
 
 ### POST /node/unregister
 

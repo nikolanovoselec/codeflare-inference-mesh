@@ -541,6 +541,31 @@ describe('multi-mesh machine groups', () => {
     expect((await store.listProfiles()).some((profile) => profile.id === body.model.id)).toBe(true)
   })
 
+  it('REQ-SEC-006 setup-token claim withholds peer invites while node-token heartbeat delivers them', async () => {
+    const { router, store } = routerFixture({ env: { MESH_STATE_KEY: MESH_STATE_KEY_B64 } })
+    await store.upsertNode(nodeFixture({ nodeTokenVerifier: await hashToken('peer-node-secret') }))
+    const post = (path: string, token: string, body?: string) => router(new Request(`https://router.test/${path}`, {
+      method: 'POST', headers: { ...bearer(token), 'content-type': 'application/json' }, ...(body !== undefined ? { body } : {})
+    }))
+    expect((await post('node/heartbeat', 'peer-node-secret', heartbeatBody({ meshToken: 'eligible-peer-invite' }))).status).toBe(200)
+    const { setupToken } = await (await post('admin/setup-tokens', 'admin-secret')).json() as { setupToken: string }
+    const claim = await post('node/claim', setupToken, JSON.stringify({
+      displayName: 'New node', meshIp: '100.64.1.11', inferencePort: 8080, publicModels: ['codeflare-mesh'],
+      activeProfileIds: [DEFAULT_MODEL_PROFILES[0]!.id], capacity: 1
+    }))
+    expect(claim.status).toBe(201)
+    const claimed = await claim.text()
+    const { nodeId, nodeToken } = JSON.parse(claimed) as { nodeId: string; nodeToken: string }
+    const body = heartbeatBody({ nodeId })
+    expect((await post('node/heartbeat', setupToken, body)).status).toBe(401)
+    const heartbeat = await post('node/heartbeat', nodeToken, body)
+    expect(heartbeat.status).toBe(200)
+    expect(await heartbeat.json()).toMatchObject({ meshBootstrap: { action: 'join', joinTokens: ['eligible-peer-invite'] } })
+    expect(claimed).not.toContain('eligible-peer-invite')
+    expect(JSON.parse(claimed)).toMatchObject({ meshBootstrap: { action: 'wait', rotation: 0 } })
+    expect(JSON.parse(claimed)).not.toHaveProperty('meshBootstrap.joinTokens')
+  })
+
   it('REQ-RUN-026: activates, disables and reassigns Strata through the same mesh-scoped desired profile handshake', async () => {
     const pinned = 'a'.repeat(40)
     let upstreamRevision = pinned

@@ -112,9 +112,9 @@
 
 **Symptom:** Admin status shows a node with runtime state `dependency-missing`, and the node is not selected for requests.
 
-**Cause:** The agent could not install or find the pinned `mesh-llm` release: the downloaded asset's SHA-256 did not match the embedded pin (the install is refused), no pinned asset exists for the detected OS/architecture/flavor, or egress to `github.com` release downloads is blocked.
+**Cause:** The agent could not install or find the selected `mesh-llm` release. The asset may fail checksum verification or be unavailable for the node’s OS, architecture, and flavor. Release downloads also fail if HTTPS to the initial GitHub URL or its asset redirect is blocked.
 
-**Fix:** Check the agent log for the `runtime dependency missing` cause, confirm the flavor configuration matches the node hardware, allow GitHub egress from the node, then restart the agent service. ([REQ-NODE-006](../../sdd/spec/node-agent.md#req-node-006-meshllm-binary-install-and-update)) ([REQ-RUN-010](../../sdd/spec/runtime-profiles.md#req-run-010-meshllm-process-lifecycle)) ([REQ-SCH-003](../../sdd/spec/state-scheduling.md))
+**Fix:** Check the agent log for the `runtime dependency missing` cause, confirm the flavor configuration matches the node hardware, allow HTTPS to GitHub and its release-asset redirect destinations, then restart the agent service. ([REQ-NODE-006](../../sdd/spec/node-agent.md#req-node-006-meshllm-binary-install-and-update)) ([REQ-RUN-010](../../sdd/spec/runtime-profiles.md#req-run-010-meshllm-process-lifecycle)) ([REQ-SCH-003](../../sdd/spec/state-scheduling.md))
 
 ## Runtime exits with `libcudart.so.<N>: cannot open shared object file`
 

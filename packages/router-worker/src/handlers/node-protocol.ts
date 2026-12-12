@@ -1,11 +1,11 @@
 /** The machine protocol: how an agent claims a slot, reports in, and leaves. */
 import { activeMeshllmRepository, desiredRuntimeVersions } from '../runtime-versions'
-import { applyHeartbeatMeshState, meshBootstrapFor } from '../mesh-state'
+import { applyHeartbeatMeshState, meshBootstrapFor, type MeshBootstrapCandidate } from '../mesh-state'
 import { applyNodeVramOverride } from '../profile-config'
 import { authenticateTokenByNode } from '../auth-gates'
 import { bearerToken, createTokenRecord, generateBearerToken, hashToken, verifyPlainOrHashed } from '../auth'
 import { membershipGeneration, RUNTIME_KINDS } from '../types'
-import type { ClaimRequest, HeartbeatRequest, MeshBootstrap, ModelProfile, NodeRecord, RouterEnv, Store } from '../types'
+import type { ClaimRequest, HeartbeatRequest, ModelProfile, NodeDirectiveSnapshot, NodeRecord, RouterEnv, Store } from '../types'
 import { desiredAgentVersion } from '../agent-versions'
 import { isSafeMeshTarget } from '../scheduler'
 import { json, readJson } from '../http'
@@ -45,17 +45,23 @@ export async function handleNodeClaim(request: Request, deps: RouterDeps, reques
   await deps.store.putToken(await createTokenRecord('node', nodeToken, now, nodeId))
   await deps.store.revokeToken('setup', setupTokenId, now)
   await deps.store.appendAudit({ id: requestId, type: 'node_claimed', at: now, actor: 'setup', target: nodeId, detail: { displayName: body.displayName } })
-  const meshProfile = selectedMeshProfile(await deps.store.listProfiles(), nodeRecord, body.activeProfileIds)
-  const meshBootstrap = meshProfile ? await meshBootstrapFor(deps.store, deps.env, nodeRecord, meshProfile, now) : undefined
   const desiredVersion = await desiredAgentVersion(deps.store)
+  const desiredRuntimeVersions = await desiredRuntimeVersionsPayload(deps)
+  const meshProfile = selectedMeshProfile(await deps.store.listProfiles(), nodeRecord, body.activeProfileIds)
+  const candidate = meshProfile ? await meshBootstrapFor(deps.store, deps.env, nodeRecord, meshProfile, now) : undefined
+  const snapshot = await deps.store.readNodeDirectives(nodeId, now, undefined, candidate)
+  const bootstrap = snapshot.node?.nodeTokenVerifier === nodeRecord.nodeTokenVerifier ? currentBootstrap(snapshot, nodeRecord, candidate) : undefined
+  // A setup token is not a heartbeat credential. Only serialize the non-secret
+  // create/wait projection, even if the new enrollment could already join.
+  const meshBootstrap = bootstrap ? { action: bootstrap.action === 'create' ? 'create' : 'wait', rotation: bootstrap.rotation } : undefined
   return json({
     nodeId,
     nodeToken,
     upstreamToken,
     // A node only ever receives its own machine group's profiles (REQ-SCH-006);
     // a fresh claim joins the default mesh.
-    profiles: meshProfilesFor(await deps.store.listProfiles(), nodeRecord),
-    desiredRuntimeVersions: await desiredRuntimeVersionsPayload(deps),
+    profiles: meshProfilesFor(snapshot.profiles, nodeRecord),
+    desiredRuntimeVersions,
     ...(meshBootstrap !== undefined ? { meshBootstrap } : {}),
     ...(desiredVersion !== undefined ? { desiredAgentVersion: desiredVersion } : {})
   }, 201, requestId)
@@ -69,8 +75,11 @@ export async function handleNodeHeartbeat(request: Request, deps: RouterDeps, re
   if (!node) return json({ error: 'unknown_node' }, 404, requestId)
   if (node.status === 'revoked') return json({ error: 'node_revoked' }, 403, requestId)
   const presented = bearerToken(request)
-  const tokenOk = node.nodeTokenVerifier ? await verifyPlainOrHashed(node.nodeTokenVerifier, presented) : Boolean(await authenticateTokenByNode(request, deps.store, 'node', body.nodeId, now))
-  if (!tokenOk) return json({ error: 'unauthorized' }, 401, requestId)
+  const legacy = node.nodeTokenVerifier ? undefined : await authenticateTokenByNode(request, deps.store, 'node', body.nodeId, now)
+  const legacyCredential = legacy && { id: legacy.id, verifier: legacy.verifier, createdAt: legacy.createdAt }
+  if (!(node.nodeTokenVerifier ? await verifyPlainOrHashed(node.nodeTokenVerifier, presented) : legacyCredential)) {
+    return json({ error: 'unauthorized' }, 401, requestId)
+  }
   const next = await deps.store.updateNodeHeartbeat({
     id: body.nodeId,
     displayName: body.displayName,
@@ -93,30 +102,23 @@ export async function handleNodeHeartbeat(request: Request, deps: RouterDeps, re
   // the node during authentication. It must not publish that pre-transition report.
   const generation = node[membershipGeneration]
   if (next[membershipGeneration] === generation && next.deactivated !== true && next.runtime === 'meshllm') {
-    await applyHeartbeatMeshState(deps.store, deps.env, next, body, now)
+    await applyHeartbeatMeshState(deps.store, deps.env, next, body, now, legacyCredential)
   }
   const desiredVersion = await desiredAgentVersion(deps.store)
   const desiredRuntimeVersions = await desiredRuntimeVersionsPayload(deps)
-  let profiles = await deps.store.listProfiles()
-  let current = await heartbeatResponseNode(request, deps.store, node, now, requestId)
-  if (current instanceof Response) return current
-  let meshBootstrap: MeshBootstrap | undefined
-  if (current[membershipGeneration] === generation && current.deactivated !== true &&
-    current.status === 'online' && current.runtime === 'meshllm') {
-    const meshProfile = selectedMeshProfile(profiles, current, current.activeProfileIds)
-    if (meshProfile) {
-      meshBootstrap = await meshBootstrapFor(deps.store, deps.env, current, meshProfile, now)
-      profiles = await deps.store.listProfiles()
-      // Neither a successful invite write nor a bootstrap read authorizes response
-      // delivery. Re-read after the final async work, then build the response synchronously.
-      current = await heartbeatResponseNode(request, deps.store, node, now, requestId)
-      if (current instanceof Response) return current
-      const activeProfile = selectedMeshProfile(profiles, current, current.activeProfileIds)
-      if (current[membershipGeneration] !== generation || current.deactivated === true ||
-        current.status !== 'online' || current.runtime !== 'meshllm' ||
-        !activeProfile || activeProfile.id !== meshProfile.id || activeProfile.version !== meshProfile.version) meshBootstrap = undefined
-    }
+  let candidate: MeshBootstrapCandidate | undefined
+  if (next[membershipGeneration] === generation && next.deactivated !== true && next.status === 'online' && next.runtime === 'meshllm') {
+    const profile = selectedMeshProfile(await deps.store.listProfiles(), next, next.activeProfileIds)
+    if (profile) candidate = await meshBootstrapFor(deps.store, deps.env, next, profile, now, legacyCredential)
   }
+  // No awaits after this coherent snapshot: neither publication nor candidate selection
+  // authorizes delivery, and peer withdrawal does not require successful cleanup.
+  const snapshot = await deps.store.readNodeDirectives(node.id, now, legacyCredential, candidate)
+  const { node: current, profiles } = snapshot
+  if (!current) return json({ error: 'unknown_node' }, 404, requestId)
+  if (current.status === 'revoked') return json({ error: 'node_revoked' }, 403, requestId)
+  if (!snapshot.legacyCredentialCurrent || current.nodeTokenVerifier !== node.nodeTokenVerifier) return json({ error: 'unauthorized' }, 401, requestId)
+  const meshBootstrap = currentBootstrap(snapshot, node, candidate)
   const deactivated = current.deactivated === true
   // Distribution is mesh-scoped (REQ-SCH-006); tainted nodes receive no work (REQ-ADM-030).
   const desiredProfiles = deactivated ? [] : applyNodeVramOverride(meshProfilesFor(profiles, current), current.maxVramGbOverride)
@@ -131,15 +133,11 @@ export async function handleNodeHeartbeat(request: Request, deps: RouterDeps, re
   }, 200, requestId)
 }
 
-async function heartbeatResponseNode(request: Request, store: Store, authenticated: NodeRecord, now: number, requestId: string): Promise<NodeRecord | Response> {
-  // Legacy credentials are stored outside the node row. Check their live token
-  // again before reading the row; revocation of an enrollment neutralizes the row first.
-  const credentialCurrent = authenticated.nodeTokenVerifier || await authenticateTokenByNode(request, store, 'node', authenticated.id, now)
-  const node = await store.getNode(authenticated.id)
-  if (!node) return json({ error: 'unknown_node' }, 404, requestId)
-  if (node.status === 'revoked') return json({ error: 'node_revoked' }, 403, requestId)
-  if (!credentialCurrent || node.nodeTokenVerifier !== authenticated.nodeTokenVerifier) return json({ error: 'unauthorized' }, 401, requestId)
-  return node
+function currentBootstrap(snapshot: NodeDirectiveSnapshot, authenticated: NodeRecord, candidate: MeshBootstrapCandidate | undefined) {
+  const { node, profiles, bootstrapCurrent } = snapshot
+  if (!candidate || !bootstrapCurrent || !node || node[membershipGeneration] !== authenticated[membershipGeneration] ||
+    node.deactivated === true || node.status !== 'online' || node.runtime !== 'meshllm') return undefined
+  return selectedMeshProfile(profiles, node, node.activeProfileIds)?.id === candidate.profile.id ? candidate.bootstrap : undefined
 }
 
 // Only profiles in the node's own machine group qualify (REQ-SCH-006): after a mesh

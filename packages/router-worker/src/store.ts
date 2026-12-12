@@ -1,8 +1,8 @@
 import { DEFAULT_MESH_ID, meshAliasFor } from './meshes'
-import { nodeMeshId, normalizeModelProfile, STABLE_PUBLIC_MODEL } from './profiles'
+import { nodeMeshId, normalizeModelProfile, profileMeshId, STABLE_PUBLIC_MODEL } from './profiles'
 import { membershipGeneration } from './types'
 import type { EncryptedEnvelope } from './mesh-crypto'
-import type { AuditEvent, CredentialKind, DirectSessionRecord, MeshStateReporter, ModelProfile, NodeHeartbeatUpdate, NodeOperatorPatch, NodeOperatorResult, NodeRecord, Store, TokenRecord } from './types'
+import type { AuditEvent, CredentialKind, DirectSessionRecord, LegacyNodeCredential, MeshBootstrapFence, MeshStateReporter, ModelProfile, NodeDirectiveSnapshot, NodeHeartbeatUpdate, NodeOperatorPatch, NodeRecord, OperatorAudit, PendingMeshDeparture, Store, TokenRecord } from './types'
 
 // The host gate reads these two config keys on every request; cache them
 // per D1 binding with a short TTL so the hot path avoids two D1 round-trips.
@@ -74,6 +74,44 @@ function profileClaims(profile: ModelProfile, expected?: ModelProfile | null, ca
   const port = profile[profile.runtime]?.bindPort
   return [JSON.stringify(Object.fromEntries(known)), profile.id, exclusive || catalog !== undefined ? 1 : 0,
     JSON.stringify(port === undefined ? profile.publicAliases : [port, ...profile.publicAliases]), meshAliasFor(profile.meshId)]
+}
+
+// The authenticated legacy record is checked against the live credential table, not re-resolved
+// by bearer value. Modern credentials still use the verifier on the node itself.
+const LEGACY_NODE_CREDENTIAL_CURRENT = `EXISTS (SELECT 1 FROM tokens WHERE kind = 'node'
+  AND id = ? AND verifier = ? AND created_at = ? AND node_id = ? AND active = 1
+  AND (expires_at IS NULL OR expires_at > ?))`
+
+function legacyCredentialBindings(legacy: LegacyNodeCredential, nodeId: string, now: number) {
+  return [legacy.id, legacy.verifier, legacy.createdAt, nodeId, now] as const
+}
+
+function departureKeyPrefix(nodeId: string): string {
+  return `mesh_departure:${encodeURIComponent(nodeId)}:`
+}
+
+export function nodeMembershipTransition(node: NodeRecord, patch: NodeOperatorPatch, audit: OperatorAudit) {
+  const from = nodeMeshId(node)
+  const moved = patch.meshId !== undefined && patch.meshId !== from
+  const taintChanged = patch.deactivated !== undefined && patch.deactivated !== (node.deactivated === true)
+  if (!moved && !taintChanged) return undefined
+  const id = crypto.randomUUID()
+  const generation = node[membershipGeneration]
+  const departure: PendingMeshDeparture | undefined = taintChanged && patch.deactivated ? { id, generation }
+    : moved ? { id, generation, meshId: from } : undefined
+  const events: AuditEvent[] = []
+  if (moved) events.push({ ...audit, id: crypto.randomUUID(), target: node.id, type: 'node_mesh_assigned', detail: { from, to: patch.meshId } })
+  if (taintChanged) events.push({ ...audit, id: crypto.randomUUID(), target: node.id, type: patch.deactivated ? 'node_deactivated' : 'node_activated', detail: {} })
+  return { id, departure, events }
+}
+
+export function matchesMeshMembers(nodes: readonly NodeRecord[], fence: MeshBootstrapFence): boolean {
+  const byId = new Map(nodes.map((node) => [node.id, node]))
+  return fence.members.every(({ nodeId, generation }) => {
+    const node = byId.get(nodeId)
+    return node && node.status !== 'revoked' && node.deactivated !== true &&
+      node[membershipGeneration] === generation && nodeMeshId(node) === profileMeshId(fence.profile)
+  })
 }
 
 export class D1Store implements Store {
@@ -192,31 +230,80 @@ export class D1Store implements Store {
       .run()
   }
 
-  async patchNodeOperator(nodeId: string, patch: NodeOperatorPatch): Promise<NodeOperatorResult | undefined> {
+  async patchNodeOperator(nodeId: string, patch: NodeOperatorPatch, audit: OperatorAudit): Promise<NodeRecord | undefined> {
     const changesMembership = patch.meshId !== undefined || patch.deactivated !== undefined
     for (;;) {
       const current = changesMembership ? await this.getNode(nodeId) : undefined
       if (changesMembership && (!current || current.status === 'revoked')) return undefined
-      const fromMesh = current ? nodeMeshId(current) : undefined
-      const moved = patch.meshId !== undefined && patch.meshId !== fromMesh
-      const taintChanged = patch.deactivated !== undefined && patch.deactivated !== (current?.deactivated === true)
-      const generation = current?.[membershipGeneration]
-      const fields = moved || taintChanged ? { ...patch, _membershipGeneration: crypto.randomUUID() } : patch
+      const transition = current && nodeMembershipTransition(current, patch, audit)
+      const fields = transition ? { ...patch, _membershipGeneration: transition.id } : patch
       // Match the source generation at commit, not just its mesh: an overlapping
       // withdrawal may have returned to the same mesh since the read.
-      const row = await this.db.prepare(`UPDATE nodes SET node_json = json_patch(node_json, ?), updated_at = ?
+      const write = this.db.prepare(`UPDATE nodes SET node_json = json_patch(node_json, ?), updated_at = ?
         WHERE id = ? AND status <> 'revoked' AND (? = 0 OR (
           json_extract(node_json, '$._membershipGeneration') IS ?
           AND json_extract(node_json, '$.nodeTokenVerifier') IS ?))
         RETURNING node_json, in_flight`)
-        .bind(JSON.stringify(fields), this.now(), nodeId, changesMembership ? 1 : 0, generation ?? null, current?.nodeTokenVerifier ?? null)
-        .first<NodeRow>()
-      if (row) return {
-        node: nodeFromRow(row),
-        ...(moved && fromMesh !== undefined ? { departed: { generation, meshId: fromMesh } }
-          : taintChanged && patch.deactivated ? { departed: { generation } } : {})
+        .bind(JSON.stringify(fields), this.now(), nodeId, changesMembership ? 1 : 0,
+          current?.[membershipGeneration] ?? null, current?.nodeTokenVerifier ?? null)
+      if (!transition) {
+        const row = await write.first<NodeRow>()
+        if (row) return nodeFromRow(row)
+        if (!changesMembership) return undefined
+        continue
       }
-      if (!changesMembership) return undefined
+      // The new generation identifies this specific successful CAS inside the same D1
+      // transaction. The pending departure survives retries, reactivation and row replacement.
+      const committed = `EXISTS (SELECT 1 FROM nodes WHERE id = ? AND json_extract(node_json, '$._membershipGeneration') = ?)`
+      const statements = [write, ...transition.events.map((event) => this.db.prepare(`INSERT INTO audit_events (id, event_json, type, at, actor, target)
+        SELECT ?, ?, ?, ?, ?, ? WHERE ${committed}`)
+        .bind(event.id, JSON.stringify(event), event.type, event.at, event.actor, nodeId, nodeId, transition.id))]
+      if (transition.departure) statements.push(this.db.prepare(`INSERT INTO router_config (key, value_json, updated_at)
+        SELECT ?, ?, ? WHERE ${committed}`)
+        .bind(departureKeyPrefix(nodeId) + transition.id, JSON.stringify(transition.departure), this.now(), nodeId, transition.id))
+      const [result] = await this.db.batch<NodeRow>(statements)
+      const row = result?.results[0]
+      if (row) return nodeFromRow(row)
+    }
+  }
+
+  async listMeshDepartures(nodeId: string): Promise<readonly PendingMeshDeparture[]> {
+    const prefix = departureKeyPrefix(nodeId)
+    // The exclusive upper bound replaces the terminal colon with its ASCII successor.
+    const rows = await this.db.prepare('SELECT value_json FROM router_config WHERE key >= ? AND key < ? ORDER BY updated_at, key')
+      .bind(prefix, `${prefix.slice(0, -1)};`).all<{ value_json: string }>()
+    return rows.results.map(({ value_json }) => parseJson<PendingMeshDeparture>(value_json))
+  }
+
+  async completeMeshDeparture(nodeId: string, id: string): Promise<void> {
+    await this.db.prepare('DELETE FROM router_config WHERE key = ?').bind(departureKeyPrefix(nodeId) + id).run()
+  }
+
+  async readNodeDirectives(nodeId: string, _now: number, legacy?: LegacyNodeCredential, bootstrap?: MeshBootstrapFence): Promise<NodeDirectiveSnapshot> {
+    const statements = [
+      this.db.prepare(`SELECT node_json, in_flight, ${legacy ? LEGACY_NODE_CREDENTIAL_CURRENT : '1'} AS credential_current FROM nodes WHERE id = ?`)
+        .bind(...(legacy ? legacyCredentialBindings(legacy, nodeId, this.now()) : []), nodeId),
+      this.db.prepare('SELECT profile_json FROM model_profiles ORDER BY id')
+    ]
+    if (bootstrap) statements.push(
+      this.db.prepare('SELECT value_json FROM router_config WHERE key = ?').bind(`mesh_state:${bootstrap.profile.id}`),
+      this.db.prepare('SELECT node_json, in_flight FROM nodes WHERE id IN (SELECT value FROM json_each(?))')
+        .bind(JSON.stringify(bootstrap.members.map(({ nodeId }) => nodeId)))
+    )
+    // D1 batch is transactional; these reads must not observe different membership,
+    // profile, credential or rotation commits while authorizing the same response.
+    const [nodes, catalog, mesh, members] = await this.db.batch(statements)
+    if (!nodes || !catalog) throw new Error('incomplete node directive snapshot')
+    const row = nodes.results[0] as (NodeRow & { credential_current: number }) | undefined
+    const profiles = (catalog.results as { profile_json: string }[]).map(({ profile_json }) => profileFromJson(profile_json))
+    const currentProfile = bootstrap && profiles.find(({ id }) => id === bootstrap.profile.id)
+    const expectedProfile = bootstrap && profileSnapshots.get(bootstrap.profile)
+    const envelopeJson = (mesh?.results[0] as { value_json: string } | undefined)?.value_json
+    return {
+      node: row && nodeFromRow(row), profiles, legacyCredentialCurrent: row?.credential_current === 1,
+      bootstrapCurrent: Boolean(bootstrap && currentProfile && expectedProfile && mesh && members &&
+        profileSnapshots.get(currentProfile)?.json === expectedProfile.json && envelopeJson === JSON.stringify(bootstrap.envelope) &&
+        matchesMeshMembers((members.results as NodeRow[]).map(nodeFromRow), bootstrap))
     }
   }
 
@@ -301,6 +388,7 @@ export class D1Store implements Store {
 
   async putMeshStateIfCurrent(profileId: string, value: EncryptedEnvelope, expected: EncryptedEnvelope | undefined, reporter?: MeshStateReporter): Promise<boolean> {
     const key = `mesh_state:${profileId}`
+    const now = this.now()
     const eligibility = reporter ? `AND EXISTS (SELECT 1 FROM nodes
       WHERE id = ? AND status <> 'revoked' AND last_seen_at = ?
         AND json_extract(node_json, '$.deactivated') IS NOT 1
@@ -308,14 +396,16 @@ export class D1Store implements Store {
         AND json_extract(node_json, '$._membershipGeneration') IS ?
         AND json_extract(node_json, '$.runtime') = 'meshllm'
         AND coalesce(json_extract(node_json, '$.meshId'), '${DEFAULT_MESH_ID}') = ?
-        AND EXISTS (SELECT 1 FROM json_each(node_json, '$.activeProfileIds') WHERE value = ?))` : ''
+        AND EXISTS (SELECT 1 FROM json_each(node_json, '$.activeProfileIds') WHERE value = ?)
+        ${reporter.legacyCredential ? `AND ${LEGACY_NODE_CREDENTIAL_CURRENT}` : ''})` : ''
     // Encryption can yield between reading and writing. Compare its original envelope and
     // the reporting node in the same statement that publishes the replacement.
     const result = await this.db.prepare(`INSERT INTO router_config (key, value_json, updated_at)
       SELECT ?, ?, ? WHERE (SELECT value_json FROM router_config WHERE key = ?) IS ? ${eligibility}
       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`)
-      .bind(key, JSON.stringify(value), this.now(), key, expected === undefined ? null : JSON.stringify(expected),
-        ...(reporter ? [reporter.id, reporter.lastSeenAt, reporter.nodeTokenVerifier ?? null, reporter[membershipGeneration] ?? null, reporter.meshId, profileId] : []))
+      .bind(key, JSON.stringify(value), now, key, expected === undefined ? null : JSON.stringify(expected),
+        ...(reporter ? [reporter.id, reporter.lastSeenAt, reporter.nodeTokenVerifier ?? null, reporter[membershipGeneration] ?? null, reporter.meshId, profileId] : []),
+        ...(reporter?.legacyCredential ? legacyCredentialBindings(reporter.legacyCredential, reporter.id, now) : []))
       .run()
     return result.meta.changes === 1
   }

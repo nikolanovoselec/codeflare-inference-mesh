@@ -1,8 +1,8 @@
 import { nodeMeshId, normalizeModelProfile } from './profiles'
 import { membershipGeneration } from './types'
 import type { EncryptedEnvelope } from './mesh-crypto'
-import { DEFAULT_PROFILES_SEEDED_KEY, OPERATIONAL_EVENT_CHURN_TYPES, overlappingProfileClaims, seedDefaultActivation, singleActiveActivation } from './store'
-import type { AuditEvent, CredentialKind, DirectSessionRecord, MeshStateReporter, ModelProfile, NodeHeartbeatUpdate, NodeOperatorPatch, NodeOperatorResult, NodeRecord, Store, TokenRecord } from './types'
+import { DEFAULT_PROFILES_SEEDED_KEY, OPERATIONAL_EVENT_CHURN_TYPES, matchesMeshMembers, nodeMembershipTransition, overlappingProfileClaims, seedDefaultActivation, singleActiveActivation } from './store'
+import type { AuditEvent, CredentialKind, DirectSessionRecord, LegacyNodeCredential, MeshBootstrapFence, MeshStateReporter, ModelProfile, NodeDirectiveSnapshot, NodeHeartbeatUpdate, NodeOperatorPatch, NodeRecord, OperatorAudit, PendingMeshDeparture, Store, TokenRecord } from './types'
 
 export class MemoryStore implements Store {
   private readonly profiles = new Map<string, { readonly profile: ModelProfile; readonly incarnation: string }>()
@@ -11,6 +11,7 @@ export class MemoryStore implements Store {
   readonly tokens: TokenRecord[] = []
   readonly config = new Map<string, unknown>()
   readonly audit: AuditEvent[] = []
+  private readonly meshDepartures = new Map<string, Map<string, PendingMeshDeparture>>()
   readonly directSessions = new Map<string, DirectSessionRecord>()
 
   async seedDefaultProfiles(profiles: readonly ModelProfile[]): Promise<void> {
@@ -105,21 +106,51 @@ export class MemoryStore implements Store {
     this.directSessions.set(session.affinityKey, session)
   }
 
-  async patchNodeOperator(nodeId: string, patch: NodeOperatorPatch): Promise<NodeOperatorResult | undefined> {
+  async patchNodeOperator(nodeId: string, patch: NodeOperatorPatch, audit: OperatorAudit): Promise<NodeRecord | undefined> {
     const existing = this.nodes.get(nodeId)
     if (!existing || existing.status === 'revoked') return undefined
     const { maxVramGbOverride: priorOverride, ...prior } = existing
     const { maxVramGbOverride = priorOverride, ...fields } = patch
-    const generation = existing[membershipGeneration]
-    const fromMesh = nodeMeshId(existing)
-    const moved = patch.meshId !== undefined && patch.meshId !== fromMesh
-    const taintChanged = patch.deactivated !== undefined && patch.deactivated !== (existing.deactivated === true)
+    const transition = nodeMembershipTransition(existing, patch, audit)
     const next = { ...prior, ...fields,
-      ...(moved || taintChanged ? { [membershipGeneration]: crypto.randomUUID() } : {}),
+      ...(transition ? { [membershipGeneration]: transition.id } : {}),
       ...(maxVramGbOverride !== null && maxVramGbOverride !== undefined ? { maxVramGbOverride } : {}) }
     this.nodes.set(nodeId, next)
-    return { node: next, ...(moved ? { departed: { generation, meshId: fromMesh } }
-      : taintChanged && patch.deactivated ? { departed: { generation } } : {}) }
+    if (transition) this.audit.push(...transition.events)
+    if (transition?.departure) {
+      const pending = this.meshDepartures.get(nodeId) ?? new Map<string, PendingMeshDeparture>()
+      pending.set(transition.id, transition.departure)
+      this.meshDepartures.set(nodeId, pending)
+    }
+    return next
+  }
+
+  async listMeshDepartures(nodeId: string): Promise<readonly PendingMeshDeparture[]> {
+    return [...this.meshDepartures.get(nodeId)?.values() ?? []]
+  }
+
+  async completeMeshDeparture(nodeId: string, id: string): Promise<void> {
+    const pending = this.meshDepartures.get(nodeId)
+    pending?.delete(id)
+    if (pending?.size === 0) this.meshDepartures.delete(nodeId)
+  }
+
+  private legacyCredentialCurrent(legacy: LegacyNodeCredential, nodeId: string, now: number): boolean {
+    return this.tokens.some((token) => token.kind === 'node' && token.id === legacy.id && token.verifier === legacy.verifier &&
+      token.createdAt === legacy.createdAt && token.nodeId === nodeId && token.active &&
+      (token.expiresAt === undefined || token.expiresAt > now))
+  }
+
+  async readNodeDirectives(nodeId: string, now: number, legacy?: LegacyNodeCredential, bootstrap?: MeshBootstrapFence): Promise<NodeDirectiveSnapshot> {
+    const profiles = [...this.profiles.values()].map((row) => this.readProfile(row))
+    const currentProfile = bootstrap && this.profiles.get(bootstrap.profile.id)
+    return {
+      node: this.nodes.get(nodeId), profiles, legacyCredentialCurrent: !legacy || this.legacyCredentialCurrent(legacy, nodeId, now),
+      bootstrapCurrent: Boolean(bootstrap && currentProfile && currentProfile.incarnation === this.profileSnapshots.get(bootstrap.profile) &&
+        JSON.stringify(currentProfile.profile) === JSON.stringify(bootstrap.profile) &&
+        JSON.stringify(this.config.get(`mesh_state:${bootstrap.profile.id}`)) === JSON.stringify(bootstrap.envelope) &&
+        matchesMeshMembers([...this.nodes.values()], bootstrap))
+    }
   }
 
   async updateNodeHeartbeat(update: NodeHeartbeatUpdate, verifier: string | undefined): Promise<NodeRecord | undefined> {
@@ -182,6 +213,7 @@ export class MemoryStore implements Store {
     if (reporter) {
       const node = this.nodes.get(reporter.id)
       if (!node || node.status === 'revoked' || node.deactivated === true || node.runtime !== 'meshllm' ||
+        (reporter.legacyCredential && !this.legacyCredentialCurrent(reporter.legacyCredential, node.id, reporter.lastSeenAt)) ||
         node.lastSeenAt !== reporter.lastSeenAt || node.nodeTokenVerifier !== reporter.nodeTokenVerifier ||
         node[membershipGeneration] !== reporter[membershipGeneration] || nodeMeshId(node) !== reporter.meshId || !node.activeProfileIds.includes(profileId)) return false
     }
