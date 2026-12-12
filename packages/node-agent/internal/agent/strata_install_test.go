@@ -130,17 +130,18 @@ func TestREQNODE018StrataResolvesImmutableHubArtifacts(t *testing.T) {
 		{
 			name: "does not substitute a different projector when the explicit one is missing", sha: commit,
 			siblings: []sibling{correct[0], correct[1], otherProjector},
-			override: fmt.Sprintf(`,"projector":%q`, projector.Name),
+			override: fmt.Sprintf(`,"projector":%q,"vision":"cpu"`, projector.Name),
+			wantErrorParts: []string{"Vision projector GGUF", projector.Name, "Vision reader to Off", "Max image tokens"},
 		},
 		{
 			name: "names the conflicting projectors and how to unblock CPU vision", sha: commit,
 			siblings: []sibling{correct[0], correct[1], otherProjector, projector}, override: `,"vision":"cpu"`,
-			wantErrorParts: []string{"CPU vision", "multiple projectors", "Vision projector GGUF", projector.Name, otherProjector.Name, "Vision reader to Off"},
+			wantErrorParts: []string{"CPU vision", "multiple projectors", "Vision projector GGUF", projector.Name, otherProjector.Name, "Vision reader to Off", "Max image tokens"},
 		},
 		{
 			name: "explains a missing projector required for CPU vision", sha: commit,
 			siblings: []sibling{correct[0], correct[1]}, override: `,"vision":"cpu"`,
-			wantErrorParts: []string{"CPU vision", "no projector", "Vision projector GGUF", "Vision reader to Off"},
+			wantErrorParts: []string{"CPU vision", "no projector", "Vision projector GGUF", "Vision reader to Off", "Max image tokens"},
 		},
 		{name: "rejects a selected shard without a publisher hash", sha: commit, siblings: []sibling{correct[0], noHash}},
 		{name: "rejects a selected shard without a publisher size", sha: commit, siblings: []sibling{correct[0], noSize}},

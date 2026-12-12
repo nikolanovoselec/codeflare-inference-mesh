@@ -277,6 +277,8 @@ export interface NodeMetrics {
   readonly strataContextWindow?: number
   readonly strataDrafting?: 'off' | 'mtp' | 'dflash2'
   readonly strataVision?: 'off' | 'cpu' | 'gpu'
+  readonly strataFailedProfileId?: string
+  readonly strataFailedProfileVersion?: number
   /**
    * Observed host capabilities (REQ-NODE-016 / REQ-OBS-014): present only when
    * the agent actually probed them. The vLLM scheduler gate fails closed on

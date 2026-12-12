@@ -210,6 +210,8 @@ export const CLIENT_PLAYGROUND = `\
           return node.status === 'online' && !node.deactivated && node.runtime === 'strata'
             && (node.meshId || 'default') === (profile.meshId || 'default')
             && Array.isArray(node.activeProfileIds) && node.activeProfileIds.includes(profile.id)
+            && metrics.strataFailedProfileId === profile.id && Number.isSafeInteger(metrics.strataFailedProfileVersion)
+            && metrics.strataFailedProfileVersion === profile.version
             && (metrics.runtimeState === 'failed' || metrics.runtimeState === 'dependency-missing')
             && typeof metrics.lastError === 'string' && metrics.lastError.trim() !== '';
         });

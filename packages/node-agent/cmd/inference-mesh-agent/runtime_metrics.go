@@ -52,6 +52,8 @@ func runtimeMetrics(manager agent.RuntimeManager, loadState *runtimeLoadState, c
    metrics.StrataReleaseVersion = ""
    metrics.LoadedProfileID = ""
    metrics.LoadedProfileVersion = 0
+   metrics.StrataFailedProfileID = ""
+   metrics.StrataFailedProfileVersion = 0
    metrics.LoadedModel = ""
    metrics.ReadyModels = nil
    metrics.APIReady = false

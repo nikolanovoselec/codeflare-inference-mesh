@@ -124,7 +124,11 @@ set -eu
 setup_dir="${1%/*}"
 shift
 while [ "$#" -gt 1 ]; do
-  if [ "$1" = --data-dir ]; then data="$2"; break; fi
+  if [ "$1" = --data-dir ]; then data="$2"; fi
+  if [ "$1" = --effort ] && [ "$2" = high ]; then
+    printf '%s\n' '{"event":"error","message":"The model cache is full"}'
+    exit 7
+  fi
   shift
 done
 # Never write outside the isolated execution tree, even if --data-dir regresses.
@@ -200,6 +204,12 @@ printf '{"event":"done","exit_code":0,"run_config":"%s"}\n' "$config"
 	if reused.root != prepared.root || reused.prepared != prepared.prepared || cachedLaunch.Cwd != launch.Cwd ||
 		cachedLaunch.Tokenizer != launch.Tokenizer || strataFlagValue(cachedLaunch.Args, "--model") != strataFlagValue(launch.Args, "--model") {
 		t.Fatalf("reused preparation changed relocated launch paths: first=%s cached=%s", rendered, cached)
+	}
+
+	profile.Strata.Effort = "high"
+	failed, err := provisionStrataAt(ctx, state, service, uint32(os.Geteuid()), profile, model, strataBaselineRelease, controlPin, enginePin, download)
+	if failed.prepared != "" || err == nil || !strings.Contains(err.Error(), "Strata model setup:") || !strings.Contains(err.Error(), "The model cache is full") {
+		t.Fatalf("expected provisioning failure with stage and cause, got prepared=%q err=%v", failed.prepared, err)
 	}
 }
 
@@ -412,6 +422,42 @@ func TestREQNODE018StrataSetupFailureReportsActionableDetail(t *testing.T) {
 				t.Fatalf("expected setup failure guidance without raw stderr; config=%q err=%v", out, err)
 			}
 		})
+	}
+}
+
+func TestREQNODE018StrataDraftFetchFailurePointsToServiceLog(t *testing.T) {
+	const ref = "qwen4-35b-a3b:Compact"
+	profile := strataProfileFixture(t, ref, `{"modelRef":"qwen4-35b-a3b:Compact","drafting":"dflash2"}`)
+	model, err := validateStrataProfile(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	python := filepath.Join(root, "python", "bin", "python3.12")
+	if err := os.MkdirAll(filepath.Dir(python), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(root, "setup.json")
+	if err := os.WriteFile(config, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done, err := json.Marshal(map[string]any{"event": "done", "exit_code": 0, "run_config": config})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(python, []byte("#!/bin/sh\nprintf '%s\\n' \"$STRATA_TEST_DONE\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	control := filepath.Join(root, "strata")
+	if err := os.WriteFile(control, []byte("#!/bin/sh\nprintf '%s\\n' 'local-only draft output' >&2\nexit 7\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	out, err := prepareStrataModel(ctx, profile, model, root, control, root, root, root, []string{"STRATA_TEST_DONE=" + string(done)}, nil)
+	if len(out) != 0 || err == nil || !strings.Contains(err.Error(), "fetch pinned Strata DFlash2: exit status 7") ||
+		!strings.Contains(err.Error(), "Check the node agent service log") || strings.Contains(err.Error(), "local-only draft output") {
+		t.Fatalf("expected process failure guidance without raw stderr; config=%q err=%v", out, err)
 	}
 }
 

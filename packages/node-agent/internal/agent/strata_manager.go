@@ -196,8 +196,14 @@ func (m *StrataManager) run(ctx context.Context,run *strataLifetime,p ModelProfi
   switch {
   case run.stopping:m.state="stopped"
   case run.blocked: // Preserve the lifecycle state set by withdrawal.
-  case errors.Is(runErr,ErrRuntimeDependencyMissing):m.state="dependency-missing";m.lastError=runErr.Error()
-  default:m.state="failed";if runErr!=nil{m.lastError=runErr.Error()}
+  default:
+   m.state="failed"
+   if errors.Is(runErr,ErrRuntimeDependencyMissing){m.state="dependency-missing"}
+   if runErr!=nil{
+    m.lastError=runErr.Error()
+    m.live.StrataFailedProfileID=p.ID
+    m.live.StrataFailedProfileVersion=p.Version
+   }
   }
   close(run.done)
  }()

@@ -39,6 +39,8 @@ type NodeMetrics struct {
  StrataContextWindow int `json:"strataContextWindow,omitempty"`
  StrataDrafting string `json:"strataDrafting,omitempty"`
  StrataVision string `json:"strataVision,omitempty"`
+ StrataFailedProfileID string `json:"strataFailedProfileId,omitempty"`
+ StrataFailedProfileVersion int `json:"strataFailedProfileVersion,omitempty"`
 	// Observed host capabilities (REQ-NODE-016 / REQ-OBS-014): reported only when
 	// actually probed, so the scheduler's capability gate can fail closed on
 	// absence. CudaAvailable is a pointer because an observed false is a real

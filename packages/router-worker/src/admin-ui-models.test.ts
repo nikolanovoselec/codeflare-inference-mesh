@@ -297,45 +297,84 @@ describe('Strata in the existing Models console', () => {
   it('REQ-OBS-012 shows an assigned machine’s Strata deployment error beside the model', async () => {
     const model = {
       id: 'unbound', upstreamModel: 'example/Unbound-GGUF:IQ4_XS', publicAliases: ['unbound'],
-      runtime: 'strata', active: true
+      runtime: 'strata', active: true, version: 2
     }
     const error = 'Strata model selection: multiple vision projectors. Set Vision projector GGUF to the exact path.'
-    const failed = (id: string, lastError: string, overrides: Record<string, unknown> = {}) => ({
+    const failed = (id: string, lastError: string, overrides: Record<string, unknown> = {}, version?: number) => ({
       id, status: 'online', runtime: 'strata', activeProfileIds: [model.id],
-      metrics: { runtimeKind: 'strata', runtimeState: 'failed', activeRequests: 0, lastError }, ...overrides
+      metrics: { runtimeKind: 'strata', runtimeState: 'failed', activeRequests: 0, lastError, ...(version === undefined ? {} : { strataFailedProfileId: model.id, strataFailedProfileVersion: version }) }, ...overrides
     })
     const harness = await dashboardHarness({ status: statusFixture({
       profiles: [model, { ...model, id: 'copy', active: false }],
       nodes: [
-        failed('another-mesh', 'Error from another mesh', { meshId: 'other' }),
-        failed('offline', 'Old offline error', { status: 'offline' }),
-        failed('paused', 'Old paused error', { deactivated: true }),
-        failed('other-profile', 'Error from another profile', { activeProfileIds: ['copy'] }),
-        failed('battlestation', error, { displayName: 'Battlestation' })
+        failed('another-mesh', 'Error from another mesh', { meshId: 'other' }, 2),
+        failed('offline', 'Old offline error', { status: 'offline' }, 2),
+        failed('paused', 'Old paused error', { deactivated: true }, 2),
+        failed('other-profile', 'Error from another profile', { activeProfileIds: ['copy'] }, 2),
+        failed('stale', 'Failure before the profile edit', {}, 1),
+        failed('unattributed', 'Failure without an attempted profile version'),
+        failed('battlestation', error, { displayName: 'Battlestation' }, 2)
       ],
       profileReadiness: [{ profileId: model.id, version: 1, ready: 0, downloading: 0, failed: 1 }]
     }) })
     const row = (id: string) => harness.byId('profile-list').children.find((node) => node.dataset.profileRow === id)!
     const modelText = descendants(row(model.id)).map((node) => node.textContent)
     expect(modelText).toContain('Battlestation: ' + error)
-    expect(modelText.join(' ')).not.toMatch(/another mesh|offline error|paused error|another profile/)
+    expect(modelText.join(' ')).not.toMatch(/another mesh|offline error|paused error|another profile|before the profile edit|without an attempted/)
     expect(descendants(row('copy')).some((node) => node.textContent.includes('another profile'))).toBe(false)
+    await harness.clickAction('node-detail', { nodeId: 'stale' })
+    expect(descendants(harness.byId(ADMIN_UI_DRAWER.bodyId)).some((node) => node.textContent === 'Failure before the profile edit')).toBe(true)
   })
 
-  it('explains how to choose a projector or disable vision for a custom Strata model', async () => {
+  it('REQ-OBS-012 keeps a last-reported Strata error in machine detail without showing it as current', async () => {
+    const error = 'agent update failed: checksum mismatch'
+    const nodes = [
+      { id: 'offline', status: 'offline' }, { id: 'paused', status: 'online', deactivated: true },
+      { id: 'draining', status: 'draining' }
+    ].map((node) => ({ ...node, runtime: 'strata', metrics: { runtimeKind: 'strata', runtimeState: 'ready', lastError: error } }))
+    const harness = await dashboardHarness({ status: statusFixture({ nodes }) })
+    for (const { id } of nodes) {
+      await harness.clickAction('node-detail', { nodeId: id })
+      const fields = descendants(harness.byId(ADMIN_UI_DRAWER.bodyId))
+      expect(fields.filter((node) => node.textContent === error)).toHaveLength(1)
+      expect(fields.some((node) => node.textContent === 'Last reported runtime error')).toBe(true)
+    }
+  })
+
+  it('explains and saves the text-only recovery for a custom Strata model with vision settings', async () => {
+    const { router } = routerFixture({ releasesFetcher: githubReleasesFetcher([]) })
+    const { token } = await mintKey(router)
     const modelRef = 'example/Qwen4-35B-A3B-GGUF:IQ4_XS'
-    const harness = await dashboardHarness({ status: statusFixture({ profiles: [{
-      id: 'custom-strata', upstreamModel: modelRef, runtime: 'strata', active: false, publicAliases: [],
-      strata: { modelRef, vision: 'cpu' }
-    }] }) })
-    await harness.clickAction('model-detail', { profileId: 'custom-strata' })
+    const created = await router(new Request('https://router.test/api/v1/models', {
+      method: 'POST', headers: { ...bearer(token), 'content-type': 'application/json' },
+      body: JSON.stringify({ modelRef, runtime: 'strata', mode: 'single', strata: {
+        revision: 'a'.repeat(40), vision: 'cpu', projector: 'missing.gguf', visionTokens: 512
+      } })
+    }))
+    expect(created.status).toBe(201)
+    const { model: { id: profileId } } = await created.json() as { model: { id: string } }
+    const html = adminUiHtml('https://router.test', { view: 'dashboard', phase: 'complete', customDomain: 'router.test', recovery: false })
+    const harness = adminUiHarness(html, (path, init) => router(new Request(new URL(path, 'https://router.test'), init)), { sessionToken: 'admin-secret', hostname: 'router.test' })
+    harness.run()
+    await harness.flush(10)
+    await harness.clickAction('status-refresh')
+    await harness.clickAction('model-detail', { profileId })
     const fields = descendants(harness.byId(ADMIN_UI_DRAWER.bodyId))
     const projector = fields.find((node) => node.tagName === 'label' && node.textContent === 'Vision projector GGUF')
-    const input = projector?.children.find((node) => node.tagName === 'input')
-    expect(input?.value).toBe('')
-    expect(projector?.children.map((node) => node.textContent).join(' ')).toContain(
-      'CPU vision needs a projector. If the pinned revision has multiple projectors, enter the exact repository-relative path (e.g. mmproj-BF16.gguf), not a URL. For text only, set Vision reader to Off and clear this field.'
-    )
+    expect.soft(projector?.children.map((node) => node.textContent).join(' ')).toContain('clear this field and Max image tokens')
+    expect(harness.byId('model-edit-strata-visionTokens').value).toBe('512')
+    expect(harness.byId('model-edit-strata-projector').value).toBe('missing.gguf')
+    harness.byId('model-edit-strata-vision').value = 'off'
+    harness.byId('model-edit-strata-projector').value = ''
+    harness.byId('model-edit-strata-visionTokens').value = ''
+    await harness.click(fields.find((node) => node.dataset.action === 'model-save')!)
+    expect(harness.byId('model-edit-output').textContent).toBe('Model settings saved.')
+    const listed = await router(new Request('https://router.test/api/v1/models', { headers: bearer(token) }))
+    const { models } = await listed.json() as { models: Array<{ id: string; strata: Record<string, unknown> }> }
+    const saved = models.find((model) => model.id === profileId)?.strata
+    expect(saved).toMatchObject({ vision: 'off', resolvedRevision: 'a'.repeat(40) })
+    expect(saved).not.toHaveProperty('projector')
+    expect(saved).not.toHaveProperty('visionTokens')
   })
 
   it('REQ-RUN-026: adds and edits Strata through the existing console with defaults and resets visible in the API', async () => {

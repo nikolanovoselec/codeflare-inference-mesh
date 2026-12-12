@@ -219,13 +219,13 @@ func prepareStrataModel(ctx context.Context,p ModelProfile,m strataModel,control
   // converts either the embedded or stock draft layer itself. Build the
   // explicitly selected companion using the publisher's same runtime tool.
   rt:=filepath.Join(install,"own-mtp-rt")
-  if err:=runStrataCommand(ctx,python,[]string{filepath.Join(controlDir,"tools","mtp_rt.py"),"--gguf",files["mtpFile"],"--out",rt},env,io.Discard);err!=nil{return nil,fmt.Errorf("prepare exact Strata MTP companion: %w",err)}
+  if err:=runStrataCommand(ctx,python,[]string{filepath.Join(controlDir,"tools","mtp_rt.py"),"--gguf",files["mtpFile"],"--out",rt},env,io.Discard);err!=nil{return nil,fmt.Errorf("prepare exact Strata MTP companion: %w. Check the node agent service log for MTP converter output",err)}
   if _,err:=os.Stat(filepath.Join(rt,"dense.bin"));err!=nil{return nil,fmt.Errorf("Strata MTP companion did not produce its runtime: %w",err)}
   cfg["qwen4_mtp"]=rt;cfg["qwen4_mtp_mode"]="on";delete(cfg,"mtp")
  }
  if s.Drafting=="dflash2" {
   var out bytes.Buffer
-  if err:=runStrataCommand(ctx,control,[]string{"drafting","fetch","--config",config,"--mode","dflash2","--data-dir",data,"--output","json"},env,&out);err!=nil{return nil,fmt.Errorf("fetch pinned Strata DFlash2: %w",err)}
+  if err:=runStrataCommand(ctx,control,[]string{"drafting","fetch","--config",config,"--mode","dflash2","--data-dir",data,"--output","json"},env,&out);err!=nil{return nil,fmt.Errorf("fetch pinned Strata DFlash2: %w. Check the node agent service log for DFlash2 fetch output",err)}
   var draft struct{OK bool `json:"ok"`; Pack string `json:"pack"`}
   if err:=json.Unmarshal(out.Bytes(),&draft);err!=nil || !draft.OK || draft.Pack==""{return nil,fmt.Errorf("explicit Strata DFlash2 did not yield its verified pack")}
   pack,err:=ownedStrataPath(draft.Pack,root);if err!=nil{return nil,err}

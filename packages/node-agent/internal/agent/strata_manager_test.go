@@ -376,6 +376,39 @@ func startStrataLiveFixture(t *testing.T) (RuntimeManager, *atomic.Pointer[strat
 	return manager, &live, launches, port, model
 }
 
+func TestREQOBS012StrataReportsAttemptedProfileOnFailure(t *testing.T) {
+	const ref = "qwen4-35b-a3b:Balanced"
+	profile := strataProfileFixture(t, ref, `{"modelRef":"qwen4-35b-a3b:Balanced"}`)
+	manager := NewStrataManager(profile, t.TempDir())
+	manager.provision = func(_ context.Context, _ string, attempted ModelProfile) (strataProvision, error) {
+		return strataProvision{}, fmt.Errorf("setup failed for version %d", attempted.Version)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	if err := manager.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check := func(p ModelProfile) {
+		t.Helper()
+		awaitStrata(t, ctx, "no terminal setup failure", func() bool { return manager.State() == "failed" })
+		got := manager.Metrics()
+		if got.StrataFailedProfileID != p.ID || got.StrataFailedProfileVersion != p.Version || got.LoadedProfileID != "" ||
+			got.LastError != fmt.Sprintf("setup failed for version %d", p.Version) {
+			t.Fatalf("expected failure for the attempted profile only, got %+v", got)
+		}
+	}
+	check(profile)
+	profile.Version++
+	if err := manager.RestartWithProfile(ctx, profile); err != nil {
+		t.Fatal(err)
+	}
+	check(profile)
+	manager.SetFailure(errors.New("unattributed lifecycle failure"))
+	if got := manager.Metrics(); got.StrataFailedProfileID != "" || got.StrataFailedProfileVersion != 0 || got.LastError == "" {
+		t.Fatalf("unattributed failure must remain machine detail only, got %+v", got)
+	}
+}
+
 func TestREQNODE013StrataReportsVerifiedReleaseAndComponentVersionsWhenReady(t *testing.T) {
 	runtime, _, launches, port, model := startStrataLiveFixture(t)
 	manager := runtime.(*StrataManager)

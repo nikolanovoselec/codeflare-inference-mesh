@@ -143,9 +143,9 @@
 
 ## Strata model deployment fails
 
-In **Mesh & Models**, the active model shows an error reported by an assigned machine. Open that machine for its runtime details. A Strata error can identify model selection, download, or setup as the failed step. If the reported detail is not enough, check the node’s agent service log. The model row shows a current report, not a history of attempts. ([REQ-OBS-012](../../sdd/spec/observability.md#req-obs-012-runtime-status-detail-surface))
+In **Mesh & Models**, the active Strata model shows a failure from an online, unpaused, assigned machine in the same mesh only when the report matches the current profile version. For older or unattributed errors, open the machine drawer. The error can identify model selection, download, or setup. When a setup command does not provide a structured error, check the node’s service log with `journalctl -u inference-mesh-agent`; raw setup stderr stays on the node. ([REQ-OBS-012](../../sdd/spec/observability.md#req-obs-012-runtime-status-detail-surface))
 
-If CPU vision finds multiple projectors, enter the exact repository-relative path in **Vision projector GGUF**, or turn vision off and clear that field for text-only use. See [custom GGUF vision settings](configuration.md#native-strata-profiles). ([REQ-NODE-018](../../sdd/spec/node-agent.md#req-node-018-strata-native-provisioning))
+If automatic CPU vision selection finds multiple projectors, choose a compatible candidate from the error. If a saved projector path is unavailable, replace it with an exact path from the pinned revision. For text only, set **Vision reader → Off** and clear **Vision projector GGUF** and **Max image tokens** if set. See [custom GGUF vision settings](configuration.md#native-strata-profiles). ([REQ-NODE-018](../../sdd/spec/node-agent.md#req-node-018-strata-native-provisioning))
 
 ## Direct llama.cpp model fails to load (`failed to load model`)
 

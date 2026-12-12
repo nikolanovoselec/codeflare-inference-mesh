@@ -1228,6 +1228,24 @@ describe('direct Strata traffic', () => {
     expect((await request()).status).toBe(200)
   })
 
+  it('REQ-OBS-012 preserves valid Strata failure attribution without granting readiness', async () => {
+    const { router, profileId, version, heartbeat, status, request } = await setup()
+    const metrics = {
+      runtimeKind: 'strata', runtimeState: 'failed', activeRequests: 0, lastError: 'Strata model setup: failed',
+      strataFailedProfileId: profileId, strataFailedProfileVersion: version
+    } as const
+    await heartbeat('node-a', '100.64.1.10', metrics)
+    expect((await status()).nodes).toContainEqual(expect.objectContaining({ id: 'node-a', metrics: expect.objectContaining(metrics) }))
+    expect((await request()).status).toBe(503)
+    const malformed = await router(new Request('https://router.test/node/heartbeat', {
+      method: 'POST', headers: { ...bearer('node-a-secret'), 'content-type': 'application/json' },
+      body: heartbeatBody({ runtime: 'strata', activeProfileIds: [profileId], metrics: { ...metrics, strataFailedProfileVersion: 0 } })
+    }))
+    expect(malformed.status).toBe(400)
+    await heartbeat('node-a', '100.64.1.10')
+    expect((await status()).nodes.find((entry) => (entry as { id: string }).id === 'node-a')).not.toHaveProperty('metrics.strataFailedProfileId')
+  })
+
   it('REQ-RUN-026: projects observed Strata components and settings through the existing node status surfaces', async () => {
     const { router, contextWindow, heartbeat, status } = await setup()
     const observed = {

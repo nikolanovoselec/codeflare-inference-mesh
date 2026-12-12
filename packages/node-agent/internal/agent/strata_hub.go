@@ -77,8 +77,14 @@ func resolveStrataHubArtifacts(metadata io.Reader, profile ModelProfile)(strataH
   files[role]=f;return nil
  }
  if err:=add("shard1",one);err!=nil{return strataHubPlan{},err};if err:=add("shard2",two);err!=nil{return strataHubPlan{},err}
+ const textOnly = "For text only, set Vision reader to Off and clear Vision projector GGUF and Max image tokens if set."
  companion:=func(role,explicit,prefix string,allowed bool)error{
-  if explicit!=""{return add(role,explicit)}
+  cpuProjector:=role=="projector" && s.Vision=="cpu"
+  if explicit!=""{
+   err:=add(role,explicit)
+   if err!=nil && cpuProjector{return fmt.Errorf("CPU vision cannot use Vision projector GGUF %q: %w. Set it to the exact path of a compatible projector in the pinned revision. %s",explicit,err,textOnly)}
+   return err
+  }
   if !allowed{return nil}
   // Keep the first two paths in lexical order for deterministic, bounded help.
   var name, second string
@@ -86,8 +92,7 @@ func resolveStrataHubArtifacts(metadata io.Reader, profile ModelProfile)(strataH
    if !strings.Contains(strings.ToLower(path.Base(n)),prefix) || n==one || n==two{continue}
    if name=="" || n<name{name,second=n,name}else if second=="" || n<second{second=n}
   }
-  if role=="projector" && s.Vision=="cpu"{
-   const textOnly = "For text only, set Vision reader to Off and clear Vision projector GGUF."
+  if cpuProjector{
    if second!=""{return fmt.Errorf("CPU vision found multiple projectors in the pinned revision. Set Vision projector GGUF to the exact repository-relative path, for example %q or %q. %s",name,second,textOnly)}
    if name==""{return fmt.Errorf("CPU vision found no projector in the pinned revision. Set Vision projector GGUF to the exact path of a compatible projector in that revision, if present. %s",textOnly)}
   }

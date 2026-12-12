@@ -73,7 +73,14 @@ export const CLIENT_DRAWERS = `\
     // captured from mesh-llm's own stderr and rides the heartbeat as runtimeDetail; node_state, mesh
     // role, peers, stages, and reachability come from the same metrics. REQ-OBS-011.
     const runtimeError = currentRuntimeError(metrics);
-    if (metrics.splitReadiness && (splitReadinessBlocksRuntime(metrics.splitReadiness, metrics) || !splitReadinessModelSizeUnknown(metrics.splitReadiness))) {
+    const strataError = isStrata && metrics.lastError;
+    if (strataError) {
+      const historical = node.status !== 'online' || node.deactivated;
+      const current = !historical && runtimeError === strataError;
+      const errRow = drawerField('runtime-detail', historical ? 'Last reported runtime error' : current ? 'Runtime error' : 'Recent runtime error', strataError);
+      errRow.setAttribute('data-tone', current ? 'danger' : 'warn');
+      bodyEl.appendChild(errRow);
+    } else if (metrics.splitReadiness && (splitReadinessBlocksRuntime(metrics.splitReadiness, metrics) || !splitReadinessModelSizeUnknown(metrics.splitReadiness))) {
       const splitBlock = splitReadinessBlock(metrics.splitReadiness, allStatusNodes());
       splitBlock.setAttribute('data-drawer-field', 'split-readiness');
       bodyEl.appendChild(splitBlock);
@@ -82,7 +89,7 @@ export const CLIENT_DRAWERS = `\
       errRow.setAttribute('data-tone', 'danger');
       bodyEl.appendChild(errRow);
     } else {
-      const degraded = degradedRuntimeError(node) || (isStrata && node.status === 'online' && !node.deactivated ? metrics.lastError : '');
+      const degraded = degradedRuntimeError(node);
       if (degraded) {
         const errRow = drawerField('runtime-detail', 'Recent runtime error', degraded);
         errRow.setAttribute('data-tone', 'warn');
@@ -97,7 +104,7 @@ export const CLIENT_DRAWERS = `\
     if (install.installedVersion) installRow.setAttribute('data-installed-version', install.installedVersion);
     installRow.setAttribute('data-tone', runtimeInstallTone(install));
     bodyEl.appendChild(installRow);
-    if (install.error) {
+    if (install.error && install.error !== strataError) {
       const installError = drawerField('runtime-install-error', 'Runtime install error', install.error);
       installError.setAttribute('data-tone', 'danger');
       bodyEl.appendChild(installError);
@@ -491,7 +498,7 @@ export const CLIENT_DRAWERS = `\
           if (spec.max != null) control.max = String(spec.max);
           if (spec.kind === 'number') control.step = 'any';
         } else {
-          const hint = spec.key === 'projector' ? 'CPU vision needs a projector. If the pinned revision has multiple projectors, enter the exact repository-relative path (e.g. mmproj-BF16.gguf), not a URL. For text only, set Vision reader to Off and clear this field.' : undefined;
+          const hint = spec.key === 'projector' ? 'CPU vision needs a projector. If the pinned revision has multiple projectors, enter the exact repository-relative path (e.g. mmproj-BF16.gguf), not a URL. For text only, set Vision reader to Off and clear this field and Max image tokens if set.' : undefined;
           row = meshTunableRowText({ id, label: spec.label, value: value == null ? '' : String(value), placeholder: spec.kind === 'expert' ? 'auto or count' : 'Auto', hint });
         }
         const control = row.children[0];

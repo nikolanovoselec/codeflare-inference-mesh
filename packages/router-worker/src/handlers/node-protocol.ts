@@ -245,6 +245,12 @@ function validNodeMetrics(metrics: unknown): boolean {
     const version = value[key]
     if (version !== undefined && (typeof version !== 'string' || version.length === 0 || version.length > 128)) return false
   }
+  const failedProfileId = value.strataFailedProfileId
+  const failedVersion = value.strataFailedProfileVersion
+  if (failedProfileId !== undefined || failedVersion !== undefined) {
+    if (typeof failedProfileId !== 'string' || failedProfileId.length === 0 ||
+      typeof failedVersion !== 'number' || !Number.isSafeInteger(failedVersion) || failedVersion <= 0) return false
+  }
   const context = value.strataContextWindow
   if (context !== undefined && (typeof context !== 'number' || !Number.isSafeInteger(context) || context <= 0)) return false
   if (value.strataDrafting !== undefined && !['off', 'mtp', 'dflash2'].some((mode) => mode === value.strataDrafting)) return false
