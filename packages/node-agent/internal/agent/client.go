@@ -133,10 +133,20 @@ func ApplyDesiredRuntimeVersions(cfg Config, desired RuntimeBinaryVersions, path
 }
 
 func ApplyDesiredProfiles(cfg Config, desired []ModelProfile, path string) (Config, bool, bool, error) {
+	return ApplyDesiredProfilesForRuntime(cfg, desired, path, "")
+}
+
+// ApplyDesiredProfilesForRuntime also treats an explicit empty assignment as
+// withdrawal while Strata still owns the runtime, even if a pending switch has
+// already persisted a legacy target. A nil directive never withdraws profiles.
+func ApplyDesiredProfilesForRuntime(cfg Config, desired []ModelProfile, path, currentRuntime string) (Config, bool, bool, error) {
 	before, hadBefore := SelectedProfile(cfg)
 	strataWithdrawal := hadBefore && before.Runtime == "strata"
-	if len(desired) == 0 && (desired == nil || !strataWithdrawal) {
-		return cfg, false, false, nil
+	if len(desired) == 0 {
+		if desired == nil || (!strataWithdrawal && currentRuntime != "strata") {
+			return cfg, false, false, nil
+		}
+		strataWithdrawal = true
 	}
 	next := cfg
 	next.Profiles = append([]ModelProfile(nil), desired...)

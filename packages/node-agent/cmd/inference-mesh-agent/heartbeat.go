@@ -157,15 +157,23 @@ func (s *serviceLoop) handleResponse(ctx context.Context, response agent.Heartbe
 			s.restartMu.Unlock()
 		}
 	}
-	next, _, profilesRestart, err := agent.ApplyDesiredProfiles(*s.cfg, response.DesiredProfiles, s.configPath)
+	manager := s.currentManager()
+	var currentRuntime string
+	if manager != nil {
+		currentRuntime = manager.Runtime()
+	}
+	next, _, profilesRestart, err := agent.ApplyDesiredProfilesForRuntime(*s.cfg, response.DesiredProfiles, s.configPath, currentRuntime)
 	if err == nil {
 		if profilesRestart {
 			s.assignmentEpoch++
-			if manager := s.currentManager(); manager != nil && manager.Runtime() == "strata" &&
-				selectedProfileKey(*s.cfg) != selectedProfileKey(next) {
-				// Strata's state change revokes the lifetime's foreground launch
-				// permission without cancelling it. Drain and Stop stay outside stateMu.
-				manager.SetState("stopping")
+			if currentRuntime == "strata" && selectedProfileKey(*s.cfg) != selectedProfileKey(next) {
+				profile, selected := agent.SelectedProfile(next)
+				if live, ok := manager.(strataReconcileRuntime); ok && selected && !reactivated && live.ResumeLiveProfile(profile) {
+					s.loadState.SetStarting(profile)
+					s.restoredStrataEpoch = s.assignmentEpoch
+				} else {
+					pauseStrataForReconcile(manager, "stopping")
+				}
 			}
 		}
 		*s.cfg = next

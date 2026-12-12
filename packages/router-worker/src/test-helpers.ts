@@ -166,10 +166,14 @@ export class MemoryStore implements Store {
     const strataReport = update.runtime === 'strata' || metrics?.runtimeKind === 'strata'
     const previousStrata = existing.runtime === 'strata' || priorMetrics?.runtimeKind === 'strata'
     const invalidReport = strataReport && (existing[membershipGeneration] !== generation || existing.deactivated === true)
-    const report = invalidReport ? undefined : metrics ?? (strataReport || previousStrata ? undefined : priorMetrics)
-    const next = { ...prior, ...fields, displayName: existing.displayName || displayName,
-      ...(report !== undefined ? { metrics: report } : {}),
-      ...(reloadNonceEcho && reloadNonceEcho === existing.reloadNonce ? { reloadNonce: '' } : {}) }
+    const report = metrics ?? (strataReport || previousStrata ? undefined : priorMetrics)
+    const next = {
+      ...(invalidReport
+        ? { ...existing, lastSeenAt: Math.max(existing.lastSeenAt, update.lastSeenAt) }
+        : { ...prior, ...fields, displayName: existing.displayName || displayName,
+          ...(report !== undefined ? { metrics: report } : {}) }),
+      ...(reloadNonceEcho && reloadNonceEcho === existing.reloadNonce ? { reloadNonce: '' } : {})
+    }
     this.nodes.set(id, next)
     return next
   }

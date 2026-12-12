@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -930,21 +932,45 @@ func TestREQRUN027StrataRestartDoesNotLaunchAfterDeactivation(t *testing.T) {
 
 type strataPausedDrainRuntime struct {
 	*strataWithdrawalRuntime
+	first          atomic.Bool
 	polled, resume chan struct{}
 }
 
 func (r *strataPausedDrainRuntime) Inflight(ctx context.Context) int {
-	close(r.polled)
-	select {
-	case <-r.resume:
-	case <-ctx.Done():
+	if r.first.CompareAndSwap(false, true) {
+		close(r.polled)
+		select {
+		case <-r.resume:
+		case <-ctx.Done():
+		}
 	}
 	return 0
 }
 
+func decodeSwitchHeartbeat(t *testing.T, body string) agent.HeartbeatResponse {
+	t.Helper()
+	var response agent.HeartbeatResponse
+	if err := json.Unmarshal([]byte(body), &response); err != nil {
+		t.Fatal(err)
+	}
+	return response
+}
+
 func TestREQRUN027OutgoingStrataSwitchLosesOwnership(t *testing.T) {
-	for _, pause := range []string{"drain", "stop", "start", "none"} {
-		t.Run(pause, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, pause, directive string
+	}{
+		{"reassignment-during-drain", "drain", "reassign"},
+		{"deactivation-during-stop", "stop", "deactivate"},
+		{"deactivation-during-start", "start", "deactivate"},
+		{"empty-during-drain", "drain", "empty"},
+		{"empty-during-stop", "stop", "empty"},
+		{"empty-during-start", "start", "empty"},
+		{"omitted-during-start", "start", "omitted"},
+		{"uncontested", "none", "omitted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pause := tc.pause
 			synctest.Test(t, func(t *testing.T) {
 				strata := agent.ModelProfile{ID: "strata-profile", Version: 1, Runtime: "strata", Active: true}
 				legacy := agent.ModelProfile{ID: "legacy-profile", Version: 1, Runtime: "meshllm", Active: true}
@@ -981,22 +1007,23 @@ func TestREQRUN027OutgoingStrataSwitchLosesOwnership(t *testing.T) {
 					})
 				}()
 				synctest.Wait()
-				if pause == "none" {
-					if manager, problem := loop.managerSnapshot(); manager != private || problem != "unpublished install error" || !launched.Load() || len(drained) != 1 {
-						t.Fatalf("owned switch did not stop Strata and publish the legacy replacement: %T, %q", manager, problem)
+				if pause != "none" {
+					select {
+					case <-paused:
+					default:
+						t.Fatalf("switch did not reach %s", pause)
 					}
-					return
-				}
-				select {
-				case <-paused:
-				default:
-					t.Fatalf("switch did not reach %s", pause)
-				}
-				if pause == "drain" {
-					loop.handleResponse(ctx, agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{strata}})
-					loop.handleResponse(ctx, agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{legacy}})
-				} else {
-					loop.handleResponse(ctx, agent.HeartbeatResponse{Deactivated: true})
+					switch tc.directive {
+					case "reassign":
+						loop.handleResponse(ctx, agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{strata}})
+						loop.handleResponse(ctx, agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{legacy}})
+					case "deactivate":
+						loop.handleResponse(ctx, agent.HeartbeatResponse{Deactivated: true})
+					case "empty":
+						loop.handleResponse(ctx, decodeSwitchHeartbeat(t, `{"ok":true,"desiredProfiles":[]}`))
+					case "omitted":
+						loop.handleResponse(ctx, decodeSwitchHeartbeat(t, `{"ok":true}`))
+					}
 				}
 				release()
 				synctest.Wait()
@@ -1005,8 +1032,19 @@ func TestREQRUN027OutgoingStrataSwitchLosesOwnership(t *testing.T) {
 				default:
 					t.Fatal("superseded switch did not finish")
 				}
+				if tc.directive == "omitted" {
+					if manager, problem := loop.managerSnapshot(); manager != private || problem != "unpublished install error" || !launched.Load() || len(drained) != 1 {
+						t.Fatalf("owned switch did not stop Strata and publish the legacy replacement: %T, %q", manager, problem)
+					}
+					return
+				}
 				if manager, problem := loop.managerSnapshot(); manager != outgoing || problem != "" {
-					t.Fatalf("superseded switch published a replacement: %T, %q", manager, problem)
+					t.Errorf("superseded switch published a replacement: %T, %q", manager, problem)
+				}
+				if tc.directive == "empty" {
+					if selected, ok := agent.SelectedProfile(loop.currentConfig()); ok {
+						t.Errorf("empty mesh assignment retained a selected profile: %q", selected.ID)
+					}
 				}
 				if pause == "start" {
 					if !slices.Contains(private.eventLog(), "stop") {
@@ -1021,6 +1059,163 @@ func TestREQRUN027OutgoingStrataSwitchLosesOwnership(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestREQRUN027EmptyHeartbeatPreservesLegacyOnlyAssignment(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		loop, manager, legacy, _ := legacyStrataSwitchFixture(t)
+		loop.handleResponse(context.Background(), decodeSwitchHeartbeat(t, `{"ok":true,"desiredProfiles":[]}`))
+		synctest.Wait()
+		status := loop.dashboardStatus("test")
+		if selected, ok := agent.SelectedProfile(loop.currentConfig()); !ok || selected.ID != legacy.DesiredProfiles[0].ID ||
+			loop.currentManager() != manager || status.RuntimeState != "ready" || status.Metrics.LoadedProfileID != selected.ID ||
+			slices.Contains(manager.eventLog(), "stop") || manager.restartCount() != 0 {
+			t.Fatalf("empty heartbeat disrupted a legacy-only assignment: selected=%q metrics=%+v events=%v", selected.ID, status.Metrics, manager.eventLog())
+		}
+	})
+}
+
+// Stand-in for the supervised process: resuming admission allows future
+// probes, but does not restore cached readiness. The real manager's probe
+// behavior is exercised in TestREQRUN027RestoredStrataRequiresFreshLiveProbes.
+type restorableStrataRuntime struct {
+	*strataPausedDrainRuntime
+	profile      agent.ModelProfile
+	probeAllowed bool
+}
+
+func (r *restorableStrataRuntime) MatchesProfile(p agent.ModelProfile) bool {
+	return profileKey(r.profile) == profileKey(p)
+}
+
+func (r *restorableStrataRuntime) PauseForReconcile(state string) {
+	r.probeAllowed = false
+	r.SetState(state)
+}
+
+func (r *restorableStrataRuntime) ResumeLiveProfile(p agent.ModelProfile) bool {
+	if !r.MatchesProfile(p) || r.State() == "stopped" {
+		return false
+	}
+	r.probeAllowed = true
+	r.SetState("starting")
+	return true
+}
+
+func (r *restorableStrataRuntime) freshReadyProbe() {
+	if r.probeAllowed && r.State() == "starting" {
+		r.SetState("ready")
+	}
+}
+
+func TestREQRUN027HeartbeatPreservesRestoredLiveStrataBeforeStop(t *testing.T) {
+	strata := agent.ModelProfile{ID: "strata-profile", Version: 1, Runtime: "strata", Active: true, UpstreamModel: "qwen4-35b-a3b:Balanced"}
+	legacy := agent.ModelProfile{ID: "legacy-profile", Version: 1, Runtime: "llamacpp", Active: true}
+	for _, tc := range []struct {
+		name     string
+		profiles []agent.ModelProfile
+	}{
+		{"outgoing-switch", []agent.ModelProfile{legacy}},
+		{"direct-withdrawal", []agent.ModelProfile{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				counter := &agent.ActiveCounter{}
+				base := &strataWithdrawalRuntime{RuntimeManager: newFakeMeshRuntime(counter), target: "http://127.0.0.1:4419", counter: counter, drained: make(chan int, 1)}
+				paused := &strataPausedDrainRuntime{strataWithdrawalRuntime: base, polled: make(chan struct{}), resume: make(chan struct{})}
+				outgoing := &restorableStrataRuntime{strataPausedDrainRuntime: paused, profile: strata}
+				release := sync.OnceFunc(func() { close(paused.resume) })
+				defer release()
+				cfg := agent.Config{
+					Profiles:           []agent.ModelProfile{strata},
+					ActiveProfileIDs:   []string{strata.ID},
+					RuntimeModel:       strata.UpstreamModel,
+					LlamaCppBinaryPath: filepath.Join(t.TempDir(), "not-installed"),
+				}
+				loop := newLoopForTest(t, cfg, counter, outgoing, nil, nil)
+				loop.loadState.Set(strata)
+				ctx := context.Background()
+				loop.handleResponse(ctx, agent.HeartbeatResponse{DesiredProfiles: tc.profiles})
+				synctest.Wait()
+				select {
+				case <-paused.polled:
+				default:
+					t.Fatal("switch did not reach drain")
+				}
+				if outgoing.TargetURL() != "" {
+					t.Fatal("outgoing Strata still accepts new inference while draining")
+				}
+				restored := agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{strata}}
+				loop.handleResponse(ctx, restored)
+				release()
+				synctest.Wait()
+				if outgoing.TargetURL() != "" {
+					t.Error("restoration exposed Strata before a fresh probe")
+				}
+				outgoing.freshReadyProbe()
+				assertServing := func() {
+					t.Helper()
+					status := loop.dashboardStatus("test")
+					if loop.currentManager() != outgoing || len(base.drained) != 0 || outgoing.TargetURL() != base.target ||
+						status.RuntimeState != "ready" || status.Metrics.LoadedProfileID != strata.ID {
+						t.Fatalf("restored Strata did not keep serving on its original process: target=%q stopped=%t metrics=%+v", outgoing.TargetURL(), len(base.drained) != 0, status.Metrics)
+					}
+				}
+				assertServing()
+				loop.handleResponse(ctx, restored)
+				synctest.Wait()
+				assertServing()
+			})
+		})
+	}
+}
+
+func TestREQRUN027SupersededHardMeshLLMStartDoesNotCrashAndReconciles(t *testing.T) {
+	// Select a local executable, then fail writing its model config before it
+	// can launch. This exercises the real adapter without a download or process.
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "mesh-llm"), []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	dataFile := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(dataFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		strata := agent.ModelProfile{ID: "strata-profile", Version: 1, Runtime: "strata", Active: true}
+		mesh := agent.ModelProfile{ID: "mesh-profile", Version: 1, Runtime: "meshllm", Active: true, ContextWindow: 8192, MeshLLM: agent.MeshLLMSettings{ModelRef: "test-model"}}
+		cfg := agent.Config{Profiles: []agent.ModelProfile{mesh}, ActiveProfileIDs: []string{mesh.ID}, DataDir: dataFile, MeshLLMAllowUnpinned: true, MeshLLMFlavor: "cpu"}
+		counter := &agent.ActiveCounter{}
+		outgoing := &strataWithdrawalRuntime{RuntimeManager: newFakeMeshRuntime(counter), counter: counter, drained: make(chan int, 1)}
+		loop := newLoopForTest(t, cfg, counter, outgoing, nil, nil)
+		loop.loadState.SetStarting(mesh)
+		loop.restartPending = true
+		ctx := context.Background()
+		func() {
+			defer func() {
+				if panicValue := recover(); panicValue != nil {
+					t.Errorf("superseded hard start crashed during replacement cleanup: %v", panicValue)
+				}
+			}()
+			loop.finishProfileRestartWithStarter(ctx, cfg, 0, "starting", 0, func(ctx context.Context, cfg agent.Config, p agent.ModelProfile, b *agent.MeshBootstrap) (agent.RuntimeManager, string, error) {
+				started, installError, err := startRuntimeForProfile(ctx, cfg, p, b)
+				if err == nil || !strings.Contains(err.Error(), "write mesh-llm config:") {
+					t.Fatalf("fixture did not produce the hard MeshLLM config-write failure: %v", err)
+				}
+				// Change assignment before the failed result is offered for publication.
+				loop.handleResponse(ctx, agent.HeartbeatResponse{DesiredProfiles: []agent.ModelProfile{strata}})
+				if started != nil {
+					t.Errorf("hard start returned a non-nil runtime (%T) despite not starting a process", started)
+				}
+				return started, installError, err
+			})
+		}()
+		if loop.currentManager() != outgoing || outgoing.State() != "stopped" {
+			t.Fatal("superseded result replaced or changed the stopped outgoing runtime")
+		}
+		assertFreshStrataReconcile(t, loop, outgoing)
+	})
 }
 
 func TestREQRUN027DashboardStartLeavesOutgoingStrataStoppedDuringSameProfileReload(t *testing.T) {

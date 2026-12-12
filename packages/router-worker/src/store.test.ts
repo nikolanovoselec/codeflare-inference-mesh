@@ -9,7 +9,7 @@ import { bearer, heartbeatBody, MESH_STATE_KEY_B64, mintKey, routerFixture } fro
 import { StoreScheduler } from './scheduler'
 import { D1Store, singleActiveActivation } from './store'
 import { MemoryStore, nodeFixture } from './test-helpers'
-import type { AuditEvent, ModelProfile, TokenRecord } from './types'
+import type { AuditEvent, ModelProfile, NodeRecord, TokenRecord } from './types'
 
 class FakeD1Database {
   configSelects = 0
@@ -306,6 +306,7 @@ describe('D1 store behavioral contracts', () => {
         if (timing === 'while withdrawn') expect((await operator('deactivate')).status).toBe(200)
         if (timing === 'before mesh round-trip') await addDevelopment(store)
         advanceClock()
+        let current!: NodeRecord
         const response = await overlap(() => ready({ reloadNonce: nonce, capacity: 7 }), async () => {
           if (timing === 'before mesh round-trip') {
             expect((await operator('config', { meshId: 'development' })).status).toBe(200)
@@ -314,17 +315,53 @@ describe('D1 store behavioral contracts', () => {
             if (timing === 'before withdrawal') expect((await operator('deactivate')).status).toBe(200)
             expect((await operator('activate')).status).toBe(200)
           }
+          current = (await store.getNode('node-a'))!
+          expect(current.lastSeenAt).toBeLessThan(db.statementTimeMs)
         })
         expect(response.status).toBe(200)
         expect(await response.json()).not.toHaveProperty('reloadNonce')
-        expect(await store.getNode('node-a')).toMatchObject({
-          status: 'online', inFlight: 3, capacity: 7, lastSeenAt: db.statementTimeMs, reloadNonce: ''
-        })
+        expect.soft(await store.getNode('node-a')).toEqual({ ...current, lastSeenAt: db.statementTimeMs, reloadNonce: '' })
         const blocked = await inference()
         expect.soft(blocked.status).toBe(503)
         expect.soft(await blocked.json()).toMatchObject({ error: 'no_healthy_node' })
         expect((await ready()).status).toBe(200)
         expect((await inference()).status).toBe(200)
+      }
+    )
+
+    it.each(['matching', 'replaced'] as const)(
+      'REQ-ADM-030 REQ-SCH-006 REQ-ADM-032: D1 preserves a fresh Strata report when a stale heartbeat with a %s nonce commits last', async (echo) => {
+        const { db, store, operator, ready, inference, nonceFrom, advanceClock, overlap } = await setupStrata()
+        const nonce = await nonceFrom(operator('reload'))
+        advanceClock()
+        const staleAt = db.statementTimeMs
+        let fresh!: NodeRecord
+        let expectedNonce = ''
+        const response = await overlap(() => ready({
+          reloadNonce: nonce, status: 'draining', meshIp: '100.64.1.11', inferencePort: 11434,
+          localDashboardPort: 17778, runtimeModel: 'old-model', publicModels: ['old-alias'], activeProfileIds: [], capacity: 7,
+          metrics: { runtimeKind: 'strata', runtimeState: 'starting', activeRequests: 1, apiReady: false }
+        }), async () => {
+          expect((await operator('deactivate')).status).toBe(200)
+          expect((await operator('activate')).status).toBe(200)
+          if (echo === 'replaced') expectedNonce = await nonceFrom(operator('reload'))
+          advanceClock()
+          expect((await ready()).status).toBe(200)
+          fresh = (await store.getNode('node-a'))!
+          expect(fresh.lastSeenAt).toBeGreaterThan(staleAt)
+          expect(fresh.reloadNonce).toBe(expectedNonce || nonce)
+          expect((await inference()).status).toBe(200)
+        })
+        expect(response.status).toBe(200)
+        const body = await response.json()
+        if (expectedNonce) expect.soft(body).toHaveProperty('reloadNonce', expectedNonce)
+        else expect.soft(body).not.toHaveProperty('reloadNonce')
+        expect.soft(await store.getNode('node-a')).toEqual({ ...fresh, reloadNonce: expectedNonce })
+        // The indexed lease and routing columns must agree with the preserved report.
+        expect.soft(db.sql.prepare('SELECT status, mesh_ip, inference_port, capacity, last_seen_at FROM nodes WHERE id = ?').get('node-a')).toEqual({
+          status: fresh.status, mesh_ip: fresh.meshIp, inference_port: fresh.inferencePort, capacity: fresh.capacity, last_seen_at: fresh.lastSeenAt
+        })
+        expect.soft((await inference()).status).toBe(200)
       }
     )
 

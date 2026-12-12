@@ -13,8 +13,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -257,8 +259,11 @@ func TestREQRUN027StrataDoesNotLaunchAfterStoppingDuringPreparation(t *testing.T
 		manager.mu.Unlock()
 
 		// Reconciliation withdraws admission before it drains and calls Stop.
-		// Do not call Stop here: that would mask a launch in the drain window.
-		manager.SetState("stopping")
+		// Returning to the same assignment must not revive unfinished preparation.
+		manager.PauseForReconcile("stopping")
+		if manager.ResumeLiveProfile(profile) {
+			t.Error("restoration resumed a lifetime that never launched")
+		}
 		close(resume)
 		select {
 		case launch := <-launches:
@@ -427,6 +432,111 @@ func TestREQRUN027StrataWithdrawsReadinessWhenLiveEvidenceDisagrees(t *testing.T
 			})
 		})
 	}
+}
+
+type strataProbeTransport func(*http.Request) (*http.Response, error)
+
+func (f strataProbeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestREQRUN027RestoredStrataRequiresFreshLiveProbes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const model = "qwen4-35b-a3b:Balanced"
+		const port = 4419
+		const freshContext = 393216
+		profile := strataProfileFixture(t, model, `{"modelRef":"qwen4-35b-a3b:Balanced","bindPort":4419,"drafting":"off","vision":"off"}`)
+		launches := make(chan strataLaunch, 2)
+		manager := managerWithStrataFixture(t, profile, "component:strata-q4-lite/strata-q4-lite", []string{"--model", "model.strata", "--ple-gguf", "ple.gguf"}, false, launches)
+		staleCaptured, allowStale := make(chan struct{}), make(chan struct{})
+		freshRequested, allowFresh := make(chan struct{}), make(chan struct{})
+		releaseStale := sync.OnceFunc(func() { close(allowStale) })
+		releaseFresh := sync.OnceFunc(func() { close(allowFresh) })
+		old := strataLiveFixture{model: model, modelState: "loaded", drafting: "off", instanceID: "10bf71f2392a46cc95e5f87d068a0a2e", modelContext: 327680, statusContext: 327680, loaded: true}
+		round := 0
+		// Run the manager's real probe sequence against controlled HTTP responses.
+		// The second complete observation began before the assignment changed;
+		// the third starts after restoration and cannot complete until released.
+		manager.client.Transport = strataProbeTransport(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/v1/models" {
+				round++
+				if round == 3 {
+					close(freshRequested)
+					select {
+					case <-allowFresh:
+					case <-req.Context().Done():
+						return nil, req.Context().Err()
+					}
+				}
+			}
+			live := old
+			if round >= 3 {
+				live.modelContext, live.statusContext = freshContext, freshContext
+			}
+			out := httptest.NewRecorder()
+			live.serve(out, req)
+			if round == 2 && req.URL.Path == "/v1/telemetry" {
+				close(staleCaptured)
+				select {
+				case <-allowStale:
+				case <-req.Context().Done():
+					return nil, req.Context().Err()
+				}
+			}
+			return out.Result(), nil
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		if err := manager.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer manager.Stop(context.Background())
+		defer releaseStale()
+		defer releaseFresh()
+		first := waitForStrataLaunch(t, ctx, launches)
+		publishStrataReadyFixture(t, first, port, model)
+		awaitStrata(t, ctx, "precondition: original process never served", func() bool {
+			return manager.APIReady() && manager.TargetURL() != ""
+		})
+		select {
+		case <-staleCaptured:
+		case <-ctx.Done():
+			t.Fatal("pre-restoration probe did not reach its final response")
+		}
+		manager.PauseForReconcile("stopping")
+		if !manager.ResumeLiveProfile(profile) {
+			t.Fatal("paused live process could not resume probing")
+		}
+		releaseStale()
+		select {
+		case <-freshRequested:
+		case <-ctx.Done():
+			t.Fatal("original process did not probe again after restoration")
+		}
+		if metrics := manager.Metrics(); metrics.APIReady || len(metrics.ReadyModels) != 0 || manager.TargetURL() != "" {
+			t.Errorf("restoration published pre-restoration probe evidence: %+v", metrics)
+		}
+		releaseFresh()
+		awaitStrata(t, ctx, "fresh evidence did not restore the original process", func() bool {
+			metrics := manager.Metrics()
+			return metrics.APIReady && metrics.StrataContextWindow == freshContext && slices.Equal(metrics.ReadyModels, []string{model}) && manager.TargetURL() != ""
+		})
+		select {
+		case <-first.proc.exitCh:
+			t.Fatal("restoring the assignment stopped the original process")
+		case <-launches:
+			t.Fatal("restoring the assignment launched a replacement process")
+		default:
+		}
+		// Stop authorization revokes recovery before the process receives a
+		// signal. Repeated assignment changes cannot make it resumable again.
+		manager.PauseForReconcile("stopping")
+		manager.SetState("stopping")
+		manager.PauseForReconcile("stopping")
+		if manager.ResumeLiveProfile(profile) || manager.APIReady() || manager.TargetURL() != "" {
+			t.Fatal("restoration reopened a process after Stop was authorized")
+		}
+	})
 }
 
 func TestREQRUN027StrataManagerClearsTargetOnExitAndCanRestart(t *testing.T) {

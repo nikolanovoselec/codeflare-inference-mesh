@@ -108,7 +108,11 @@ func vllmBinaryPath(ctx context.Context, cfg agent.Config) (string, string) {
 }
 
 func startMeshRuntimeManager(ctx context.Context, cfg agent.Config, profile agent.ModelProfile, bootstrap *agent.MeshBootstrap) (agent.RuntimeManager, string, error) {
-	return startMeshRuntime(ctx, cfg, profile, bootstrap)
+	manager, installError, err := startMeshRuntime(ctx, cfg, profile, bootstrap)
+	if err != nil {
+		return nil, installError, err
+	}
+	return manager, installError, nil
 }
 
 // startMeshRuntime provisions the selected mesh-llm binary and starts the

@@ -37,12 +37,14 @@ type StrataManager struct {
 }
 
 type strataLifetime struct {
- cancel context.CancelFunc
- done chan struct{}
- proc meshProcess
- target string
- blocked bool
- stopping bool
+	cancel           context.CancelFunc
+	done             chan struct{}
+	proc             meshProcess
+	target           string
+	blocked          bool
+	stopping         bool
+	assignmentPaused bool
+	observationEpoch uint64
 }
 
 var _ RuntimeManager = (*StrataManager)(nil)
@@ -63,16 +65,61 @@ func (m *StrataManager) State()string{m.mu.Lock();defer m.mu.Unlock();return m.s
 func (m *StrataManager) LastError()string{m.mu.Lock();defer m.mu.Unlock();return m.lastError}
 func (m *StrataManager) RuntimeErrorDetail()string{return m.log.Detail()}
 
-func (m *StrataManager) SetState(state string){
- m.mu.Lock();defer m.mu.Unlock()
- m.state=state
- if state!="ready"{m.clearReady();if m.lifetime!=nil{m.lifetime.blocked=true}}
+func (m *StrataManager) SetState(state string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.state = state
+	if state != "ready" {
+		m.blockLifetimeLocked()
+	}
 }
 
-func (m *StrataManager) SetFailure(err error){
- m.mu.Lock();defer m.mu.Unlock()
- m.state="failed";m.lastError=err.Error();m.clearReady()
- if m.lifetime!=nil {m.lifetime.blocked=true}
+func (m *StrataManager) SetFailure(err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.state = "failed"
+	m.lastError = err.Error()
+	m.blockLifetimeLocked()
+}
+
+func (m *StrataManager) blockLifetimeLocked() {
+	m.clearReady()
+	if run := m.lifetime; run != nil {
+		run.blocked = true
+		run.assignmentPaused = false
+	}
+}
+
+// PauseForReconcile closes ingress and revokes foreground launch pending
+// Stop authorization. Only an already-launched, unblocked process can resume.
+func (m *StrataManager) PauseForReconcile(state string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.state = state
+	m.clearReady()
+	if run := m.lifetime; run != nil {
+		if !run.blocked && !run.stopping && run.proc != nil {
+			run.assignmentPaused = true
+		}
+		run.blocked = true
+		// Probes already outside the lock cannot publish after a resume.
+		run.observationEpoch++
+	}
+}
+
+// ResumeLiveProfile reopens probing, not ingress. The agent serializes this
+// with Stop authorization; Stop and other terminal blocks revoke permission.
+func (m *StrataManager) ResumeLiveProfile(profile ModelProfile) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	run := m.lifetime
+	if run == nil || !run.assignmentPaused || run.stopping || !m.matchesProfileLocked(profile) {
+		return false
+	}
+	run.assignmentPaused = false
+	run.blocked = false
+	m.state = "starting"
+	return true
 }
 
 func (m *StrataManager) TargetURL()string{
@@ -177,6 +224,10 @@ func (m *StrataManager) run(ctx context.Context,run *strataLifetime,p ModelProfi
   case <-check.C:
    _ = proc.Kill();<-exited;runErr=fmt.Errorf("Strata readiness timed out for %s",p.UpstreamModel);return
   case <-tick.C:
+   m.mu.Lock()
+   blocked, observationEpoch := run.blocked, run.observationEpoch
+   m.mu.Unlock()
+   if blocked { continue }
    id,err:=strataReadyInstance(ready,pid.PID(),port,target,p.UpstreamModel,started)
    var live NodeMetrics
    if err==nil && instance!="" && id!=instance{err=fmt.Errorf("Strata instance changed outside agent supervision")}
@@ -185,7 +236,7 @@ func (m *StrataManager) run(ctx context.Context,run *strataLifetime,p ModelProfi
     live,err=m.pollStrataLive(ctx,target,instance,p,visionHint)
    }
    m.mu.Lock()
-   if !run.blocked {
+   if !run.blocked && run.observationEpoch == observationEpoch {
     if err!=nil{
      m.clearReady();m.state="starting";m.lastError=err.Error()
      if hasReady {check.Reset(45*time.Minute);hasReady=false}
@@ -205,7 +256,7 @@ func (m *StrataManager) Stop(ctx context.Context)error{
  run:=m.lifetime
  if run==nil{m.state="stopped";m.clearReady();m.mu.Unlock();return nil}
  if run.stopping{m.mu.Unlock();return ErrStopInProgress}
- run.stopping=true;run.blocked=true;m.state="stopping";m.clearReady()
+ run.stopping=true;m.state="stopping";m.blockLifetimeLocked()
  proc:=run.proc
  m.mu.Unlock()
  if proc==nil{run.cancel()}else if err:=proc.Signal(syscall.SIGTERM);err!=nil{_ = proc.Kill()}
@@ -320,5 +371,9 @@ func (m *StrataManager) Inflight(ctx context.Context)int{
 // generation, including same-version setting changes.
 func (m *StrataManager) MatchesProfile(p ModelProfile) bool {
  m.mu.Lock();defer m.mu.Unlock()
+ return m.matchesProfileLocked(p)
+}
+
+func (m *StrataManager) matchesProfileLocked(p ModelProfile) bool {
  return p.Runtime=="strata" && p.ID==m.profile.ID && p.Version==m.profile.Version && p.ContextWindow==m.profile.ContextWindow && p.UpstreamModel==m.profile.UpstreamModel && p.SourceMode==m.profile.SourceMode && p.MeshLLM.Split==m.profile.MeshLLM.Split && reflect.DeepEqual(p.Strata,m.profile.Strata)
 }

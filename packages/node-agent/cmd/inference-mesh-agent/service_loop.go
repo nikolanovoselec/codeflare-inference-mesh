@@ -46,12 +46,13 @@ type agentUpdater interface {
 // metrics assembly, the heartbeat exchange, desired-profile and mesh
 // bootstrap reconciliation, and the router-driven self-update.
 type serviceLoop struct {
-	serviceCtx        context.Context
-	strataDeactivated atomic.Bool
-	configPath        string
-	stateMu           *sync.RWMutex
-	cfg               *agent.Config
-	assignmentEpoch   uint64 // guarded by stateMu; invalidates pending Strata restarts
+	serviceCtx          context.Context
+	strataDeactivated   atomic.Bool
+	configPath          string
+	stateMu             *sync.RWMutex
+	cfg                 *agent.Config
+	assignmentEpoch     uint64 // guarded by stateMu; invalidates pending Strata restarts
+	restoredStrataEpoch uint64 // guarded by stateMu; protects an in-place recovery from stale cleanup
 	// manager is the CURRENT runtime manager. Runtime-mode switches replace it, so
 	// every consumer (dashboard, proxy, controls, shutdown) must go through
 	// currentManager()/setManager — a startup-captured copy goes stale and reports

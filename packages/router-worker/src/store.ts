@@ -314,33 +314,43 @@ export class D1Store implements Store {
   }
 
   async updateNodeHeartbeat(update: NodeHeartbeatUpdate, verifier: string | undefined, generation: string | undefined, legacy?: LegacyNodeCredential): Promise<NodeRecord | undefined> {
-    const { id, displayName, metrics, reloadNonceEcho, ...fields } = update
+    const { id, displayName, metrics, reloadNonceEcho, lastSeenAt, ...fields } = update
     const strataReport = update.runtime === 'strata' || metrics?.runtimeKind === 'strata'
     const metricsJson = metrics === undefined ? null : JSON.stringify(metrics)
     const now = this.now()
-    // An obsolete Strata report cannot renew readiness; the same write still
-    // applies lease fields and retires a matching nonce. Only legacy-to-legacy
-    // heartbeats can omit and retain metrics. Check legacy credential expiry
-    // in D1 when the UPDATE executes, in integer milliseconds.
-    const row = await this.db.prepare(`UPDATE nodes SET node_json = json_patch(
-        CASE WHEN ? = 1 AND (json_extract(node_json, '$._membershipGeneration') IS NOT ?
-            OR json_extract(node_json, '$.deactivated') = 1) THEN json_remove(node_json, '$.metrics')
-          WHEN ? IS NOT NULL THEN json_set(node_json, '$.metrics', json(?))
-          WHEN ? = 'strata' OR json_extract(node_json, '$.runtime') = 'strata'
-            OR json_extract(node_json, '$.metrics.runtimeKind') = 'strata' THEN json_remove(node_json, '$.metrics')
-          ELSE node_json END,
-        json_patch(?, json_object(
-          'displayName', coalesce(nullif(json_extract(node_json, '$.displayName'), ''), ?),
-          'reloadNonce', CASE WHEN json_extract(node_json, '$.reloadNonce') = ? THEN '' ELSE NULL END
-        ))
-      ), status = ?, mesh_ip = ?, inference_port = ?, capacity = ?, last_seen_at = ?, updated_at = ?
+    // An obsolete Strata heartbeat may renew the lease and acknowledge reload,
+    // but cannot change the current report. Evaluate both against the row at
+    // execution and use the same lease for the JSON and the indexed column.
+    const row = await this.db.prepare(`UPDATE nodes SET
+      (node_json, status, mesh_ip, inference_port, capacity, last_seen_at, updated_at) = (
+        SELECT json_set(json_patch(
+          CASE WHEN stale THEN node_json ELSE json_patch(
+            CASE WHEN ? IS NOT NULL THEN json_set(node_json, '$.metrics', json(?))
+              WHEN ? = 'strata' OR json_extract(node_json, '$.runtime') = 'strata'
+                OR json_extract(node_json, '$.metrics.runtimeKind') = 'strata' THEN json_remove(node_json, '$.metrics')
+              ELSE node_json END,
+            json_patch(?, json_object('displayName', coalesce(nullif(json_extract(node_json, '$.displayName'), ''), ?)))
+          ) END,
+          CASE WHEN json_extract(node_json, '$.reloadNonce') = ? THEN '{"reloadNonce":""}' ELSE '{}' END
+        ), '$.lastSeenAt', lease),
+        CASE WHEN stale THEN status ELSE ? END,
+        CASE WHEN stale THEN mesh_ip ELSE ? END,
+        CASE WHEN stale THEN inference_port ELSE ? END,
+        CASE WHEN stale THEN capacity ELSE ? END,
+        lease, ?
+        FROM (
+          SELECT stale, CASE WHEN stale THEN max(last_seen_at, reported_at) ELSE reported_at END AS lease
+          FROM (SELECT ? AS reported_at, ? = 1 AND (
+            json_extract(node_json, '$._membershipGeneration') IS NOT ? OR json_extract(node_json, '$.deactivated') IS 1
+          ) AS stale)
+        )
+      )
       WHERE id = ? AND status <> 'revoked' AND json_extract(node_json, '$.nodeTokenVerifier') IS ?
         ${legacy ? `AND ${legacyNodeCredentialCurrent("CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER)")}` : ''}
       RETURNING node_json, in_flight`)
-      .bind(strataReport ? 1 : 0, generation ?? null, metricsJson, metricsJson, update.runtime,
-        JSON.stringify(fields), displayName, reloadNonceEcho || null,
-        update.status, update.meshIp, update.inferencePort, update.capacity, update.lastSeenAt, now, id, verifier ?? null,
-        ...(legacy ? legacyCredentialBindings(legacy, id) : []))
+      .bind(metricsJson, metricsJson, update.runtime, JSON.stringify(fields), displayName, reloadNonceEcho || null,
+        update.status, update.meshIp, update.inferencePort, update.capacity, now, lastSeenAt, strataReport ? 1 : 0, generation ?? null,
+        id, verifier ?? null, ...(legacy ? legacyCredentialBindings(legacy, id) : []))
       .first<NodeRow>()
     return row ? nodeFromRow(row) : undefined
   }
