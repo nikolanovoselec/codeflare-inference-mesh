@@ -1,7 +1,8 @@
 import { DEFAULT_MESH_ID, meshAliasFor } from './meshes'
-import { normalizeModelProfile, STABLE_PUBLIC_MODEL } from './profiles'
+import { nodeMeshId, normalizeModelProfile, STABLE_PUBLIC_MODEL } from './profiles'
+import { membershipGeneration } from './types'
 import type { EncryptedEnvelope } from './mesh-crypto'
-import type { AuditEvent, CredentialKind, DirectSessionRecord, MeshStateReporter, ModelProfile, NodeHeartbeatUpdate, NodeOperatorPatch, NodeRecord, Store, TokenRecord } from './types'
+import type { AuditEvent, CredentialKind, DirectSessionRecord, MeshStateReporter, ModelProfile, NodeHeartbeatUpdate, NodeOperatorPatch, NodeOperatorResult, NodeRecord, Store, TokenRecord } from './types'
 
 // The host gate reads these two config keys on every request; cache them
 // per D1 binding with a short TTL so the hot path avoids two D1 round-trips.
@@ -187,17 +188,36 @@ export class D1Store implements Store {
 
   async upsertNode(node: NodeRecord): Promise<void> {
     await this.db.prepare('INSERT OR REPLACE INTO nodes (id, node_json, status, mesh_ip, inference_port, in_flight, capacity, last_seen_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .bind(node.id, JSON.stringify(node), node.status, node.meshIp, node.inferencePort, node.inFlight, node.capacity, node.lastSeenAt, this.now())
+      .bind(node.id, JSON.stringify({ ...node, _membershipGeneration: node[membershipGeneration] }), node.status, node.meshIp, node.inferencePort, node.inFlight, node.capacity, node.lastSeenAt, this.now())
       .run()
   }
 
-  async patchNodeOperator(nodeId: string, patch: NodeOperatorPatch, expectedMeshId?: string): Promise<NodeRecord | undefined> {
-    const row = await this.db.prepare(`UPDATE nodes SET node_json = json_patch(node_json, ?), updated_at = ?
-      WHERE id = ? AND status <> 'revoked'
-        AND (? IS NULL OR coalesce(json_extract(node_json, '$.meshId'), '${DEFAULT_MESH_ID}') = ?)
-      RETURNING node_json, in_flight`)
-      .bind(JSON.stringify(patch), this.now(), nodeId, expectedMeshId ?? null, expectedMeshId ?? null).first<NodeRow>()
-    return row ? nodeFromRow(row) : undefined
+  async patchNodeOperator(nodeId: string, patch: NodeOperatorPatch): Promise<NodeOperatorResult | undefined> {
+    const changesMembership = patch.meshId !== undefined || patch.deactivated !== undefined
+    for (;;) {
+      const current = changesMembership ? await this.getNode(nodeId) : undefined
+      if (changesMembership && (!current || current.status === 'revoked')) return undefined
+      const fromMesh = current ? nodeMeshId(current) : undefined
+      const moved = patch.meshId !== undefined && patch.meshId !== fromMesh
+      const taintChanged = patch.deactivated !== undefined && patch.deactivated !== (current?.deactivated === true)
+      const generation = current?.[membershipGeneration]
+      const fields = moved || taintChanged ? { ...patch, _membershipGeneration: crypto.randomUUID() } : patch
+      // Match the source generation at commit, not just its mesh: an overlapping
+      // withdrawal may have returned to the same mesh since the read.
+      const row = await this.db.prepare(`UPDATE nodes SET node_json = json_patch(node_json, ?), updated_at = ?
+        WHERE id = ? AND status <> 'revoked' AND (? = 0 OR (
+          json_extract(node_json, '$._membershipGeneration') IS ?
+          AND json_extract(node_json, '$.nodeTokenVerifier') IS ?))
+        RETURNING node_json, in_flight`)
+        .bind(JSON.stringify(fields), this.now(), nodeId, changesMembership ? 1 : 0, generation ?? null, current?.nodeTokenVerifier ?? null)
+        .first<NodeRow>()
+      if (row) return {
+        node: nodeFromRow(row),
+        ...(moved && fromMesh !== undefined ? { departed: { generation, meshId: fromMesh } }
+          : taintChanged && patch.deactivated ? { departed: { generation } } : {})
+      }
+      if (!changesMembership) return undefined
+    }
   }
 
   async updateNodeHeartbeat(update: NodeHeartbeatUpdate, verifier: string | undefined): Promise<NodeRecord | undefined> {
@@ -244,11 +264,12 @@ export class D1Store implements Store {
       .run()
   }
 
-  async revokeNode(nodeId: string, now: number): Promise<void> {
-    await this.db.prepare(`UPDATE nodes SET node_json = json_remove(
+  async revokeNode(nodeId: string, now: number): Promise<NodeRecord | undefined> {
+    const row = await this.db.prepare(`UPDATE nodes SET node_json = json_remove(
         json_set(node_json, '$.status', 'revoked', '$.failurePenaltyUntil', ?), '$.nodeTokenVerifier', '$.upstreamTokenVerifier'),
-      status = 'revoked', updated_at = ? WHERE id = ?`)
-      .bind(now + 31536000000, this.now(), nodeId).run()
+      status = 'revoked', updated_at = ? WHERE id = ? RETURNING node_json, in_flight`)
+      .bind(now + 31536000000, this.now(), nodeId).first<NodeRow>()
+    return row ? nodeFromRow(row) : undefined
   }
 
   async deleteNode(nodeId: string): Promise<void> {
@@ -284,6 +305,7 @@ export class D1Store implements Store {
       WHERE id = ? AND status <> 'revoked' AND last_seen_at = ?
         AND json_extract(node_json, '$.deactivated') IS NOT 1
         AND json_extract(node_json, '$.nodeTokenVerifier') IS ?
+        AND json_extract(node_json, '$._membershipGeneration') IS ?
         AND json_extract(node_json, '$.runtime') = 'meshllm'
         AND coalesce(json_extract(node_json, '$.meshId'), '${DEFAULT_MESH_ID}') = ?
         AND EXISTS (SELECT 1 FROM json_each(node_json, '$.activeProfileIds') WHERE value = ?))` : ''
@@ -293,7 +315,7 @@ export class D1Store implements Store {
       SELECT ?, ?, ? WHERE (SELECT value_json FROM router_config WHERE key = ?) IS ? ${eligibility}
       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`)
       .bind(key, JSON.stringify(value), this.now(), key, expected === undefined ? null : JSON.stringify(expected),
-        ...(reporter ? [reporter.id, reporter.lastSeenAt, reporter.nodeTokenVerifier ?? null, reporter.meshId, profileId] : []))
+        ...(reporter ? [reporter.id, reporter.lastSeenAt, reporter.nodeTokenVerifier ?? null, reporter[membershipGeneration] ?? null, reporter.meshId, profileId] : []))
       .run()
     return result.meta.changes === 1
   }
@@ -405,8 +427,8 @@ function tokenFromRow(row: TokenRow): TokenRecord {
 }
 
 function nodeFromRow(row: NodeRow): NodeRecord {
-  const node = parseJson<NodeRecord>(row.node_json)
-  return { ...node, inFlight: row.in_flight }
+  const { _membershipGeneration, ...node } = parseJson<NodeRecord & { _membershipGeneration?: string }>(row.node_json)
+  return { ...node, inFlight: row.in_flight, ...(_membershipGeneration ? { [membershipGeneration]: _membershipGeneration } : {}) }
 }
 
 export const DEFAULT_PROFILES_SEEDED_KEY = 'default_profiles_seeded'

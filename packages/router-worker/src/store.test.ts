@@ -1,7 +1,9 @@
 import { readFileSync } from 'node:fs'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { describe, expect, it } from 'vitest'
-import { hashToken } from './auth'
+import { createTokenRecord, hashToken } from './auth'
+import { encryptJson, importMeshStateKey } from './mesh-crypto'
+import type { MeshStateRecord } from './mesh-state'
 import { buildCustomProfile, buildDuplicateProfile, DEFAULT_MODEL_PROFILES, nodeMeshId, profileMeshId } from './profiles'
 import { bearer, heartbeatBody, MESH_STATE_KEY_B64, mintKey, routerFixture } from './router-test-support'
 import { StoreScheduler } from './scheduler'
@@ -19,6 +21,21 @@ class FakeD1Database {
   beforeProfileWrite?: () => Promise<void>
   beforeNodeWrite?: () => Promise<void>
   beforeMeshWrite?: () => Promise<void>
+  afterConfigRead?: (key: string) => Promise<void> | undefined
+
+  pauseConfigRead(key: string, occurrence: number) {
+    let entered!: () => void
+    let release!: () => void
+    const pending = new Promise<void>((resolve) => { entered = resolve })
+    const resumed = new Promise<void>((resolve) => { release = resolve })
+    this.afterConfigRead = (readKey) => {
+      if (readKey !== key || --occurrence !== 0) return
+      delete this.afterConfigRead
+      entered()
+      return resumed
+    }
+    return { pending, release }
+  }
 
   constructor() {
     this.sql.exec(readFileSync(new URL('../migrations/0001_initial.sql', import.meta.url), 'utf8'))
@@ -118,7 +135,11 @@ class FakeD1Statement {
       if (!this.query.startsWith('SELECT')) await this.waitForWrite('beforeNodeWrite')
       return { ...ok(), results: this.db.sql.prepare(this.query).all(...this.values as SQLInputValue[]) as T[] } as D1Result<T>
     }
-    return { ...ok(), results: this.selectRows() as T[] } as D1Result<T>
+    const results = this.selectRows() as T[]
+    if (this.query === 'SELECT value_json FROM router_config WHERE key = ?') {
+      await this.db.afterConfigRead?.(text(this.values[0]))
+    }
+    return { ...ok(), results } as D1Result<T>
   }
 
   private async waitForWrite(slot: 'beforeProfileWrite' | 'beforeNodeWrite' | 'beforeMeshWrite'): Promise<void> {
@@ -227,6 +248,14 @@ describe('D1 store behavioral contracts', () => {
   })
 
   describe('D1 node directive ownership', () => {
+    const meshConfigKey = `mesh_state:${DEFAULT_MODEL_PROFILES[0]!.id}`
+    const development = { ...DEFAULT_MODEL_PROFILES[0]!, id: 'dev-meshllm', meshId: 'development', publicAliases: ['codeflare-mesh-development'] }
+
+    async function addDevelopment(store: D1Store) {
+      await store.putConfig('meshes', [{ name: 'Development', createdAt: 1 }])
+      await store.setProfile(development)
+    }
+
     async function setup() {
       const db = new FakeD1Database()
       let clock = 1_700_000_000_000
@@ -253,12 +282,13 @@ describe('D1 store behavioral contracts', () => {
         return reloadNonce
       }
       const advanceClock = () => { clock++ }
-      const meshTokenCount = async (profileId = 'mesh-smoke-qwen25-1.5b') => {
+      const meshHealth = async (profileId = DEFAULT_MODEL_PROFILES[0]!.id) => {
         const response = await router(new Request('https://router.test/admin/status', { headers: bearer('admin-secret') }))
         expect(response.status).toBe(200)
-        const { meshHealth } = await response.json() as { meshHealth: { profileId: string; tokenCount: number }[] }
-        return meshHealth.find((entry) => entry.profileId === profileId)?.tokenCount
+        const body = await response.json() as { meshHealth: { profileId: string; tokenCount: number; seedNodeId?: string }[] }
+        return body.meshHealth.find((entry) => entry.profileId === profileId)
       }
+      const meshTokenCount = async (profileId?: string) => (await meshHealth(profileId))?.tokenCount
       // Let the competing operation complete at the database write boundary, not after a timer.
       async function overlap(write: () => Promise<Response>, competing: () => Promise<unknown>, at: 'node' | 'mesh' = 'node') {
         const boundary = at === 'mesh' ? db.pauseNextMeshWrite() : db.pauseNextNodeWrite()
@@ -273,7 +303,7 @@ describe('D1 store behavioral contracts', () => {
         }
         return pending
       }
-      return { store, router, postAdmin, operator, heartbeat, unregister, nonceFrom, advanceClock, overlap, meshTokenCount }
+      return { db, store, router, postAdmin, operator, heartbeat, unregister, nonceFrom, advanceClock, overlap, meshHealth, meshTokenCount }
     }
 
     it('REQ-ADM-032 REQ-NODE-012 delivers a concurrent replacement instead of retiring it on an older echo', async () => {
@@ -321,18 +351,14 @@ describe('D1 store behavioral contracts', () => {
         expect(await nonceFrom(heartbeat(invite))).toBe(nonce)
         expect(await meshTokenCount()).toBe(1)
       }
-      const development = { ...DEFAULT_MODEL_PROFILES[0]!, id: 'dev-meshllm', meshId: 'development', publicAliases: ['codeflare-mesh-development'] }
-      if (action === 'reassign') {
-        await store.putConfig('meshes', [{ name: 'Development', createdAt: 1 }])
-        await store.setProfile(development)
-      }
+      if (action === 'reassign') await addDevelopment(store)
       const result = await overlap(() => heartbeat({ ...invite, meshToken: 'late-invite' }), async () => {
         const withdrawn = action === 'reassign' ? await operator('config', { meshId: 'development' }) : await operator(action)
         expect(withdrawn.status).toBe(200)
         expect(await meshTokenCount()).toBe(0)
       }, 'mesh')
       expect(await meshTokenCount()).toBe(0)
-      const body = await result.json()
+      const body = await result.json() as { desiredProfiles: ModelProfile[] }
       if (action === 'revoke') {
         expect(result.status).toBe(404)
         expect(body).toMatchObject({ error: 'unknown_node' })
@@ -346,6 +372,142 @@ describe('D1 store behavioral contracts', () => {
           expect(body.desiredProfiles.map((profile: ModelProfile) => profile.id)).toEqual([development.id])
         }
       }
+    })
+
+    async function atConfigRead(db: FakeD1Database, key: string, occurrence: number, write: () => Promise<Response>, competing: () => Promise<void>) {
+      const boundary = db.pauseConfigRead(key, occurrence)
+      const pending = write()
+      await Promise.race([boundary.pending, pending.then((response) => {
+        throw new Error(`Request finished before reading ${key}: ${response.status}`)
+      })])
+      try {
+        await competing()
+      } finally {
+        boundary.release()
+      }
+      return pending
+    }
+
+    it.each([
+      ['deactivate/activate', 'mesh'], ['move away/back', 'mesh'],
+      ['deactivate/activate', 'node'], ['move away/back', 'node']
+    ] as const)('REQ-ADM-030 REQ-SCH-006 discards first invites across %s at the %s write and admits a fresh report', async (transition, boundary) => {
+      const { store, operator, heartbeat, advanceClock, overlap, meshTokenCount } = await setup()
+      await addDevelopment(store)
+      const result = await overlap(() => heartbeat({ meshToken: 'pre-withdrawal' }), async () => {
+        if (transition === 'move away/back') {
+          expect((await operator('config', { meshId: 'development' })).status).toBe(200)
+          expect((await operator('config', { meshId: 'default' })).status).toBe(200)
+        } else {
+          expect((await operator('deactivate')).status).toBe(200)
+          expect((await operator('activate')).status).toBe(200)
+        }
+      }, boundary)
+      expect(result.status).toBe(200)
+      expect(await result.json()).not.toHaveProperty('meshBootstrap')
+      expect(await meshTokenCount()).toBe(0)
+      expect(await meshTokenCount(development.id)).toBe(0)
+      advanceClock()
+      expect(await (await heartbeat({ meshToken: 'fresh-invite' })).json()).toMatchObject({ meshBootstrap: { action: 'create' } })
+      expect(await meshTokenCount()).toBe(1)
+      await store.upsertNode(nodeFixture({ id: 'node-b', nodeTokenVerifier: await hashToken('node-secret') }))
+      expect(await (await heartbeat({ nodeId: 'node-b' })).json()).toMatchObject({ meshBootstrap: { action: 'join', joinTokens: ['fresh-invite'] } })
+    })
+
+    async function installLegacyMesh(store: D1Store) {
+      const state: MeshStateRecord = {
+        rotation: 0, meshId: 'old-runtime-mesh', seedNodeId: 'node-a', seedElectedAt: 1_700_000_000_000,
+        tokens: [{ nodeId: 'node-a', token: 'legacy-invite', updatedAt: 1_700_000_000_000 }]
+      }
+      await store.putConfig(meshConfigKey, await encryptJson(await importMeshStateKey(MESH_STATE_KEY_B64), state))
+    }
+
+    it.each(['deactivate', 'reassign'] as const)('REQ-ADM-030 REQ-SCH-006 %s removes an unmarked encrypted invite and seed', async (action) => {
+      const { store, operator, heartbeat, meshHealth } = await setup()
+      await addDevelopment(store)
+      await installLegacyMesh(store)
+      expect(await (await heartbeat()).json()).toMatchObject({ meshBootstrap: { action: 'create' } })
+      expect((await (action === 'deactivate' ? operator('deactivate') : operator('config', { meshId: 'development' }))).status).toBe(200)
+      const mesh = await meshHealth()
+      expect(mesh).toMatchObject({ tokenCount: 0 })
+      expect(mesh).not.toHaveProperty('seedNodeId')
+      await store.upsertNode(nodeFixture({ id: 'node-b', nodeTokenVerifier: await hashToken('node-secret') }))
+      expect(await (await heartbeat({ nodeId: 'node-b' })).json()).toMatchObject({ meshBootstrap: { action: 'create' } })
+    })
+
+    it.each(['deactivate', 'reassign'] as const)('REQ-ADM-030 REQ-SCH-006 retried %s cleanup preserves the replacement invite and seed', async (action) => {
+      const { store, operator, heartbeat, advanceClock, overlap, meshHealth } = await setup()
+      await addDevelopment(store)
+      await installLegacyMesh(store)
+      const invite = action === 'deactivate' ? 'legacy-invite' : 'replacement-invite'
+      const departed = await overlap(() => action === 'deactivate' ? operator('deactivate') : operator('config', { meshId: 'development' }), async () => {
+        expect((await (action === 'deactivate' ? operator('activate') : operator('config', { meshId: 'default' }))).status).toBe(200)
+        advanceClock()
+        const fresh = await heartbeat({ meshToken: invite, meshId: 'new-runtime-mesh' })
+        expect(fresh.status).toBe(200)
+        expect(await fresh.json()).toMatchObject({ meshBootstrap: { action: 'create' } })
+      }, 'mesh')
+      expect(departed.status).toBe(200)
+      expect(await meshHealth()).toMatchObject({ tokenCount: 1, seedNodeId: 'node-a' })
+      await store.upsertNode(nodeFixture({ id: 'node-b', nodeTokenVerifier: await hashToken('node-secret') }))
+      expect(await (await heartbeat({ nodeId: 'node-b' })).json()).toMatchObject({ meshBootstrap: { action: 'join', meshId: 'new-runtime-mesh', joinTokens: [invite] } })
+    })
+
+    it.each(['new invite', 'unchanged invite'] as const)('REQ-SCH-006 REQ-ADM-030 suppresses bootstrap if deactivated during the bootstrap read (%s)', async (mode) => {
+      const { db, store, operator, heartbeat, nonceFrom } = await setup()
+      const nonce = await nonceFrom(operator('reload'))
+      await store.upsertNode(nodeFixture({ id: 'node-b', nodeTokenVerifier: await hashToken('node-secret') }))
+      expect((await heartbeat({ nodeId: 'node-b', meshToken: 'peer-invite' })).status).toBe(200)
+      if (mode === 'unchanged invite') expect((await heartbeat({ meshToken: 'own-invite' })).status).toBe(200)
+      const result = await atConfigRead(db, meshConfigKey, 2, () => heartbeat({ meshToken: 'own-invite' }), async () => {
+        expect((await operator('deactivate')).status).toBe(200)
+      })
+      expect(result.status).toBe(200)
+      const body = await result.json()
+      expect(body).toMatchObject({ ok: true, deactivated: true, desiredProfiles: [] })
+      expect(body).not.toHaveProperty('meshBootstrap')
+      expect(body).not.toHaveProperty('reloadNonce')
+      expect((await store.getNode('node-a'))?.reloadNonce).toBe(nonce)
+    })
+
+    it('REQ-SCH-006 REQ-ADM-032 rechecks assignment and nonce after a direct heartbeat without publication', async () => {
+      const { db, store, operator, heartbeat, nonceFrom } = await setup()
+      await addDevelopment(store)
+      await nonceFrom(operator('reload'))
+      let replacement = ''
+      const result = await atConfigRead(db, 'desired_agent_version', 1, () => heartbeat({ runtime: 'strata' }), async () => {
+        expect((await operator('config', { meshId: 'development' })).status).toBe(200)
+        replacement = await nonceFrom(operator('reload'))
+      })
+      expect(result.status).toBe(200)
+      const body = await result.json() as { desiredProfiles: ModelProfile[]; reloadNonce?: string }
+      expect(body.desiredProfiles.map((profile) => profile.id)).toEqual([development.id])
+      expect(body.reloadNonce).toBe(replacement)
+      expect(body).not.toHaveProperty('meshBootstrap')
+    })
+
+    it.each([
+      ['revoke', 404, 'unknown_node'], ['replace enrollment', 401, 'unauthorized'], ['revoke legacy credential', 401, 'unauthorized']
+    ] as const)('REQ-SEC-006 validates current enrollment after the bootstrap read (%s)', async (change, status, error) => {
+      const { db, store, operator, heartbeat } = await setup()
+      await store.upsertNode(nodeFixture({ id: 'node-b', nodeTokenVerifier: await hashToken('node-secret') }))
+      expect((await heartbeat({ nodeId: 'node-b', meshToken: 'peer-invite' })).status).toBe(200)
+      const legacy = await createTokenRecord('node', 'node-secret', 1, 'node-a')
+      if (change === 'revoke legacy credential') {
+        await store.upsertNode(nodeFixture())
+        await store.putToken(legacy)
+      }
+      const result = await atConfigRead(db, meshConfigKey, 2, heartbeat, async () => {
+        if (change === 'replace enrollment') {
+          await store.upsertNode(nodeFixture({ nodeTokenVerifier: await hashToken('replacement-secret') }))
+        } else if (change === 'revoke legacy credential') {
+          await store.revokeToken('node', legacy.id, 2)
+        } else {
+          expect((await operator('revoke')).status).toBe(200)
+        }
+      })
+      expect(result.status).toBe(status)
+      expect(await result.json()).toEqual({ error })
     })
 
     it('REQ-ADM-030 REQ-NODE-011 a late heartbeat cannot overwrite another node’s invite withdrawal', async () => {
@@ -370,9 +532,7 @@ describe('D1 store behavioral contracts', () => {
 
     it.each(['console', 'API'] as const)('REQ-SCH-006 the %s commits an explicit assignment that matched the earlier read', async (surface) => {
       const { store, router, operator, heartbeat, advanceClock, overlap, meshTokenCount } = await setup()
-      await store.putConfig('meshes', [{ name: 'Development', createdAt: 1 }])
-      const development = { ...DEFAULT_MODEL_PROFILES[0]!, id: 'dev-meshllm', meshId: 'development', publicAliases: ['codeflare-mesh-development'] }
-      await store.setProfile(development)
+      await addDevelopment(store)
       const { token } = await mintKey(router)
       const assignDefault = () => surface === 'console'
         ? operator('config', { meshId: 'default', displayName: 'Renamed' })
@@ -387,7 +547,7 @@ describe('D1 store behavioral contracts', () => {
         expect(await meshTokenCount(development.id)).toBe(1)
       })
       expect(result.status).toBe(200)
-      const body = await result.json()
+      const body = await result.json() as { node?: unknown }
       expect(surface === 'console' ? body : body.node).toMatchObject({ meshId: 'default', displayName: 'Renamed' })
       expect(await store.getNode('node-a')).toMatchObject({ meshId: 'default' })
       expect(await meshTokenCount(development.id)).toBe(0)

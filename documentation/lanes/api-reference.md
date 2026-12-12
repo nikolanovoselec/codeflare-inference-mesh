@@ -136,7 +136,7 @@ POST /node/heartbeat
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | Node lease, metrics, and mesh token set are refreshed. | `ok`, `desiredProfiles`, optional `meshBootstrap`, optional `desiredAgentVersion`, `desiredRuntimeVersions`, optional `reloadNonce` (current reload directive), and `deactivated: true` when deactivated. |
+| `200` | The node lease and reported metrics are refreshed. A current, eligible MeshLLM report can also update its mesh invite. | `ok`, `desiredProfiles`, optional `meshBootstrap`, optional `desiredAgentVersion`, `desiredRuntimeVersions`, optional `reloadNonce` (current reload directive), and `deactivated: true` when deactivated. |
 | `400` | `nodeId` is missing. | `{ "error": "invalid_heartbeat" }` |
 | `401` | Node token is invalid. | `{ "error": "unauthorized" }` |
 | `403` | Node is revoked and cannot restore eligibility. | `{ "error": "node_revoked" }` |
@@ -677,7 +677,7 @@ POST /api/v1/nodes/{id}/reconfigure
 
 ### POST /api/v1/nodes/{id}/deactivate
 
-Deactivates a node: it stays a mesh participant and keeps heartbeating, but is told to run no model and is excluded from inference selection. Reversible with `activate`. Requires an automation key.
+Deactivates a node: it stays enrolled and keeps heartbeating, but its runtime invite is withdrawn and it is excluded from inference selection. Reversible with `activate`. Requires an automation key.
 
 ```http
 POST /api/v1/nodes/{id}/deactivate

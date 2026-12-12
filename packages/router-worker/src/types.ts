@@ -315,7 +315,11 @@ export interface LastSpeedTestSummary {
   readonly cacheTokens?: number
 }
 
+// Symbol-keyed so internal membership data survives copies but never enters wire JSON.
+export const membershipGeneration = Symbol('membership generation')
+
 export interface NodeRecord {
+  readonly [membershipGeneration]?: string
   readonly id: string
   readonly displayName: string
   readonly meshIp: string
@@ -428,7 +432,18 @@ export type NodeHeartbeatUpdate = Pick<NodeRecord,
   readonly reloadNonceEcho?: string
 }
 
-export type MeshStateReporter = Pick<NodeRecord, 'id' | 'nodeTokenVerifier' | 'lastSeenAt'> & { readonly meshId: string }
+export interface DepartedMembership {
+  /** Undefined identifies the initial membership of a row predating generations. */
+  readonly generation: string | undefined
+  readonly meshId?: string
+}
+
+export interface NodeOperatorResult {
+  readonly node: NodeRecord
+  readonly departed?: DepartedMembership
+}
+
+export type MeshStateReporter = Pick<NodeRecord, 'id' | 'nodeTokenVerifier' | 'lastSeenAt' | typeof membershipGeneration> & { readonly meshId: string }
 
 export interface Store {
   seedDefaultProfiles(profiles: readonly ModelProfile[]): Promise<void>
@@ -444,14 +459,14 @@ export interface Store {
   listNodes(now: number): Promise<readonly NodeRecord[]>
   getNode(nodeId: string): Promise<NodeRecord | undefined>
   upsertNode(node: NodeRecord): Promise<void>
-  /** Patch an existing non-revoked row, optionally only from the expected mesh. */
-  patchNodeOperator(nodeId: string, patch: NodeOperatorPatch, expectedMeshId?: string): Promise<NodeRecord | undefined>
+  /** Patch an existing non-revoked row and return any membership it withdrew. */
+  patchNodeOperator(nodeId: string, patch: NodeOperatorPatch): Promise<NodeOperatorResult | undefined>
   /** Agent writes must still match the verifier observed during authentication. */
   updateNodeHeartbeat(update: NodeHeartbeatUpdate, verifier: string | undefined): Promise<NodeRecord | undefined>
   unregisterNode(nodeId: string, now: number, verifier: string | undefined): Promise<boolean>
   getDirectSession(affinityKey: string): Promise<DirectSessionRecord | undefined>
   putDirectSession(session: DirectSessionRecord): Promise<void>
-  revokeNode(nodeId: string, now: number): Promise<void>
+  revokeNode(nodeId: string, now: number): Promise<NodeRecord | undefined>
   deleteNode(nodeId: string): Promise<void>
   getToken(kind: CredentialKind, id: string): Promise<TokenRecord | undefined>
   putToken(token: TokenRecord): Promise<void>

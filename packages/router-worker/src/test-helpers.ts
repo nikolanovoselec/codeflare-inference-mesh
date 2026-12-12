@@ -1,7 +1,8 @@
 import { nodeMeshId, normalizeModelProfile } from './profiles'
+import { membershipGeneration } from './types'
 import type { EncryptedEnvelope } from './mesh-crypto'
 import { DEFAULT_PROFILES_SEEDED_KEY, OPERATIONAL_EVENT_CHURN_TYPES, overlappingProfileClaims, seedDefaultActivation, singleActiveActivation } from './store'
-import type { AuditEvent, CredentialKind, DirectSessionRecord, MeshStateReporter, ModelProfile, NodeHeartbeatUpdate, NodeOperatorPatch, NodeRecord, Store, TokenRecord } from './types'
+import type { AuditEvent, CredentialKind, DirectSessionRecord, MeshStateReporter, ModelProfile, NodeHeartbeatUpdate, NodeOperatorPatch, NodeOperatorResult, NodeRecord, Store, TokenRecord } from './types'
 
 export class MemoryStore implements Store {
   private readonly profiles = new Map<string, { readonly profile: ModelProfile; readonly incarnation: string }>()
@@ -104,15 +105,21 @@ export class MemoryStore implements Store {
     this.directSessions.set(session.affinityKey, session)
   }
 
-  async patchNodeOperator(nodeId: string, patch: NodeOperatorPatch, expectedMeshId?: string): Promise<NodeRecord | undefined> {
+  async patchNodeOperator(nodeId: string, patch: NodeOperatorPatch): Promise<NodeOperatorResult | undefined> {
     const existing = this.nodes.get(nodeId)
-    if (!existing || existing.status === 'revoked' || (expectedMeshId !== undefined && nodeMeshId(existing) !== expectedMeshId)) return undefined
+    if (!existing || existing.status === 'revoked') return undefined
     const { maxVramGbOverride: priorOverride, ...prior } = existing
     const { maxVramGbOverride = priorOverride, ...fields } = patch
+    const generation = existing[membershipGeneration]
+    const fromMesh = nodeMeshId(existing)
+    const moved = patch.meshId !== undefined && patch.meshId !== fromMesh
+    const taintChanged = patch.deactivated !== undefined && patch.deactivated !== (existing.deactivated === true)
     const next = { ...prior, ...fields,
+      ...(moved || taintChanged ? { [membershipGeneration]: crypto.randomUUID() } : {}),
       ...(maxVramGbOverride !== null && maxVramGbOverride !== undefined ? { maxVramGbOverride } : {}) }
     this.nodes.set(nodeId, next)
-    return next
+    return { node: next, ...(moved ? { departed: { generation, meshId: fromMesh } }
+      : taintChanged && patch.deactivated ? { departed: { generation } } : {}) }
   }
 
   async updateNodeHeartbeat(update: NodeHeartbeatUpdate, verifier: string | undefined): Promise<NodeRecord | undefined> {
@@ -135,13 +142,15 @@ export class MemoryStore implements Store {
     return true
   }
 
-  async revokeNode(nodeId: string, now: number): Promise<void> {
+  async revokeNode(nodeId: string, now: number): Promise<NodeRecord | undefined> {
     const node = this.nodes.get(nodeId)
     if (!node) return
     const { nodeTokenVerifier, upstreamTokenVerifier, ...nodeWithoutCredentials } = node
     void nodeTokenVerifier
     void upstreamTokenVerifier
-    this.nodes.set(nodeId, { ...nodeWithoutCredentials, status: 'revoked', failurePenaltyUntil: now + 31536000000 })
+    const revoked = { ...nodeWithoutCredentials, status: 'revoked' as const, failurePenaltyUntil: now + 31536000000 }
+    this.nodes.set(nodeId, revoked)
+    return revoked
   }
 
   async deleteNode(nodeId: string): Promise<void> {
@@ -174,7 +183,7 @@ export class MemoryStore implements Store {
       const node = this.nodes.get(reporter.id)
       if (!node || node.status === 'revoked' || node.deactivated === true || node.runtime !== 'meshllm' ||
         node.lastSeenAt !== reporter.lastSeenAt || node.nodeTokenVerifier !== reporter.nodeTokenVerifier ||
-        nodeMeshId(node) !== reporter.meshId || !node.activeProfileIds.includes(profileId)) return false
+        node[membershipGeneration] !== reporter[membershipGeneration] || nodeMeshId(node) !== reporter.meshId || !node.activeProfileIds.includes(profileId)) return false
     }
     this.config.set(key, value)
     return true

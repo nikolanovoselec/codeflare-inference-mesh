@@ -385,7 +385,7 @@ describe('mesh state core', () => {
     await applyHeartbeatMeshState(store, env, nodeA, heartbeatFor(nodeA, { meshToken: 'invite-token-node-a', meshId: 'mesh-1' }), NOW)
     expect(store.config.size).toBe(0)
 
-    await removeNodeMeshTokens(store, env, 'node-a', NOW)
+    await removeNodeMeshTokens(store, env, 'node-a', NOW, { generation: undefined })
     expect(store.config.size).toBe(0)
 
     const entries = await meshHealth(store, env, [profile], [nodeA], NOW)
@@ -512,7 +512,7 @@ describe('mesh state core', () => {
     await reportToken(store, env, nodeA, 'invite-token-node-a', 'mesh-1', NOW)
     await reportToken(store, env, nodeB, 'invite-token-node-b', 'mesh-1', NOW)
 
-    await removeNodeMeshTokens(store, env, 'node-b', NOW + 15_000)
+    await removeNodeMeshTokens(store, env, 'node-b', NOW + 15_000, { generation: undefined })
     const afterPeerRemoval = await storedState(store)
     expect(afterPeerRemoval.tokens).toEqual([{ nodeId: 'node-a', token: 'invite-token-node-a', updatedAt: NOW }])
     expect(afterPeerRemoval.seedNodeId).toBe('node-a')
@@ -523,7 +523,7 @@ describe('mesh state core', () => {
     expect(removedEvents[0]!.detail).toEqual({ profileId: PROFILE_ID, nodeId: 'node-b', rotation: 0, meshId: 'mesh-1' })
     expect(JSON.stringify(store.audit)).not.toContain('invite-token')
 
-    await removeNodeMeshTokens(store, env, 'node-a', NOW + 30_000)
+    await removeNodeMeshTokens(store, env, 'node-a', NOW + 30_000, { generation: undefined })
     const afterSeedRemoval = await storedState(store)
     expect(afterSeedRemoval).toEqual({ rotation: 0, meshId: null, seedNodeId: null, seedElectedAt: null, tokens: [] })
     expect(auditTypes(store)).toContain('mesh_state_cleared')
@@ -538,7 +538,7 @@ describe('mesh state core', () => {
     await reportToken(store, env, nodeB, 'invite-token-node-b', 'mesh-1', NOW)
 
     await store.revokeNode('node-a', NOW + 15_000)
-    await removeNodeMeshTokens(store, env, 'node-a', NOW + 15_000)
+    await removeNodeMeshTokens(store, env, 'node-a', NOW + 15_000, { generation: undefined })
     const revoked = (await store.getNode('node-a'))!
     expect(await meshBootstrapFor(store, env, revoked, profile, NOW + 15_000)).toBeUndefined()
 
@@ -566,8 +566,8 @@ describe('mesh state core', () => {
     await meshBootstrapFor(store, env, { ...nodeA, lastSeenAt: NOW + 45_000 }, profile, NOW + 45_000)
     await reportToken(store, env, nodeA, 'invite-token-node-a-r1', 'mesh-2', NOW + 60_000)
     await reportToken(store, env, nodeB, 'invite-token-node-b-r1', 'mesh-2', NOW + 60_000)
-    await removeNodeMeshTokens(store, env, 'node-b', NOW + 75_000)
-    await removeNodeMeshTokens(store, env, 'node-a', NOW + 90_000)
+    await removeNodeMeshTokens(store, env, 'node-b', NOW + 75_000, { generation: undefined })
+    await removeNodeMeshTokens(store, env, 'node-a', NOW + 90_000, { generation: undefined })
 
     const types = auditTypes(store)
     expect(types).toContain('mesh_state_stored')

@@ -380,7 +380,7 @@ POST /admin/nodes/{nodeId}/config
 
 ### POST /admin/nodes/:nodeId/deactivate
 
-Deactivates a node from the node detail drawer: it stays a mesh participant and keeps heartbeating, but is told to run no model and is excluded from inference selection. Reversible with `activate`; unlike `revoke` it takes no destructive confirm because it is fully reversible.
+Deactivates a node from the node detail drawer: it stays enrolled and keeps heartbeating, but its runtime invite is withdrawn and it is excluded from inference selection. Reversible with `activate`; unlike `revoke` it takes no destructive confirm because it is fully reversible.
 
 ```http
 POST /admin/nodes/{nodeId}/deactivate

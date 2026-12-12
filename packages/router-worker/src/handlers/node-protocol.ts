@@ -4,8 +4,8 @@ import { applyHeartbeatMeshState, meshBootstrapFor } from '../mesh-state'
 import { applyNodeVramOverride } from '../profile-config'
 import { authenticateTokenByNode } from '../auth-gates'
 import { bearerToken, createTokenRecord, generateBearerToken, hashToken, verifyPlainOrHashed } from '../auth'
-import { RUNTIME_KINDS } from '../types'
-import type { ClaimRequest, HeartbeatRequest, ModelProfile, NodeRecord, RouterEnv, Store } from '../types'
+import { membershipGeneration, RUNTIME_KINDS } from '../types'
+import type { ClaimRequest, HeartbeatRequest, MeshBootstrap, ModelProfile, NodeRecord, RouterEnv, Store } from '../types'
 import { desiredAgentVersion } from '../agent-versions'
 import { isSafeMeshTarget } from '../scheduler'
 import { json, readJson } from '../http'
@@ -26,6 +26,7 @@ export async function handleNodeClaim(request: Request, deps: RouterDeps, reques
   const nodeId = stableNodeId(body.displayName, body.meshIp)
   const nodeRecord = {
     id: nodeId,
+    [membershipGeneration]: crypto.randomUUID(),
     displayName: body.displayName,
     meshIp: body.meshIp,
     inferencePort: body.inferencePort,
@@ -44,7 +45,7 @@ export async function handleNodeClaim(request: Request, deps: RouterDeps, reques
   await deps.store.putToken(await createTokenRecord('node', nodeToken, now, nodeId))
   await deps.store.revokeToken('setup', setupTokenId, now)
   await deps.store.appendAudit({ id: requestId, type: 'node_claimed', at: now, actor: 'setup', target: nodeId, detail: { displayName: body.displayName } })
-  const meshProfile = await selectedMeshProfile(deps.store, nodeRecord, body.activeProfileIds)
+  const meshProfile = selectedMeshProfile(await deps.store.listProfiles(), nodeRecord, body.activeProfileIds)
   const meshBootstrap = meshProfile ? await meshBootstrapFor(deps.store, deps.env, nodeRecord, meshProfile, now) : undefined
   const desiredVersion = await desiredAgentVersion(deps.store)
   return json({
@@ -70,7 +71,7 @@ export async function handleNodeHeartbeat(request: Request, deps: RouterDeps, re
   const presented = bearerToken(request)
   const tokenOk = node.nodeTokenVerifier ? await verifyPlainOrHashed(node.nodeTokenVerifier, presented) : Boolean(await authenticateTokenByNode(request, deps.store, 'node', body.nodeId, now))
   if (!tokenOk) return json({ error: 'unauthorized' }, 401, requestId)
-  let next = await deps.store.updateNodeHeartbeat({
+  const next = await deps.store.updateNodeHeartbeat({
     id: body.nodeId,
     displayName: body.displayName,
     meshIp: body.meshIp,
@@ -88,47 +89,64 @@ export async function handleNodeHeartbeat(request: Request, deps: RouterDeps, re
     ...(body.reloadNonce !== undefined ? { reloadNonceEcho: body.reloadNonce } : {})
   }, node.nodeTokenVerifier)
   if (!next) return rejectedNodeWrite(deps.store, body.nodeId, requestId)
-  if (next.deactivated !== true && next.runtime === 'meshllm' &&
-    !await applyHeartbeatMeshState(deps.store, deps.env, next, body, now)) {
-    // The publication was superseded. Do not retry the old report; reply using
-    // current operator settings and reject a removed or replaced enrollment.
-    next = await deps.store.getNode(body.nodeId)
-    if (!next || next.status === 'revoked' || next.nodeTokenVerifier !== node.nodeTokenVerifier) {
-      return rejectedNodeWrite(deps.store, body.nodeId, requestId)
-    }
+  // The heartbeat may still update the lease and telemetry if an operator moved
+  // the node during authentication. It must not publish that pre-transition report.
+  const generation = node[membershipGeneration]
+  if (next[membershipGeneration] === generation && next.deactivated !== true && next.runtime === 'meshllm') {
+    await applyHeartbeatMeshState(deps.store, deps.env, next, body, now)
   }
   const desiredVersion = await desiredAgentVersion(deps.store)
-  // A deactivated node is tainted: it keeps heartbeating but must run no model, so it receives no
-  // desired profiles and no mesh bootstrap and is told to stay down. REQ-ADM-030 / REQ-NODE-011.
-  if (next.deactivated === true) {
-    return json({
-      ok: true,
-      desiredProfiles: [],
-      desiredRuntimeVersions: await desiredRuntimeVersionsPayload(deps),
-      deactivated: true,
-      ...(desiredVersion !== undefined ? { desiredAgentVersion: desiredVersion } : {})
-    }, 200, requestId)
+  const desiredRuntimeVersions = await desiredRuntimeVersionsPayload(deps)
+  let profiles = await deps.store.listProfiles()
+  let current = await heartbeatResponseNode(request, deps.store, node, now, requestId)
+  if (current instanceof Response) return current
+  let meshBootstrap: MeshBootstrap | undefined
+  if (current[membershipGeneration] === generation && current.deactivated !== true &&
+    current.status === 'online' && current.runtime === 'meshllm') {
+    const meshProfile = selectedMeshProfile(profiles, current, current.activeProfileIds)
+    if (meshProfile) {
+      meshBootstrap = await meshBootstrapFor(deps.store, deps.env, current, meshProfile, now)
+      profiles = await deps.store.listProfiles()
+      // Neither a successful invite write nor a bootstrap read authorizes response
+      // delivery. Re-read after the final async work, then build the response synchronously.
+      current = await heartbeatResponseNode(request, deps.store, node, now, requestId)
+      if (current instanceof Response) return current
+      const activeProfile = selectedMeshProfile(profiles, current, current.activeProfileIds)
+      if (current[membershipGeneration] !== generation || current.deactivated === true ||
+        current.status !== 'online' || current.runtime !== 'meshllm' ||
+        !activeProfile || activeProfile.id !== meshProfile.id || activeProfile.version !== meshProfile.version) meshBootstrap = undefined
+    }
   }
-  const meshProfile = await selectedMeshProfile(deps.store, next, next.activeProfileIds)
-  const meshBootstrap = meshProfile ? await meshBootstrapFor(deps.store, deps.env, next, meshProfile, now) : undefined
-  // A per-node VRAM override caps this node's models below the model's global budget.
-  // Distribution is mesh-scoped (REQ-SCH-006): the node receives only its group's profiles.
-  const desiredProfiles = applyNodeVramOverride(meshProfilesFor(await deps.store.listProfiles(), next), next.maxVramGbOverride)
+  const deactivated = current.deactivated === true
+  // Distribution is mesh-scoped (REQ-SCH-006); tainted nodes receive no work (REQ-ADM-030).
+  const desiredProfiles = deactivated ? [] : applyNodeVramOverride(meshProfilesFor(profiles, current), current.maxVramGbOverride)
   return json({
     ok: true,
     desiredProfiles,
-    desiredRuntimeVersions: await desiredRuntimeVersionsPayload(deps),
+    desiredRuntimeVersions,
+    ...(deactivated ? { deactivated: true } : {}),
     ...(meshBootstrap !== undefined ? { meshBootstrap } : {}),
     ...(desiredVersion !== undefined ? { desiredAgentVersion: desiredVersion } : {}),
-    ...(next.reloadNonce ? { reloadNonce: next.reloadNonce } : {})
+    ...(!deactivated && current.reloadNonce ? { reloadNonce: current.reloadNonce } : {})
   }, 200, requestId)
+}
+
+async function heartbeatResponseNode(request: Request, store: Store, authenticated: NodeRecord, now: number, requestId: string): Promise<NodeRecord | Response> {
+  // Legacy credentials are stored outside the node row. Check their live token
+  // again before reading the row; revocation of an enrollment neutralizes the row first.
+  const credentialCurrent = authenticated.nodeTokenVerifier || await authenticateTokenByNode(request, store, 'node', authenticated.id, now)
+  const node = await store.getNode(authenticated.id)
+  if (!node) return json({ error: 'unknown_node' }, 404, requestId)
+  if (node.status === 'revoked') return json({ error: 'node_revoked' }, 403, requestId)
+  if (!credentialCurrent || node.nodeTokenVerifier !== authenticated.nodeTokenVerifier) return json({ error: 'unauthorized' }, 401, requestId)
+  return node
 }
 
 // Only profiles in the node's own machine group qualify (REQ-SCH-006): after a mesh
 // reassignment the node still self-reports its old profile ids for a tick, and an
 // ungated pick would hand it a bootstrap (and re-add its token) for the old mesh.
-async function selectedMeshProfile(store: Store, node: NodeRecord, activeProfileIds: readonly string[]): Promise<ModelProfile | undefined> {
-  const profiles = meshProfilesFor(await store.listProfiles(), node)
+function selectedMeshProfile(catalog: readonly ModelProfile[], node: NodeRecord, activeProfileIds: readonly string[]): ModelProfile | undefined {
+  const profiles = meshProfilesFor(catalog, node)
   for (const profileId of activeProfileIds) {
     const profile = profiles.find((item) => item.id === profileId)
     if (profile?.active && profile.runtime === 'meshllm') return profile
