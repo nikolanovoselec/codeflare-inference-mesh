@@ -410,9 +410,15 @@ export const CLIENT_ACTIONS = `\
       if (meshllm && meshllm.value) versionsBody.meshllm = meshllm.value;
       if (llamacpp && llamacpp.value) versionsBody.llamacpp = llamacpp.value;
       if (vllm && vllm.value) versionsBody.vllm = vllm.value;
-      if (strata && strata.value) versionsBody.strata = strata.value;
+      const strataExpired = updateExpiredStrataOptions(strata);
+      if (!strataExpired && strata && strata.value) versionsBody.strata = strata.value;
+      const strataNotice = 'Strata release list expired; the Strata version was not changed.';
+      if (strataExpired && !Object.keys(versionsBody).length) {
+        setOutput(out, strataNotice);
+        return;
+      }
       await request('/admin/runtime-versions', { method: 'POST', headers: headers(true), body: JSON.stringify(versionsBody) });
-      setOutput(out, 'Runtime versions saved.');
+      setOutput(out, 'Runtime versions saved.' + (strataExpired ? ' ' + strataNotice : ''));
   });
   bindAction('settings-save', async ({ action, button, prefix, out }) => {
       await request('/admin/settings', { method: 'POST', headers: headers(true), body: JSON.stringify({ offlinePruneSeconds: Number(readInput('prune-seconds')) }) });

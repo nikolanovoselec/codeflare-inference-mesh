@@ -999,7 +999,7 @@ POST /admin/agent-version
 | Status | Outcome | Body |
 | --- | --- | --- |
 | `200` | The validated version becomes the fleet’s desired version and records an `agent_version_selected` audit event. A subsequent successful heartbeat includes `desiredAgentVersion`. | `{ "ok": true, "desired": string }` |
-| `400` | The version is missing or is neither the deployed installer tag nor present in the release list after refresh. | `{ "error": "invalid_version" }` or `{ "error": "unknown_version", "version": string }` |
+| `400` | `invalid_version` means `version` is missing, empty, or not a string. `unknown_version` means it is neither the deployed installer tag nor present in the release list after refresh. | `{ "error": "invalid_version" }` or `{ "error": "unknown_version", "version": string }` |
 | `401` | Admin credential is missing or invalid. | `{ "error": "unauthorized" }` |
 
 **Implements:** [REQ-ADM-008](../../sdd/spec/setup-admin.md)
@@ -1029,7 +1029,7 @@ GET /admin/runtime-versions
 
 #### Runtime version list
 
-The response contains `meshllm`, `llamacpp`, `vllm`, and `strata`. Each entry has `tags: string[]`, `desired: string`, `stale: boolean`, optional `fetchedAt: number`, and optional `error: string`. Stale Strata tags are for display only.
+The response contains `meshllm`, `llamacpp`, `vllm`, and `strata`. Each entry has `tags: string[]`, `desired: string`, `stale: boolean`, optional `fetchedAt: number`, and optional `error: string`. Stale Strata alternatives are for display only. The embedded `v0.2.29` baseline remains selectable.
 
 `meshllm` also includes `source` (`official` or `fork`), `officialRepository`, and `forkRepository` when a fork is configured. vLLM tags come from `vllm-project/vllm` (for example `v0.27.1`).
 

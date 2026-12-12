@@ -297,16 +297,20 @@ export const CLIENT_STATUS_PANELS = `\
     select.value = view && view.desired ? view.desired : (tags[0] || '');
     slot.appendChild(select);
   }
+  let updateExpiredStrataOptions = () => false;
   function renderRuntimeVersions(view) {
+    const strataFetchTime = view && view.strata && view.strata.fetchedAt;
+    const strataExpired = () => Number.isFinite(strataFetchTime) && Date.now() - strataFetchTime >= config.runtimeVersion.cacheTtlMs;
     const populate = (kind, selectId) => {
       const select = byId(selectId);
       if (!select) return false;
       const info = view && view[kind] ? view[kind] : { tags: [], desired: '', stale: true };
+      const stale = info.stale || (kind === 'strata' && strataExpired());
       select.textContent = '';
       select.setAttribute('data-runtime-version-select', kind);
-      select.setAttribute(config.runtimeVersion.staleAttribute, info.stale ? 'true' : 'false');
+      select.setAttribute(config.runtimeVersion.staleAttribute, stale ? 'true' : 'false');
       const tags = info.tags || [];
-      const canApply = (tag) => kind !== 'strata' || !info.stale || tag === config.runtimeVersion.strataBaseline;
+      const canApply = (tag) => kind !== 'strata' || !stale || tag === config.runtimeVersion.strataBaseline;
       const unavailable = info.desired && (!tags.includes(info.desired) || !canApply(info.desired));
       tags.forEach((tag) => {
         if (unavailable && tag === info.desired) return;
@@ -330,6 +334,15 @@ export const CLIENT_STATUS_PANELS = `\
       select.disabled = !firstAvailable;
       select.value = unavailable ? '' : (info.desired || firstAvailable || '');
       return true;
+    };
+    // Apply may follow a long-idle or suspended tab. Re-render only Strata,
+    // keeping pending legacy edits and any explicit choice of the baseline.
+    updateExpiredStrataOptions = (select) => {
+      if (!select || select.getAttribute(config.runtimeVersion.staleAttribute) === 'true' || !strataExpired()) return false;
+      const choice = select.value;
+      populate('strata', config.runtimeVersion.strataSelectId);
+      if (choice === config.runtimeVersion.strataBaseline) select.value = choice;
+      return Boolean(choice && choice !== config.runtimeVersion.strataBaseline);
     };
     // The mesh-llm source selector: two options (official upstream, configured fork)
     // when a fork is available, hidden entirely when none is configured.

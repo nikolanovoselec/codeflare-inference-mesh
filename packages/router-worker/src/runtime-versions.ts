@@ -3,7 +3,7 @@ import { DEFAULT_STRATA_VERSION, STRATA_RELEASE_REPOSITORY, fetchStrataReleaseTa
 import type { Store } from './types'
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' }
-const CACHE_TTL_MS = 10 * 60 * 1000
+export const RUNTIME_CACHE_TTL_MS = 10 * 60 * 1000
 const GITHUB_USER_AGENT = 'codeflare-inference-mesh-router'
 
 export const DEFAULT_MESHLLM_VERSION = 'v0.72.2'
@@ -229,7 +229,7 @@ async function currentTags(kind: SelectableRuntime, store: Store, fetcher: typeo
 }
 
 function isCacheFresh(cache: RuntimeVersionsCache | undefined, now: number): cache is RuntimeVersionsCache {
-  return cache !== undefined && now - cache.fetchedAt < CACHE_TTL_MS
+  return cache !== undefined && now - cache.fetchedAt < RUNTIME_CACHE_TTL_MS
 }
 
 async function refreshCache(kind: SelectableRuntime, store: Store, fetcher: typeof fetch, now: number, repository: string): Promise<RuntimeVersionsCache | undefined> {
