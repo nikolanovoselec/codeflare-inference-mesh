@@ -74,9 +74,9 @@ POST /v1/chat/completions
 
 **Origin check:** n/a
 
-**Request body:** JSON chat completion body with a public model alias. AI Gateway dynamic-route calls may arrive as `model: "dynamic/codeflare-mesh"`; the router strips the `dynamic/` prefix before profile selection and forwards the active profile's upstream model to the node. MeshLLM profiles need only `model` and messages. Direct profiles (llama.cpp and vLLM) also use a session identity so the router can pin the coding session to one cache-local node without storing raw ids: callers may send OpenAI `user` in the grammar `user:<id>|session:<id>`, include metadata visible to the router (`cf-aig-metadata` if forwarded, or a JSON `metadata` body object) with `user` and optional `session` values, or rely on the provider-scoped fallback `ai-gateway/provider-default` when AI Gateway REST dynamic-route log metadata is observability-only and not forwarded.
+**Request body:** JSON chat completion body with a public model alias. AI Gateway dynamic-route calls may arrive as `model: "dynamic/codeflare-mesh"`; the router strips the `dynamic/` prefix before profile selection and forwards the active profile's upstream model to the node. MeshLLM profiles need only `model` and messages. Direct profiles (llama.cpp, vLLM, and Strata) also use a session identity so the router can pin the coding session to one cache-local node without storing raw ids: callers may send OpenAI `user` in the grammar `user:<id>|session:<id>`, include metadata visible to the router (`cf-aig-metadata` if forwarded, or a JSON `metadata` body object) with `user` and optional `session` values, or rely on the provider-scoped fallback `ai-gateway/provider-default` when AI Gateway REST dynamic-route log metadata is observability-only and not forwarded.
 
-Sampling parameters the caller leaves unset (`temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, and the repetition penalty) are filled from the profile's sampling defaults before forwarding; a caller-supplied value is never overridden. The repetition penalty is forwarded under the serving runtime's name — `repeat_penalty` to llama.cpp nodes, `repetition_penalty` to mesh-llm and vLLM — and either caller spelling suppresses the injection. <!-- @impl: packages/router-worker/src/sampling.ts::withSamplingDefaults --> ([REQ-RUN-023](../../sdd/spec/runtime-profiles.md#req-run-023-sampling-parameter-defaults))
+Sampling parameters the caller leaves unset (`temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, and the repetition penalty) are filled from the profile's sampling defaults before forwarding; a caller-supplied value is never overridden. The repetition penalty is forwarded under the serving runtime's name — `repeat_penalty` to llama.cpp nodes, `repetition_penalty` to mesh-llm, vLLM, and Strata — and either caller spelling suppresses the injection. <!-- @impl: packages/router-worker/src/sampling.ts::withSamplingDefaults --> ([REQ-RUN-023](../../sdd/spec/runtime-profiles.md#req-run-023-sampling-parameter-defaults))
 
 **Response**
 
@@ -116,11 +116,11 @@ POST /node/claim
 
 **Implements:** [REQ-ADM-003](../../sdd/spec/setup-admin.md), [REQ-NODE-002](../../sdd/spec/node-agent.md), [REQ-NODE-007](../../sdd/spec/node-agent.md), [REQ-RUN-008](../../sdd/spec/runtime-profiles.md)
 
-**Notes:** `meshBootstrap` and `desiredAgentVersion` follow the same contract as `POST /node/heartbeat` responses. Mesh material never rides the installer or enrollment path itself; it is returned only inside this credentialed claim response and later node-token-authenticated heartbeat responses. ([REQ-SEC-006](../../sdd/spec/security.md))
+**Notes:** `desiredAgentVersion` follows the heartbeat contract. A claim may return a non-secret `meshBootstrap` directive (`create` or `wait`), but never peer invite credentials. Join material requires a subsequent node-token-authenticated heartbeat. ([REQ-SEC-006](../../sdd/spec/security.md))
 
 ### POST /node/heartbeat
 
-Refreshes node lease, runtime metrics, mesh membership state, and desired profile state.
+Renews the node lease, records reported runtime metrics, and returns current desired state. Only eligible, current MeshLLM reports can update the mesh invite set.
 
 ```http
 POST /node/heartbeat
@@ -130,13 +130,13 @@ POST /node/heartbeat
 
 **Origin check:** n/a
 
-**Request body:** JSON heartbeat body with node status, Mesh address, capacity, active profiles, `runtime` (`"meshllm"`, `"llamacpp"`, or `"vllm"`), `agentVersion`, the node's current `meshId` and `meshToken` (its own invite token, resent on every heartbeat), and metrics.
+**Request body:** JSON heartbeat body with node status, Mesh address, capacity, active profiles, `runtime` (`"meshllm"`, `"llamacpp"`, `"vllm"`, or `"strata"`), `agentVersion`, the node's current `meshId` and `meshToken` (its own invite token, resent on every heartbeat), metrics, and optional `reloadNonce` (echo of an accepted restart).
 
 **Response**
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | Node lease, metrics, and mesh token set are refreshed. | `ok`, `desiredProfiles`, optional `meshBootstrap`, optional `desiredAgentVersion`. |
+| `200` | The node lease and reported metrics are refreshed. A current, eligible MeshLLM report can also update its mesh invite. | `ok`, `desiredProfiles`, optional `meshBootstrap`, optional `desiredAgentVersion`, `desiredRuntimeVersions`, optional `reloadNonce` (current reload directive), and `deactivated: true` when deactivated. |
 | `400` | `nodeId` is missing. | `{ "error": "invalid_heartbeat" }` |
 | `401` | Node token is invalid. | `{ "error": "unauthorized" }` |
 | `403` | Node is revoked and cannot restore eligibility. | `{ "error": "node_revoked" }` |
@@ -146,6 +146,8 @@ POST /node/heartbeat
 
 **Notes:** Invite-token values (`meshToken`, `joinTokens`) are stored encrypted, never logged, and never surfaced through any admin or status response. ([REQ-SEC-006](../../sdd/spec/security.md)) The `metrics` and `meshBootstrap` shapes are detailed below.
 
+A `reloadNonce` echo acknowledges acceptance, not runtime readiness. Responses to deactivated nodes omit the reload directive. ([REQ-NODE-012](../../sdd/spec/node-agent.md#req-node-012-on-demand-runtime-reload)) `desiredRuntimeVersions` carries runtime selections, not observed installed versions. It may include `meshllm`, `llamacpp`, `vllm`, and `meshllmRepository`. ([REQ-NODE-013](../../sdd/spec/node-agent.md#req-node-013-runtime-binary-bootstrap), [REQ-NODE-014](../../sdd/spec/node-agent.md#req-node-014-configurable-runtime-release-source))
+
 #### Heartbeat `metrics` fields
 
 `metrics` carries the MeshLLM status fields alongside the existing runtime-state and throughput fields:
@@ -154,9 +156,11 @@ POST /node/heartbeat
 - `meshRole` — `coordinator` when the node owns stage 0, `serving-peer` when it owns another stage or MeshLLM reports serving/loading, else `api-client`.
 - `readyModels` — the model ids from the node's own `/v1/models` (the mesh-wide union).
 - `gpuName`, `gpuMemoryUsedMiB`, and `gpuMemoryTotalMiB` from trusted GPU telemetry. MeshLLM may report rated capacity without used memory; the node agent fills missing used memory from the host GPU tool when available so node projections can render used/total VRAM without using split planner capacity.
-- `peerCount`, `splitEnabled`, `stageCount`, `stageAssignments[]` (`stageId`, `stageIndex`, `nodeId`, `layerStart`, `layerEnd`, `state`, optional backend/device fields), `apiReady`, `consoleReady`, `meshllmVersion`, and `meshMaxVramGb` (the launched MeshLLM `--max-vram` budget).
+- `peerCount`, `splitEnabled`, `stageCount`, `stageAssignments[]` (`stageId`, `stageIndex`, `nodeId`, `layerStart`, `layerEnd`, `state`, optional backend/device fields), `apiReady`, `consoleReady`, and `meshMaxVramGb` (the launched MeshLLM `--max-vram` budget).
+- `meshllmVersion` and `llamacppVersion` — installed release backed by runtime or installer evidence, when known. These are separate from `desiredRuntimeVersions`. ([REQ-NODE-013](../../sdd/spec/node-agent.md#req-node-013-runtime-binary-bootstrap))
 - `llamacppBackend` — verified managed backend family; `unknown` for a custom or host binary whose build is not verified by the installer.
 - `vllmVersion` — the installed vLLM version (read from the node's completion marker, so it can disagree with the desired selection mid-upgrade) when the node runs a direct vLLM profile.
+- `strataControlVersion` and `strataEngineVersion` report the installed native components. `strataContextWindow`, `strataDrafting`, and `strataVision` report observed effective settings. Even in Auto, Strata needs a positive live `strataContextWindow` to count as ready or receive traffic. ([REQ-RUN-027](../../sdd/spec/runtime-profiles.md#req-run-027-managed-native-strata-lifecycle))
 - `platform` and `cudaAvailable` — observed host OS and NVIDIA CUDA probe results; absent when the agent has not probed. ([REQ-NODE-016](../../sdd/spec/node-agent.md#req-node-016-direct-runtime-backend-identity))
 - The scheduler's vLLM capability gate fails closed on absent capabilities, so an observed `false` is a real answer distinct from "not reported". ([REQ-SCH-003](../../sdd/spec/state-scheduling.md#req-sch-003-node-eligibility-and-scheduler-miss-responses))
 - `multimodal` — true when the current direct model cannot use llama.cpp's cross-divergence reuse optimization; ordinary text prefix caching remains separate.
@@ -164,11 +168,11 @@ POST /node/heartbeat
 
 #### `meshBootstrap` envelope
 
-Computed per node as `{ "action": "create" | "join" | "wait", "rotation": number, "meshId"?: string, "joinTokens"?: string[] }`:
+When a bootstrap decision is still current and authorized at response time, the router returns `{ "action": "create" | "join" | "wait", "rotation": number, "meshId"?: string, "joinTokens"?: string[] }`. A stale or unauthorized decision is omitted, not converted to `wait`:
 
-- The elected seed receives `create`.
-- Every node receives `join` with all live invite tokens once tokens are stored.
-- Non-seed nodes receive `wait` before then.
+- The elected seed receives `create`. An eligible node’s sole self-token does not block election when there is no live seed.
+- An authorized non-seed heartbeat receives `join` only when there is an eligible peer invite. It never receives its own invite as a join target.
+- A non-seed without a join target receives `wait` if no election gives it `create`. A setup-token claim never returns join credentials. ([REQ-RUN-008](../../sdd/spec/runtime-profiles.md#req-run-008-router-mesh-membership-authority), [REQ-SEC-006](../../sdd/spec/security.md#req-sec-006-mesh-token-lifecycle))
 
 ### POST /node/unregister
 
@@ -284,12 +288,12 @@ POST /api/runtime/start
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | Managed runtime start succeeded. | `{ "ok": true }`. |
+| `200` | The start request was acknowledged. After withdrawal or while another replacement owns Strata, the action can be a no-op. This response does not confirm launch or readiness. | `{ "ok": true }`. |
 | `403` | Dashboard token is missing/invalid, or browser Origin does not match the dashboard origin. | `forbidden` error body. |
 | `409` | Runtime control was requested when no managed runtime controller is available. | `runtime controller unavailable` error body. |
 | `502` | Runtime controller returned an error. | Controller error body. |
 
-**Implements:** [REQ-NODE-004](../../sdd/spec/node-agent.md), [REQ-SEC-008](../../sdd/spec/security.md)
+**Implements:** [REQ-NODE-004](../../sdd/spec/node-agent.md), [REQ-SEC-008](../../sdd/spec/security.md), [REQ-RUN-027](../../sdd/spec/runtime-profiles.md#req-run-027-managed-native-strata-lifecycle)
 
 **Notes:** Browser runtime-control requests with an `Origin` header must match the localhost dashboard origin; no-Origin localhost clients are allowed. ([REQ-SEC-008](../../sdd/spec/security.md)) <!-- @impl: packages/node-agent/internal/agent/dashboard.go::dashboardControlAllowed -->
 
@@ -338,14 +342,16 @@ POST /api/runtime/restart
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | Managed runtime restart succeeded. | `{ "ok": true }`. |
+| `200` | The restart request was acknowledged. After withdrawal or while another replacement owns Strata, the action can be a no-op. This response does not confirm launch or readiness. | `{ "ok": true }`. |
 | `403` | Dashboard token is missing/invalid, or browser Origin does not match the dashboard origin. | `forbidden` error body. |
 | `409` | Runtime control was requested when no managed runtime controller is available. | `runtime controller unavailable` error body. |
 | `502` | Runtime controller returned an error. | Controller error body. |
 
-**Implements:** [REQ-NODE-004](../../sdd/spec/node-agent.md), [REQ-SEC-008](../../sdd/spec/security.md)
+**Implements:** [REQ-NODE-004](../../sdd/spec/node-agent.md), [REQ-SEC-008](../../sdd/spec/security.md), [REQ-RUN-027](../../sdd/spec/runtime-profiles.md#req-run-027-managed-native-strata-lifecycle)
 
 **Notes:** Browser runtime-control requests with an `Origin` header must match the localhost dashboard origin; no-Origin localhost clients are allowed. ([REQ-SEC-008](../../sdd/spec/security.md)) <!-- @impl: packages/node-agent/internal/agent/dashboard.go::dashboardControlAllowed -->
+
+Disconnecting does not cancel an accepted Strata restart. Withdrawal, replacement, or node deactivation invalidates the pending restart, even if the same assignment later returns. ([REQ-RUN-027](../../sdd/spec/runtime-profiles.md#req-run-027-managed-native-strata-lifecycle))
 
 ## Control-plane API (`/api/v1`)
 
@@ -579,7 +585,7 @@ GET /api/v1/nodes?status={status}&q={search}&limit={n}&cursor={id}
 
 `NodeProjection.metrics`, when present, includes the node's runtime metrics. GPU fields use MiB units: `gpuMemoryUsedMiB` is current trusted GPU memory in use when known, and `gpuMemoryTotalMiB` is trusted card/system GPU memory capacity when known. MeshLLM split-readiness participant capacity is never substituted for these fields.
 
-`NodeProjection.runtimeInstall` reports the node runtime binary state for automation and UI parity: `{ "runtime": "meshllm" | "llamacpp" | "vllm", "desiredVersion": string, "installedVersion": string | null, "state": "pending" | "installing" | "installed" | "failed", "error": string | null }`.
+`NodeProjection.runtimeInstall` reports the node runtime binary state for automation and UI parity: `{ "runtime": "meshllm" | "llamacpp" | "vllm" | "strata", "desiredVersion"?: string, "installedVersion": string | null, "state": "pending" | "installing" | "installed" | "failed", "error": string | null }`. For Strata, the standard node agent pins both components, so `desiredVersion` is omitted; `installedVersion` reports Control, and `metrics` also reports the engine version.
 
 `NodeProjection.meshId` is the machine group the node serves; a newly claimed node joins the default mesh, and reassignment goes through `POST /api/v1/nodes/{id}/reconfigure`. ([REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership))
 
@@ -656,7 +662,7 @@ POST /api/v1/nodes/{id}/reconfigure
 
 **Origin check:** n/a (automation-key bearer path; Access-backed mutation guard does not apply).
 
-**Request body:** `{ "displayName"?: string, "maxVramGbOverride"?: number | null, "meshId"?: string }` — a non-blank `displayName` renames the node; a number `≥ 0` caps this node (0 = uncapped on this node); `null` clears the override so the node follows the model's global budget; `meshId` must name an existing mesh and moves the node to that machine group. A mesh change drops the node's invite tokens from its old mesh's profiles and appends a `node_mesh_assigned` audit event with `{ "from": string, "to": string }`.
+**Request body:** `{ "displayName"?: string, "maxVramGbOverride"?: number | null, "meshId"?: string }` — a non-blank `displayName` renames the node; a number `≥ 0` caps this node (0 = uncapped on this node); `null` clears the override so the node follows the model's global budget; `meshId` must name an existing mesh and moves the node to that machine group. A mesh change records `node_mesh_assigned` with `{ "from": string, "to": string }` and withdraws the departed membership. See [retrying departure cleanup](#retrying-departure-cleanup).
 
 **Response**
 
@@ -671,7 +677,7 @@ POST /api/v1/nodes/{id}/reconfigure
 
 ### POST /api/v1/nodes/{id}/deactivate
 
-Deactivates a node: it stays a mesh participant and keeps heartbeating, but is told to run no model and is excluded from inference selection. Reversible with `activate`. Requires an automation key.
+Deactivates a node: it stays enrolled and keeps heartbeating, but its membership is withdrawn and it is excluded from inference selection. Reversible with `activate`. Requires an automation key.
 
 ```http
 POST /api/v1/nodes/{id}/deactivate
@@ -687,15 +693,23 @@ POST /api/v1/nodes/{id}/deactivate
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | The node is marked `deactivated`; its next heartbeat receives an empty desired-profile set and the `deactivated` signal, so the agent stops (and never relaunches) `mesh-llm`. | `{ "ok": true, "node": NodeProjection }` (the projection includes `deactivated: true`). |
+| `200` | The node is marked `deactivated`; its next heartbeat receives an empty desired-profile set and the `deactivated` signal, so the agent stops its managed runtime and does not relaunch while deactivated. | `{ "ok": true, "node": NodeProjection }` (the projection includes `deactivated: true`). |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
 | `404` | No node with that id exists, or the node is revoked. | `unknown_node` error body. |
 
 **Implements:** [REQ-ADM-030](../../sdd/spec/setup-admin.md#req-adm-030-node-deactivation-and-activation), [REQ-NODE-011](../../sdd/spec/node-agent.md#req-node-011-deactivated-nodes-run-no-model)
 
+#### Retrying departure cleanup
+
+Reassignment and deactivation commit the change and its audit before cleaning up stored invites. A cleanup error does not roll back either. If the key is unavailable, the request can succeed while cleanup remains pending. Restore the key that encrypted the stored state before retrying. ([REQ-ADM-023](../../sdd/spec/setup-admin.md#req-adm-023-per-node-settings), [REQ-ADM-030](../../sdd/spec/setup-admin.md#req-adm-030-node-deactivation-and-activation))
+
+To retry reassignment cleanup, verify the current assignment and send an authorized config or reconfigure request containing only `meshId`, for example `{"meshId":"default"}` for a node in the default mesh. Saving an unchanged selection in the console omits `meshId` and does not retry cleanup. To retry deactivation cleanup, repeat the authorized deactivation request if the node should stay deactivated.
+
+A retry skips the membership transition and its audit only if the requested state still matches when the router applies it. Otherwise, it starts a new transition. A successful reconfigure still records `node_reconfigured`; any other supplied settings also apply. Coordinate with other operators before retrying. Cleanup affects only recorded departures and preserves newer invites and seeds. ([REQ-ADM-023](../../sdd/spec/setup-admin.md#req-adm-023-per-node-settings), [REQ-ADM-030](../../sdd/spec/setup-admin.md#req-adm-030-node-deactivation-and-activation))
+
 ### POST /api/v1/nodes/{id}/activate
 
-Clears a node's deactivation so it resumes serving: its next heartbeat carries the active desired profiles again and the agent relaunches `mesh-llm`. Requires an automation key.
+Clears a node's deactivation. Its next heartbeat carries the desired profiles again, so the agent can start the selected managed runtime. Requires an automation key.
 
 ```http
 POST /api/v1/nodes/{id}/activate
@@ -711,7 +725,7 @@ POST /api/v1/nodes/{id}/activate
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | The `deactivated` flag is cleared and the node becomes eligible again. | `{ "ok": true, "node": NodeProjection }` (the projection includes `deactivated: false`). |
+| `200` | The `deactivated` flag is cleared but the response does not confirm runtime readiness. | `{ "ok": true, "node": NodeProjection }` (the projection includes `deactivated: false`). |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
 | `404` | No node with that id exists, or the node is revoked. | `unknown_node` error body. |
 
@@ -719,7 +733,7 @@ POST /api/v1/nodes/{id}/activate
 
 ### POST /api/v1/nodes/{id}/reload
 
-Force Reload: restarts the node's `mesh-llm` runtime on demand to recover a wedged runtime without SSH. Reversible and never decommissions the node. The automation twin of the console's Force Reload control. Requires an automation key.
+Records a one-shot request to restart the node's selected managed runtime without SSH or decommissioning the node. This is the automation twin of the console's Force Reload control. Requires an automation key.
 
 ```http
 POST /api/v1/nodes/{id}/reload
@@ -735,11 +749,13 @@ POST /api/v1/nodes/{id}/reload
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | A one-shot reload nonce is stamped on the node; its next heartbeat carries the nonce, the agent drains and restarts `mesh-llm` exactly once, then echoes the nonce back so the directive retires. | `{ "ok": true, "reloadNonce": string }`. |
+| `200` | A one-shot reload request is recorded. This does not confirm a relaunch or readiness. | `{ "ok": true, "reloadNonce": string }`. |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
 | `404` | No node with that id exists, or the node is revoked. | `unknown_node` error body. |
 
 **Implements:** [REQ-ADM-032](../../sdd/spec/setup-admin.md#req-adm-032-node-force-reload), [REQ-NODE-012](../../sdd/spec/node-agent.md#req-node-012-on-demand-runtime-reload)
+
+The router sends the current nonce until the agent accepts and echoes it or a newer request replaces it. Delivery pauses while the node is deactivated and resumes for any outstanding request on reactivation. Repeated delivery does not schedule another restart. Withdrawal, replacement, or deactivation may supersede an accepted Strata restart. ([REQ-NODE-012](../../sdd/spec/node-agent.md#req-node-012-on-demand-runtime-reload))
 
 ### GET /api/v1/meshes
 
@@ -836,7 +852,7 @@ GET /api/v1/models
 | `200` | The models. | `{ "models": [ModelProjection] }` (schema below). |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
 
-A `ModelProjection` is `{ "id": string, "displayName": string, "callableNames": string[], "active": boolean, "rolloutPercent": number, "contextWindow": number, "runtime": "meshllm" | "llamacpp" | "vllm", "modelRef": string, "split": boolean, "meshId": string, "maxVramGb": number, "tunables": { "parallel": number|null, "cacheTypeK": string|null, "cacheTypeV": string|null, "batch": number|null, "ubatch": number|null, "flashAttn": boolean|null, "maxOutputTokens": number|null, "reasoning": object|null, "prefixCache": object|null, "toolEmulation": boolean|null, "wireDtype": string|null, "prefillChunking": string|null, "prefillChunkSize": number|null }, "llamacpp"?: object, "vllm"?: object, "sampling"?: object }`. `split` is `true` when the model serves as a layer package across several machines. `meshId` is the machine group the model is assigned to; the leading callable name is that mesh's stable alias. `contextWindow` `0` means Auto. `maxVramGb` is the per-model GB VRAM budget (`0` = no cap). Each `tunables` field is `null` when Auto (unset, MeshLLM auto-plans it). Direct profiles carry their stored `llamacpp` or `vllm` settings block, and `sampling` is present when the model stores sampling overrides ([REQ-RUN-023](../../sdd/spec/runtime-profiles.md#req-run-023-sampling-parameter-defaults)).
+A `ModelProjection` is `{ "id": string, "displayName": string, "callableNames": string[], "active": boolean, "rolloutPercent": number, "contextWindow": number, "runtime": "meshllm" | "llamacpp" | "vllm" | "strata", "modelRef": string, "split": boolean, "meshId": string, "maxVramGb": number, "tunables": { "parallel": number|null, "cacheTypeK": string|null, "cacheTypeV": string|null, "batch": number|null, "ubatch": number|null, "flashAttn": boolean|null, "maxOutputTokens": number|null, "reasoning": object|null, "prefixCache": object|null, "toolEmulation": boolean|null, "wireDtype": string|null, "prefillChunking": string|null, "prefillChunkSize": number|null } | null, "llamacpp"?: object, "strata"?: object, "vllm"?: object, "sampling"?: object }`. `split` is `true` when the model serves as a layer package across several machines. `meshId` is the machine group the model is assigned to; the leading callable name is that mesh's stable alias. `contextWindow` `0` means Auto. `maxVramGb` is the per-model GB VRAM budget (`0` = no cap). Each `tunables` field is `null` when Auto (unset, MeshLLM auto-plans it). Direct profiles carry their stored `llamacpp`, `vllm`, or `strata` settings block, and `sampling` is present when the model stores sampling overrides ([REQ-RUN-023](../../sdd/spec/runtime-profiles.md#req-run-023-sampling-parameter-defaults)).
 
 **Implements:** [REQ-API-005](../../sdd/spec/control-plane-api.md#req-api-005-programmatic-model-management)
 
@@ -852,18 +868,21 @@ POST /api/v1/models
 
 **Origin check:** n/a (automation-key bearer path; Access-backed mutation guard does not apply).
 
-**Request body:** `{ "modelRef": string, "mode"?: "single" | "split", "runtime"?: "meshllm" | "llamacpp" | "vllm", "name"?: string, "meshId"?: string }` — `modelRef` is required, trimmed, and non-empty; `mode` defaults to `single` (`split` builds a layer-package profile); `runtime` defaults to `meshllm`. Direct `llamacpp` profiles are single-machine only and ship with prompt caching/cache reuse enabled for coding-session affinity. Direct `vllm` profiles are single-machine only, take a bare Hugging Face safetensors repository (`:quant` tags are rejected), and run only on Linux + NVIDIA CUDA nodes. `name` is an optional display name (defaults to the model-file segment). `meshId` is an optional existing mesh id (absent means the default mesh). The model id and own callable alias are derived from the reference.
+**Request body:** `{ "modelRef": string, "mode"?: "single" | "split", "runtime"?: "meshllm" | "llamacpp" | "vllm" | "strata", "name"?: string, "meshId"?: string, "strata"?: object | null }`.
+
+`modelRef` is required, trimmed, and non-empty; `mode` defaults to `single` (`split` builds a layer-package profile); `runtime` defaults to `meshllm`. Direct `llamacpp` profiles are single-machine only and ship with prompt caching/cache reuse enabled for coding-session affinity. Direct `vllm` profiles are single-machine only, take a bare Hugging Face safetensors repository (`:quant` tags are rejected), and run only on Linux + NVIDIA CUDA nodes. Strata uses a catalog build or compatible split GGUF reference in single-node mode (see the settings below). `name` is an optional display name (defaults to the model-file segment). `meshId` is an optional existing mesh id (absent means the default mesh). The model id and own callable alias are derived from the reference.
 
 **Response**
 
 | Status | Outcome | Body |
 | --- | --- | --- |
 | `201` | A new inactive model is created in its mesh carrying that mesh's stable callable name (`codeflare-mesh` for the default mesh); it reaches production only through `POST /api/v1/models/{id}/enable`. | `{ "ok": true, "model": ModelProjection }`. |
-| `400` | `modelRef` is missing/blank or carries a `:quant` tag with `runtime: "vllm"`, `runtime` is invalid, a direct runtime was requested with `mode: "split"`, or `meshId` named no existing mesh. | `invalid_model_ref` / `invalid_runtime` / `split_requires_meshllm` / `unknown_mesh` error body. |
+| `400` | `modelRef` is missing/blank or carries a `:quant` tag with `runtime: "vllm"`, `runtime` is invalid, a direct runtime was requested with `mode: "split"`, or `meshId` named no existing mesh. | `invalid_model_ref` / `invalid_runtime` / `split_requires_meshllm` / `unknown_mesh` error body. See [Strata validation errors](#strata-validation-errors). |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
-| `409` | The reference's derived id already exists. | `duplicate_profile` error body. |
+| `409` | The reference's derived id already exists, or a bind-port or callable-name claim conflicts at commit. | `duplicate_profile` error body; commit-time claim conflict: `profile_changed`. |
+| `502` | Could not resolve the immutable revision for a custom Strata source. Nothing was saved. | `strata_revision_unavailable` error body. |
 
-**Implements:** [REQ-API-007](../../sdd/spec/control-plane-api.md#req-api-007-programmatic-model-onboarding), [REQ-ADM-027](../../sdd/spec/setup-admin.md#req-adm-027-model-naming-and-rename), [REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership)
+**Implements:** [REQ-API-007](../../sdd/spec/control-plane-api.md#req-api-007-programmatic-model-onboarding), [REQ-ADM-027](../../sdd/spec/setup-admin.md#req-adm-027-model-naming-and-rename), [REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership), [REQ-RUN-026](../../sdd/spec/runtime-profiles.md#req-run-026-direct-strata-profiles)
 
 ### POST /api/v1/models/{id}
 
@@ -877,7 +896,7 @@ POST /api/v1/models/{id}
 
 **Origin check:** n/a (automation-key bearer path; Access-backed mutation guard does not apply).
 
-**Request body:** `{ "contextWindow"?: number, "modelRef"?: string, "maxVramGb"?: number, "name"?: string, "callName"?: string, "meshId"?: string, "runtime"?: "meshllm" | "llamacpp" | "vllm", "sampling"?: { "mode"?: "thinking" | "instruct" | null, "temperature"?: number | null, "topP"?: number | null, "topK"?: number | null, "minP"?: number | null, "presencePenalty"?: number | null, "repetitionPenalty"?: number | null } | null, "vllm"?: { "maxNumSeqs"?: number | null, "gpuMemoryUtilization"?: number | null, "dtype"?: string | null, "quantization"?: string | null, "contextWindow"?: number, "bindPort"?: number }, "llamacpp"?: { "parallel"?: number, "kvUnified"?: boolean | null, "gpuLayers"?: number | string | null, "cachePrompt"?: boolean, "cacheReuse"?: number, "cacheTypeK"?: string, "cacheTypeV"?: string, "batch"?: number | null, "ubatch"?: number | null, "flashAttn"?: boolean | null, "mmproj"?: boolean | null, "maxOutputTokens"?: number | null, "reasoning"?: object | null, "bindPort"?: number, "hfRepo"?: string | null, "hfFile"?: string | null, "quant"?: string | null }, "parallel"?: number, "cacheTypeK"?: string, "cacheTypeV"?: string, "batch"?: number, "ubatch"?: number, "flashAttn"?: boolean, "maxOutputTokens"?: number, "toolEmulation"?: boolean | null, "wireDtype"?: string | null, "prefillChunking"?: string | null, "prefillChunkSize"?: number | null, "reasoning"?: object }`.
+**Request body:** `{ "contextWindow"?: number | null, "modelRef"?: string, "maxVramGb"?: number, "name"?: string, "callName"?: string, "meshId"?: string, "runtime"?: "meshllm" | "llamacpp" | "vllm" | "strata", "sampling"?: { "mode"?: "thinking" | "instruct" | null, "temperature"?: number | null, "topP"?: number | null, "topK"?: number | null, "minP"?: number | null, "presencePenalty"?: number | null, "repetitionPenalty"?: number | null } | null, "strata"?: object | null, "vllm"?: { "maxNumSeqs"?: number | null, "gpuMemoryUtilization"?: number | null, "dtype"?: string | null, "quantization"?: string | null, "contextWindow"?: number, "bindPort"?: number }, "llamacpp"?: { "parallel"?: number, "kvUnified"?: boolean | null, "gpuLayers"?: number | string | null, "cachePrompt"?: boolean, "cacheReuse"?: number, "cacheTypeK"?: string, "cacheTypeV"?: string, "batch"?: number | null, "ubatch"?: number | null, "flashAttn"?: boolean | null, "mmproj"?: boolean | null, "maxOutputTokens"?: number | null, "reasoning"?: object | null, "bindPort"?: number, "hfRepo"?: string | null, "hfFile"?: string | null, "quant"?: string | null }, "parallel"?: number, "cacheTypeK"?: string, "cacheTypeV"?: string, "batch"?: number, "ubatch"?: number, "flashAttn"?: boolean, "maxOutputTokens"?: number, "toolEmulation"?: boolean | null, "wireDtype"?: string | null, "prefillChunking"?: string | null, "prefillChunkSize"?: number | null, "reasoning"?: object }`.
 
 Every field is optional; an omitted field is left unchanged.
 
@@ -905,15 +924,28 @@ The launch source is carried by the `llamacpp` block's `hfRepo`, `quant`, and op
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | The updated model projection (`callableNames` reflects a changed call name). | `{ "ok": true, "model": ModelProjection }`. |
-| `400` | The context window, model reference, VRAM budget, display name, call name, mesh id, runtime, or runtime tunable was invalid — including a launch source that no longer reconstructs from the reference or a quant tag that resolves no file. | One token from the `400` list below the table. |
+| `200` | The updated model projection (`callableNames` reflects a changed call name). | `{ "ok": true, "model": ModelProjection }`. Strata: `{ "ok": true, "profileId": string, "model": ModelProjection }` (see [ModelProjection](#get-apiv1models)). |
+| `400` | The context window, model reference, VRAM budget, display name, call name, mesh id, runtime, or runtime tunable was invalid — including a launch source that no longer reconstructs from the reference or a quant tag that resolves no file. | One token from the `400` list below the table. See [Strata validation errors](#strata-validation-errors). |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
 | `404` | No model with that id exists. | `unknown_profile` error body. |
-| `409` | The call name is a reserved mesh stable alias (`codeflare-mesh` or a `codeflare-mesh-` prefix) or collides with another model. | `call_name_conflict` error body. |
+| `409` | The call name fails validation, or the edit conflicts at commit. | `call_name_conflict` for a reserved mesh alias or a name already in use at validation. `profile_changed` for a stale snapshot or a competing bind-port or callable-name claim at commit. |
+| `502` | Could not resolve the immutable revision for a custom Strata source. Nothing was saved. | `strata_revision_unavailable` error body. |
+
+On `profile_changed`, fetch the current profile and retry only if it is still the intended profile.
 
 The `400` token is one of `invalid_context_window`, `invalid_model_ref`, `invalid_max_vram`, `invalid_display_name`, `invalid_call_name`, `unknown_mesh`, `invalid_runtime`, `invalid_parallel`, `invalid_batch`, `invalid_ubatch`, `invalid_maxOutputTokens`, `invalid_cacheTypeK`, `invalid_cacheTypeV`, `invalid_flash_attn`, `invalid_mmproj`, `invalid_kv_unified`, `kv_unified_auto_conflict`, `invalid_reasoning`, `invalid_llamacpp`, `invalid_contextWindow`, `invalid_bindPort`, `invalid_hfRepo`, `invalid_cachePrompt`, `bind_port_conflict`, `invalid_quant_tag`, `model_source_mismatch`, `invalid_model_config`, `invalid_sampling`, `invalid_sampling_mode`, or the failing parameter's `invalid_sampling_<field>`.
 
-**Implements:** [REQ-API-005](../../sdd/spec/control-plane-api.md#req-api-005-programmatic-model-management), [REQ-ADM-027](../../sdd/spec/setup-admin.md#req-adm-027-model-naming-and-rename), [REQ-RUN-018](../../sdd/spec/runtime-profiles.md#req-run-018-direct-launch-source-integrity), [REQ-RUN-020](../../sdd/spec/runtime-profiles.md#req-run-020-automation-projector-control), [REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership)
+**Implements:** [REQ-API-005](../../sdd/spec/control-plane-api.md#req-api-005-programmatic-model-management), [REQ-ADM-027](../../sdd/spec/setup-admin.md#req-adm-027-model-naming-and-rename), [REQ-RUN-018](../../sdd/spec/runtime-profiles.md#req-run-018-direct-launch-source-integrity), [REQ-RUN-020](../../sdd/spec/runtime-profiles.md#req-run-020-automation-projector-control), [REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership), [REQ-RUN-026](../../sdd/spec/runtime-profiles.md#req-run-026-direct-strata-profiles)
+
+#### Strata settings and resets
+
+For Strata, the existing add and edit routes accept `runtime: "strata"` and a `strata` settings object. The model reference explicitly selects an upstream catalog build or a compatible Hugging Face split GGUF build. Omitted create values resolve to the applicable [Strata defaults](configuration.md#native-strata-profiles). An omitted edit leaves the current value alone; `null` resets an individual setting or the entire block and explicit `false`, `0`, or `"off"` are retained where valid. The response includes the resolved `strata` settings and effective profile context. See [Strata validation errors](#strata-validation-errors). ([REQ-RUN-026](../../sdd/spec/runtime-profiles.md#req-run-026-direct-strata-profiles))
+
+Custom model responses include the read-only `strata.resolvedRevision` commit. On create, omitting `revision` selects `main`; on edit, omission preserves the saved selection for an unchanged model reference. When changing a model reference with a saved revision override, explicitly supply or reset `revision`; otherwise the edit returns `model_source_mismatch`. Sending `main` or resetting `revision` to `null` selects `main` and can change the pin if a different label was saved. If the effective label and model reference are unchanged, the existing commit is retained even if the upstream label moves. ([REQ-RUN-026](../../sdd/spec/runtime-profiles.md#req-run-026-direct-strata-profiles))
+
+#### Strata validation errors
+
+On Strata add or configure, invalid references return `invalid_model_ref`; a conflicting reference or carried artifact override returns `model_source_mismatch`. Split mode returns `split_requires_meshllm`; incompatible runtime settings blocks or fields return `invalid_model_config`. Invalid settings return `invalid_strata`, `invalid_strata_shards`, `invalid_strata_artifacts`, or `invalid_<field>`; Strata port conflicts detected during validation return `400 bind_port_conflict`. A new competing claim at commit returns `409 profile_changed`. Duplicate operations report port exhaustion separately. ([REQ-RUN-026](../../sdd/spec/runtime-profiles.md#req-run-026-direct-strata-profiles)) A custom source whose immutable revision cannot be resolved returns `strata_revision_unavailable`; no profile change is saved.
 
 ### POST /api/v1/models/{id}/enable
 
@@ -984,6 +1016,7 @@ POST /api/v1/models/{id}/duplicate
 | `201` | The copy was created switched off in the source's mesh and a `model_duplicated` audit event targets the copy with `{ "from": string }` naming the source. | `{ "ok": true, "profileId": string, "model": Model }`. |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
 | `404` | No model with that id exists. | `unknown_profile` error body. |
+| `409` | The copy was not created due to a conflict. | `duplicate_profile` with `profileId` if that sibling already exists, `profile_changed` for a competing bind port or callable name, or `bind_port_conflict` if no Strata port is available. |
 
 **Implements:** [REQ-API-005](../../sdd/spec/control-plane-api.md#req-api-005-programmatic-model-management), [REQ-RUN-017](../../sdd/spec/runtime-profiles.md#req-run-017-profile-duplication)
 

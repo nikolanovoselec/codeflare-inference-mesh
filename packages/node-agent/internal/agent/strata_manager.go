@@ -1,0 +1,324 @@
+package agent
+
+import (
+ "context"
+ "encoding/json"
+ "errors"
+ "fmt"
+ "io"
+ "net"
+ "net/http"
+ "os"
+ "path/filepath"
+ "reflect"
+ "slices"
+ "strconv"
+ "strings"
+ "sync"
+ "syscall"
+ "time"
+)
+
+// StrataManager owns the native Control/engine process group, its preparation,
+// and readiness for one direct profile. REQ-RUN-027 / REQ-NODE-018.
+type StrataManager struct {
+ mu sync.Mutex
+ profile ModelProfile
+ dataDir string
+ prepared strataProvision
+ provision func(context.Context, string, ModelProfile) (strataProvision, error)
+ launch meshLauncher
+ client *http.Client
+ lifetime *strataLifetime
+ state,lastError string
+ live NodeMetrics
+ compatible *bool
+ log runtimeLog
+}
+
+type strataLifetime struct {
+ cancel context.CancelFunc
+ done chan struct{}
+ proc meshProcess
+ target string
+ blocked bool
+ stopping bool
+}
+
+var _ RuntimeManager = (*StrataManager)(nil)
+
+func NewStrataManager(profile ModelProfile,dataDir string)*StrataManager {
+ m:=newStrataManager(profile,"","","",launchStrataProcess)
+ m.dataDir=dataDir
+ return m
+}
+
+func newStrataManager(profile ModelProfile,prepared,control,root string,launch meshLauncher)*StrataManager {
+ return &StrataManager{profile:profile,prepared:strataProvision{prepared:prepared,control:control,root:root},provision:provisionStrata,launch:launch,state:"stopped",
+  client:&http.Client{Timeout:2*time.Second, Transport:&http.Transport{DisableKeepAlives:true},CheckRedirect:func(*http.Request,[]*http.Request)error{return http.ErrUseLastResponse}}}
+}
+
+func (m *StrataManager) Runtime()string{return "strata"}
+func (m *StrataManager) State()string{m.mu.Lock();defer m.mu.Unlock();return m.state}
+func (m *StrataManager) LastError()string{m.mu.Lock();defer m.mu.Unlock();return m.lastError}
+func (m *StrataManager) RuntimeErrorDetail()string{return m.log.Detail()}
+
+func (m *StrataManager) SetState(state string){
+ m.mu.Lock();defer m.mu.Unlock()
+ m.state=state
+ if state!="ready"{m.clearReady();if m.lifetime!=nil{m.lifetime.blocked=true}}
+}
+
+func (m *StrataManager) SetFailure(err error){
+ m.mu.Lock();defer m.mu.Unlock()
+ m.state="failed";m.lastError=err.Error();m.clearReady()
+ if m.lifetime!=nil {m.lifetime.blocked=true}
+}
+
+func (m *StrataManager) TargetURL()string{
+ m.mu.Lock();defer m.mu.Unlock()
+ if m.lifetime!=nil && m.live.APIReady{return m.lifetime.target};return ""
+}
+
+func (m *StrataManager) APIReady()bool{return m.Metrics().APIReady}
+func (m *StrataManager) ReadyModels()[]string{return m.Metrics().ReadyModels}
+
+func (m *StrataManager) Metrics()NodeMetrics{
+ m.mu.Lock();defer m.mu.Unlock()
+ result:=m.live;result.RuntimeKind="strata";result.CudaAvailable=m.compatible;result.RuntimeState=m.state;result.LastError=m.lastError
+ result.ReadyModels=slices.Clone(result.ReadyModels)
+ return result
+}
+
+func (m *StrataManager) clearReady(){
+ control,engine:=m.live.StrataControlVersion,m.live.StrataEngineVersion
+ m.live=NodeMetrics{StrataControlVersion:control,StrataEngineVersion:engine}
+}
+
+func (m *StrataManager) Start(ctx context.Context)error{
+ if err:=ctx.Err();err!=nil{return err}
+ m.mu.Lock();defer m.mu.Unlock()
+ if m.lifetime!=nil{if m.lifetime.stopping{return ErrStopInProgress};return nil}
+ m.log.ResetLifecycle();m.live=NodeMetrics{};m.lastError="";m.state="downloading"
+ lifeCtx,cancel:=context.WithCancel(context.Background())
+ run:=&strataLifetime{cancel:cancel,done:make(chan struct{})}
+ m.lifetime=run
+ go m.run(lifeCtx,run,m.profile,m.prepared)
+ return nil
+}
+
+func (m *StrataManager) run(ctx context.Context,run *strataLifetime,p ModelProfile,prepared strataProvision){
+ var runErr error
+ defer func(){
+  run.cancel()
+  m.mu.Lock();defer m.mu.Unlock()
+  m.clearReady();m.lifetime=nil
+  switch {
+  case run.stopping:m.state="stopped"
+  case run.blocked: // Preserve the lifecycle state set by withdrawal.
+  case errors.Is(runErr,ErrRuntimeDependencyMissing):m.state="dependency-missing";m.lastError=runErr.Error()
+  default:m.state="failed";if runErr!=nil{m.lastError=runErr.Error()}
+  }
+  close(run.done)
+ }()
+ if prepared.prepared==""{
+  prep,cancel:=context.WithTimeout(ctx,6*time.Hour)
+  prepared,runErr=m.provision(prep,m.dataDir,p)
+  cancel()
+  m.mu.Lock()
+  if prepared.control!=""{m.live.StrataControlVersion=strataControl.version}
+  m.live.StrataEngineVersion=prepared.engineVersion
+  if runErr==nil || errors.Is(runErr,ErrRuntimeDependencyMissing){compat:=runErr==nil;m.compatible=&compat}
+  m.mu.Unlock()
+  if runErr!=nil{return}
+ }
+ rendered,err:=renderStrataProfile(p,prepared.prepared,prepared.root)
+ if err!=nil{runErr=err;return}
+ var private struct {Vision struct{GPU bool `json:"gpu"`} `json:"vision"`; Args []string `json:"args"`}
+ if err:=json.Unmarshal(rendered,&private);err!=nil{runErr=err;return}
+ visionHint:=""
+ if strings.Contains(string(rendered),`"vision":{`){visionHint="cpu";if private.Vision.GPU{visionHint="gpu"}}
+ if device:=strataFlagValue(private.Args,"--vision-device");oneOf(device,"cpu","gpu"){visionHint=device}
+ dir,err:=os.MkdirTemp(prepared.root,".serve-");if err!=nil{runErr=err;return};defer os.RemoveAll(dir)
+ cfg:=filepath.Join(dir,"profile.json")
+ if err:=writeStrataPrivateFile(cfg,rendered);err!=nil{runErr=err;return}
+ port:=p.Strata.BindPort
+ if port==0{
+  listener,err:=net.Listen("tcp4","127.0.0.1:0");if err!=nil{runErr=err;return}
+  port=listener.Addr().(*net.TCPAddr).Port;_ = listener.Close()
+ }
+ portText:=strconv.Itoa(port)
+ target:="http://127.0.0.1:"+portText
+ ready:=filepath.Join(dir,"ready.json")
+ args:=[]string{"serve","--profile",cfg,"--host","127.0.0.1","--port",portText,"--offline","--ready-file",ready}
+ // The ready file's time is compared with this launch, not merely its mtime.
+ started:=time.Now().Truncate(time.Millisecond)
+ m.mu.Lock()
+ if ctx.Err()!=nil || run.stopping || run.blocked{m.mu.Unlock();runErr=ctx.Err();return}
+ proc,err:=m.launch(ctx,prepared.control,args,prepared.env,&m.log)
+ if err!=nil{m.mu.Unlock();runErr=fmt.Errorf("start Strata Control: %w",err);return}
+ run.proc,run.target=proc,target
+ if !run.blocked{m.state="starting"}
+ m.mu.Unlock()
+ exited:=make(chan error,1)
+ go func(){exited<-proc.Wait()}()
+ pid,ok:=proc.(interface{PID() int})
+ if !ok{_ = proc.Kill();<-exited;runErr=fmt.Errorf("Strata launch PID is unavailable");return}
+ tick:=time.NewTicker(400*time.Millisecond);defer tick.Stop()
+ check:=time.NewTimer(45*time.Minute);defer check.Stop()
+ var instance string
+ hasReady:=false
+ for {
+  select {
+  case err:=<-exited:
+   runErr=fmt.Errorf("Strata Control exited: %v",err);return
+  case <-ctx.Done():
+   _ = proc.Kill();<-exited;runErr=ctx.Err();return
+  case <-check.C:
+   _ = proc.Kill();<-exited;runErr=fmt.Errorf("Strata readiness timed out for %s",p.UpstreamModel);return
+  case <-tick.C:
+   id,err:=strataReadyInstance(ready,pid.PID(),port,target,p.UpstreamModel,started)
+   var live NodeMetrics
+   if err==nil && instance!="" && id!=instance{err=fmt.Errorf("Strata instance changed outside agent supervision")}
+   if err==nil {
+    instance=id
+    live,err=m.pollStrataLive(ctx,target,instance,p,visionHint)
+   }
+   m.mu.Lock()
+   if !run.blocked {
+    if err!=nil{
+     m.clearReady();m.state="starting";m.lastError=err.Error()
+     if hasReady {check.Reset(45*time.Minute);hasReady=false}
+    }else{
+     if !hasReady{check.Stop();hasReady=true}
+     live.StrataControlVersion=m.live.StrataControlVersion;live.StrataEngineVersion=m.live.StrataEngineVersion
+     m.live=live;m.state="ready";m.lastError=""
+    }
+   }
+   m.mu.Unlock()
+  }
+ }
+}
+
+func (m *StrataManager) Stop(ctx context.Context)error{
+ m.mu.Lock()
+ run:=m.lifetime
+ if run==nil{m.state="stopped";m.clearReady();m.mu.Unlock();return nil}
+ if run.stopping{m.mu.Unlock();return ErrStopInProgress}
+ run.stopping=true;run.blocked=true;m.state="stopping";m.clearReady()
+ proc:=run.proc
+ m.mu.Unlock()
+ if proc==nil{run.cancel()}else if err:=proc.Signal(syscall.SIGTERM);err!=nil{_ = proc.Kill()}
+ timer:=time.NewTimer(6*time.Second);defer timer.Stop()
+ select{
+ case <-run.done:return nil
+ case <-timer.C:run.cancel()
+ case <-ctx.Done():run.cancel();return ctx.Err()
+ }
+ select{case <-run.done:return nil;case <-ctx.Done():return ctx.Err()}
+}
+
+func (m *StrataManager) Restart(ctx context.Context)error{
+ if err:=m.Stop(ctx);err!=nil{return err};return m.Start(ctx)
+}
+
+func (m *StrataManager) RestartWithProfile(ctx context.Context,p ModelProfile)error{
+ if err:=m.Stop(ctx);err!=nil{return err}
+ m.mu.Lock();m.profile=p;m.mu.Unlock()
+ return m.Start(ctx)
+}
+
+func strataReadyInstance(file string,pid,port int,target,model string,started time.Time)(string,error){
+ fail:=func()(string,error){return "",fmt.Errorf("waiting for Strata ready record from this launch")}
+ f,err:=os.Open(file);if err!=nil{return fail()};defer f.Close()
+ var rec struct {
+  Schema int `json:"schema_version"`
+  PID int `json:"pid"`
+  Port int `json:"bound_port"`
+  Host string `json:"bound_host"`
+  URL string `json:"api_url"`
+  Instance string `json:"instance_id"`
+  Model string `json:"model_id"`
+  APIState string `json:"api_state"`
+  ModelState string `json:"model_state"`
+  Created float64 `json:"created_at"`
+ }
+ if err:=json.NewDecoder(io.LimitReader(f,4096)).Decode(&rec);err!=nil{return fail()}
+ if rec.Schema!=1 || rec.PID!=pid || rec.Port!=port || rec.Host!="127.0.0.1" || rec.URL!=target || rec.Instance=="" || rec.Model!=model || rec.APIState!="ready" || rec.ModelState!="ready" || rec.Created<float64(started.UnixMilli())/1000{return fail()}
+ return rec.Instance,nil
+}
+
+func (m *StrataManager) strataProbe(ctx context.Context,target,path string,out any)error{
+ req,err:=http.NewRequestWithContext(ctx,http.MethodGet,target+path,nil);if err!=nil{return err}
+ r,err:=m.client.Do(req);if err!=nil{return err};defer r.Body.Close()
+ if r.StatusCode!=http.StatusOK{return fmt.Errorf("Strata %s returned HTTP %d",path,r.StatusCode)}
+ return json.NewDecoder(io.LimitReader(r.Body,2<<20)).Decode(out)
+}
+
+type strataStatus struct {
+ Service string `json:"service"`
+ Model string `json:"model"`
+ Loaded bool `json:"loaded"`
+ Context struct {Max int `json:"max_positions"`} `json:"context"`
+ Activity struct {InFlight int `json:"in_flight"`} `json:"activity"`
+ Vision struct {Enabled bool `json:"enabled"`; Available bool `json:"available"`; Error *string `json:"error"`} `json:"vision"`
+ Concurrency struct {Serving int `json:"serving"`} `json:"concurrency"`
+}
+
+func (m *StrataManager) pollStrataLive(ctx context.Context,target,instance string,p ModelProfile,visionHint string)(NodeMetrics,error){
+ fail:=func(why string)(NodeMetrics,error){return NodeMetrics{},fmt.Errorf("Strata not ready: %s",why)}
+ var list struct {Data []struct {
+  ID string `json:"id"`
+  Status struct{Value string `json:"value"`} `json:"status"`
+  Max int `json:"max_model_len"`
+  Arch struct{Modalities []string `json:"input_modalities"`} `json:"architecture"`
+ } `json:"data"`}
+ if err:=m.strataProbe(ctx,target,"/v1/models",&list);err!=nil{return fail(err.Error())}
+ if len(list.Data)!=1{return fail("expected one served model")};model:=list.Data[0]
+ if model.ID!=p.UpstreamModel || model.Status.Value!="loaded" {return fail("served model identity or state differs")}
+ var status strataStatus
+ if err:=m.strataProbe(ctx,target,"/v1/status",&status);err!=nil{return fail(err.Error())}
+ if status.Service!="strata" || !status.Loaded || status.Model!=p.UpstreamModel{return fail("status does not identify the loaded model")}
+ ctxMax:=min(model.Max,status.Context.Max)
+ if ctxMax<=0 || ctxMax<strataContext(p){return fail("effective context is smaller than requested")}
+ if p.Strata.Parallel>0 && status.Concurrency.Serving>0 && status.Concurrency.Serving!=p.Strata.Parallel{return fail("effective parallelism differs")}
+ var metrics struct {
+  Engine struct {Model string `json:"model"`; Drafting string `json:"drafting"`; VisionDevice string `json:"vision_device"`; VisionNote string `json:"vision_note"`} `json:"engine"`
+ }
+ if err:=m.strataProbe(ctx,target,"/metrics",&metrics);err!=nil{return fail(err.Error())}
+ var telemetry struct{ Instance struct{ID string `json:"id"`; State string `json:"state"`} `json:"instance"` }
+ if err:=m.strataProbe(ctx,target,"/v1/telemetry",&telemetry);err!=nil{return fail(err.Error())}
+ if metrics.Engine.Model!=p.UpstreamModel || telemetry.Instance.ID!=instance || telemetry.Instance.State!="ready"{return fail("engine telemetry identifies a different process, state or model")}
+ draft:=metrics.Engine.Drafting
+ // An explicit choice must match the engine, which may fall back.
+ if asked:=p.Strata.Drafting;!oneOf(asked,"","auto") && (draft!=asked && !(asked=="off" && draft=="")){return fail("effective drafter differs from explicit selection")}
+ if draft=="" && p.Strata.Drafting=="off" {draft="off"}
+ if !oneOf(draft,"off","mtp","dflash2") {draft=""}
+ image:=slices.Contains(model.Arch.Modalities,"image")
+ if image!=(status.Vision.Available && status.Vision.Enabled) || status.Vision.Error!=nil{return fail("vision reports inconsistent live state")}
+ vision:="off"
+ if image {
+  switch {
+  case metrics.Engine.VisionNote!="":vision="cpu"
+  case oneOf(metrics.Engine.VisionDevice,"cpu","gpu"):vision=metrics.Engine.VisionDevice
+  case visionHint=="cpu":vision="cpu" // the external CPU-only reader is the launched program
+  default:vision="" // active capability is visible, but the pinned endpoint did not prove the device
+  }
+ }
+ if asked:=p.Strata.Vision;!oneOf(asked,"","auto") && vision!=asked{return fail("effective vision differs from explicit selection")}
+ return NodeMetrics{LoadedModel:p.UpstreamModel,LoadedProfileID:p.ID,LoadedProfileVersion:p.Version,ReadyModels:[]string{p.UpstreamModel},APIReady:true,StrataContextWindow:ctxMax,StrataDrafting:draft,StrataVision:vision},nil
+}
+
+func (m *StrataManager) Inflight(ctx context.Context)int{
+ m.mu.Lock();target:="";if m.lifetime!=nil{target=m.lifetime.target};m.mu.Unlock()
+ if target==""{return 0}
+ var status strataStatus
+ if m.strataProbe(ctx,target,"/v1/status",&status)!=nil || status.Service!="strata"{return 0};return status.Activity.InFlight
+}
+
+// MatchesProfile binds both the proxy and heartbeat to the running desired
+// generation, including same-version setting changes.
+func (m *StrataManager) MatchesProfile(p ModelProfile) bool {
+ m.mu.Lock();defer m.mu.Unlock()
+ return p.Runtime=="strata" && p.ID==m.profile.ID && p.Version==m.profile.Version && p.ContextWindow==m.profile.ContextWindow && p.UpstreamModel==m.profile.UpstreamModel && p.SourceMode==m.profile.SourceMode && p.MeshLLM.Split==m.profile.MeshLLM.Split && reflect.DeepEqual(p.Strata,m.profile.Strata)
+}

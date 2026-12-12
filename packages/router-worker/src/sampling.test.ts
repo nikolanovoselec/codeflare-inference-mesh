@@ -67,6 +67,16 @@ describe('sampling parameter defaults', () => {
     expect(callerRepetition).not.toHaveProperty('repeat_penalty')
   })
 
+  it('REQ-RUN-023 injects omitted Strata repetition penalty under its OpenAI-compatible name', () => {
+    const modelRef = 'qwen4-35b-a3b:UD-IQ4_XS'
+    const { vllm: _, ...base } = vllmProfile()
+    const profile: ModelProfile = { ...base, upstreamModel: modelRef, runtime: 'strata', sourceMode: 'strata-native', strata: { modelRef, bindPort: 4310 }, sampling: { repetitionPenalty: 1.2 } }
+    const injected = withSamplingDefaults({}, profile)
+    expect(injected).toHaveProperty('repetition_penalty', 1.2)
+    expect(injected).not.toHaveProperty('repeat_penalty')
+    expect(withSamplingDefaults({ repetition_penalty: 1.4 }, profile).repetition_penalty).toBe(1.4)
+  })
+
   it('REQ-RUN-023 validates ranges, clears fields with null, and clears the block with a null value', () => {
     expect(resolveSampling(undefined, { temperature: 3 })).toEqual({ error: 'invalid_sampling_temperature' })
     expect(resolveSampling(undefined, { topP: 0 })).toEqual({ error: 'invalid_sampling_topP' })

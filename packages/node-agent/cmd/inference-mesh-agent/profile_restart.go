@@ -40,8 +40,68 @@ func (s *serviceLoop) beginProfileRestart(cfg agent.Config) bool {
 	return ok
 }
 
-func (s *serviceLoop) finishProfileRestart(ctx context.Context, cfg agent.Config, restartState string) {
-	defer finishRestart(&s.restartMu, &s.restartPending)
+type runtimeVersionChanges uint8
+
+const (
+	meshVersionChange runtimeVersionChanges = 1 << iota
+	llamaVersionChange
+	vllmVersionChange
+)
+
+func changedRuntimeVersions(before, after agent.RuntimeBinaryVersions) runtimeVersionChanges {
+	var changes runtimeVersionChanges
+	if before.MeshLLM != after.MeshLLM || before.MeshLLMRepository != after.MeshLLMRepository {
+		changes |= meshVersionChange
+	}
+	if before.LlamaCpp != after.LlamaCpp {
+		changes |= llamaVersionChange
+	}
+	if before.Vllm != after.Vllm {
+		changes |= vllmVersionChange
+	}
+	return changes
+}
+
+func runtimeVersionTarget(kind string) runtimeVersionChanges {
+	switch effectiveRuntimeKind(kind) {
+	case "meshllm":
+		return meshVersionChange
+	case "llamacpp":
+		return llamaVersionChange
+	case "vllm":
+		return vllmVersionChange
+	default: // Strata has no legacy binary version selector.
+		return 0
+	}
+}
+
+// startHeartbeatRestart takes an already-claimed restart slot and a selected
+// profile. Acceptance acknowledges the nonce and claims only the target's
+// pending binary selection. Stop contention can requeue that version work.
+func (s *serviceLoop) startHeartbeatRestart(ctx context.Context, cfg agent.Config, profile agent.ModelProfile, epoch uint64, restartState string) {
+	if s.pendingReloadNonce != "" {
+		s.lastReloadNonce = s.pendingReloadNonce
+		s.pendingReloadNonce = ""
+	}
+	s.restartMu.Lock()
+	acceptedVersions := s.pendingRuntimeVersions & runtimeVersionTarget(profile.Runtime)
+	s.pendingRuntimeVersions &^= acceptedVersions
+	s.restartMu.Unlock()
+	go s.finishProfileRestart(ctx, cfg, epoch, restartState, acceptedVersions)
+}
+
+func (s *serviceLoop) finishProfileRestart(ctx context.Context, cfg agent.Config, epoch uint64, restartState string, acceptedVersions runtimeVersionChanges) {
+	var stopContended bool
+	defer func() {
+		s.restartMu.Lock()
+		defer s.restartMu.Unlock()
+		if stopContended {
+			// Requeue the kind, not the captured config. A newer selection for
+			// this kind stays pending and the next restart takes the latest config.
+			s.pendingRuntimeVersions |= acceptedVersions
+		}
+		s.restartPending = false
+	}()
 	// Bound the restart so a Stop hung on a mesh-llm ignoring SIGTERM cannot block this
 	// goroutine and strand the restart-pending latch, which would suppress every future
 	// restart on this node until it is relaunched by hand. REQ-RUN-010.
@@ -54,6 +114,10 @@ func (s *serviceLoop) finishProfileRestart(ctx context.Context, cfg agent.Config
 		provisionMeshPeerFirewall(ctx, s.cmdRunner, s.goos, s.warpIface, profile)
 	}
 	manager := s.currentManager()
+	if hasProfile && profile.Runtime == "strata" {
+		s.finishStrataRestart(ctx, cfg, profile, manager, epoch, startRuntimeForProfile)
+		return
+	}
 	if hasProfile && manager != nil && effectiveRuntimeKind(manager.Runtime()) != effectiveRuntimeKind(profile.Runtime) {
 		if err := waitForDrain(ctx, s.activeRequests, manager, s.drainTimeout); err != nil && ctx.Err() != nil {
 			manager.SetFailure(err)
@@ -62,7 +126,8 @@ func (s *serviceLoop) finishProfileRestart(ctx context.Context, cfg agent.Config
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		stopErr := manager.Stop(stopCtx)
 		stopCancel()
-		if errors.Is(stopErr, agent.ErrStopInProgress) {
+		stopContended = errors.Is(stopErr, agent.ErrStopInProgress)
+		if stopContended || (stopErr != nil && manager.Runtime() == "strata") {
 			// Do not start a replacement over a process another Stop is still
 			// terminating (same bind port and GPU); fail the switch and let a
 			// later heartbeat retry once the shutdown completes.
@@ -86,6 +151,7 @@ func (s *serviceLoop) finishProfileRestart(ctx context.Context, cfg agent.Config
 	installError, err := restartRuntimeForSelectedProfile(ctx, cfg, manager, s.activeRequests, s.drainTimeout, restartState)
 	s.setManager(manager, installError)
 	if err != nil {
+		stopContended = errors.Is(err, agent.ErrStopInProgress)
 		manager.SetFailure(err)
 		return
 	}
@@ -137,7 +203,11 @@ func (s *serviceLoop) foldUpdateError(current string) string {
 }
 
 func beginRuntimeProfileRestart(cfg agent.Config, manager agent.RuntimeManager, loadState *runtimeLoadState, restartMu *sync.Mutex, restartPending *bool) (agent.Config, bool) {
-	nextProfile := selectedProfileKey(cfg)
+	profile, selected := agent.SelectedProfile(cfg)
+	if !selected {
+		return agent.Config{}, false
+	}
+	nextProfile := profileKey(profile)
 	runtimeState := manager.State()
 	// upForTarget blocks a restart while the runtime is already up for the profile we still
 	// want, whether it is still loading it (starting/downloading/stopping) or already serving
@@ -147,14 +217,13 @@ func beginRuntimeProfileRestart(cfg agent.Config, manager agent.RuntimeManager, 
 	// A switch to a different profile (nextProfile != TargetKey) still preempts the stale start,
 	// and a failed runtime still restarts, since neither is up for the target.
 	upForTarget := (runtimeState == "starting" || runtimeState == "downloading" || runtimeState == "stopping" || runtimeState == "ready" || runtimeState == "running") && loadState.TargetKey() == nextProfile
-	if nextProfile == "" || nextProfile == loadState.Key() || upForTarget || !beginRestart(restartMu, restartPending) {
+	if nextProfile == loadState.Key() || upForTarget || !beginRestart(restartMu, restartPending) {
 		return agent.Config{}, false
 	}
-	manager.SetState("starting")
-	if profile, ok := agent.SelectedProfile(cfg); ok {
+	// Keep reporting the legacy runtime until the switch owns Stop.
+	if profile.Runtime != "strata" || manager.Runtime() == "strata" {
+		manager.SetState("starting")
 		loadState.SetStarting(profile)
-	} else {
-		loadState.Clear()
 	}
 	return cfg, true
 }
@@ -201,8 +270,8 @@ func restartRuntimeForSelectedProfile(ctx context.Context, cfg agent.Config, man
 // seam fails closed there.
 func restartLlamaCppRuntime(ctx context.Context, cfg agent.Config, profile agent.ModelProfile, manager agent.RuntimeManager) (string, error) {
 	if direct, ok := manager.(*agent.LlamaCppManager); ok {
-		binaryPath, backend, installError := llamaCppBinaryPath(cfg)
-		if err := direct.RestartWithLlamaInput(ctx, llamaCppInput(profile, binaryPath, cfg.DataDir, backend)); err != nil && !errors.Is(err, agent.ErrRuntimeDependencyMissing) {
+		input, installError := llamaCppInput(profile, cfg)
+		if err := direct.RestartWithLlamaInput(ctx, input); err != nil && !errors.Is(err, agent.ErrRuntimeDependencyMissing) {
 			return installError, err
 		}
 		return installError, nil
@@ -234,12 +303,8 @@ type meshInputRestarter interface {
 
 func restartMeshRuntime(ctx context.Context, cfg agent.Config, profile agent.ModelProfile, manager agent.RuntimeManager) (string, error) {
 	if mesh, ok := manager.(*agent.MeshLLMManager); ok {
-		binaryPath, installErr := agent.EnsureMeshLLMVersion(cfg.DataDir, cfg.MeshLLMFlavor, cfg.MeshLLMAllowUnpinned, cfg.RuntimeVersions.MeshLLM, agent.WithMeshLLMRepository(cfg.RuntimeVersions.MeshLLMRepository))
-		installError := ""
-		if installErr != nil {
-			installError = installErr.Error()
-		}
-		if err := mesh.RestartWithBinaryInput(ctx, meshRenderInput(profile, cfg), profile.ContextWindow, binaryPath); err != nil && !errors.Is(err, agent.ErrRuntimeDependencyMissing) {
+		input, binaryPath, installError := provisionMeshRuntime(profile, cfg)
+		if err := mesh.RestartWithBinaryInput(ctx, input, profile.ContextWindow, binaryPath); err != nil && !errors.Is(err, agent.ErrRuntimeDependencyMissing) {
 			return installError, err
 		}
 		return installError, nil
@@ -253,4 +318,152 @@ func restartMeshRuntime(ctx context.Context, cfg agent.Config, profile agent.Mod
 	// Fail closed: a manager satisfying neither restart seam must surface as a
 	// failed restart, never as a silent success the reconciler marks ready.
 	return "", fmt.Errorf("no restart path for runtime kind %q", manager.Runtime())
+}
+
+// reconcileStrata covers desired-state convergence for the native runtime
+// without changing legacy empty-list, retry or bootstrap behavior.
+func (s *serviceLoop) reconcileStrata(ctx context.Context, cfg agent.Config, epoch uint64, reactivated bool) bool {
+	manager := s.currentManager()
+	profile, selected := agent.SelectedProfile(cfg)
+	if manager == nil && (!selected || profile.Runtime != "strata") {
+		return false
+	}
+	if manager != nil && manager.Runtime() != "strata" {
+		return false // The runtime-switch dispatcher owns legacy managers.
+	}
+	if !selected {
+		if manager.State() == "stopped" {
+			return true
+		}
+		// Clear ingress before draining, even when a pending restart owns Stop.
+		manager.SetState("stopping")
+		s.loadState.Clear()
+		if !beginRestart(&s.restartMu, &s.restartPending) {
+			return true
+		}
+		go func() {
+			defer finishRestart(&s.restartMu, &s.restartPending)
+			_ = waitForDrain(ctx, s.activeRequests, manager, s.drainTimeout)
+			stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := manager.Stop(stopCtx); err != nil {
+				manager.SetFailure(err)
+			}
+		}()
+		return true
+	}
+	needsRestart := manager == nil || reactivated || s.pendingReloadNonce != ""
+	if manager != nil {
+		state := manager.State()
+		desired := profileKey(profile)
+		needsRestart = needsRestart || profile.Runtime != "strata" || desired != s.loadState.TargetKey() || state == "failed" || state == "dependency-missing" || state == "stopping" || state == "deactivated"
+		if direct, ok := manager.(*agent.StrataManager); ok && !direct.MatchesProfile(profile) {
+			needsRestart = true
+		}
+	}
+	if needsRestart && beginRestart(&s.restartMu, &s.restartPending) {
+		if manager != nil {
+			manager.SetState("starting")
+		}
+		s.loadState.SetStarting(profile)
+		s.startHeartbeatRestart(ctx, cfg, profile, epoch, "starting")
+	}
+	return true
+}
+
+// Clear the old target after a superseded restart so a later heartbeat can
+// reconcile even if the same profile is now assigned. An intentional Stop on
+// an unchanged assignment leaves its target intact.
+func (s *serviceLoop) clearStaleStrataTargetLocked(manager agent.RuntimeManager) {
+	if manager == nil || manager.Runtime() != "strata" {
+		return
+	}
+	s.managerMu.RLock()
+	defer s.managerMu.RUnlock()
+	if s.manager == manager {
+		s.loadState.Clear()
+	}
+}
+
+// Check ownership before drain and again at the point that commits to Stop.
+// A heartbeat after that commitment may prevent launch but cannot undo Stop.
+func (s *serviceLoop) checkStrataRestartBeforeStop(ctx context.Context, profile agent.ModelProfile, manager agent.RuntimeManager, epoch uint64, authorizeStop bool) bool {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	if s.currentManager() != manager {
+		return false
+	}
+	current, selected := agent.SelectedProfile(*s.cfg)
+	deactivated := s.strataDeactivated.Load()
+	legacy := manager.Runtime() != "strata"
+	if epoch != s.assignmentEpoch || deactivated || !selected || profileKey(profile) != profileKey(current) {
+		s.clearStaleStrataTargetLocked(manager)
+		if legacy && (deactivated || manager.State() == "deactivated" ||
+			(selected && current.Runtime != "strata" && profileKey(current) != s.loadState.TargetKey())) {
+			// Preserve reconciliation when the heartbeat still needs a different
+			// legacy profile or deactivation stopped this one independently.
+			s.loadState.SetStarting(profile)
+		}
+		return false
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	if authorizeStop && legacy {
+		// If this Stop runs but the switch loses launch ownership, the Strata
+		// target tells a subsequent heartbeat to recover the legacy runtime.
+		manager.SetState("starting")
+		s.loadState.SetStarting(profile)
+	}
+	return true
+}
+
+// finishStrataRestart drains and stops without holding desired-state locks.
+// Strata Start then only schedules background work; start and publication can
+// share the lock that serializes assignment updates and deactivation.
+func (s *serviceLoop) finishStrataRestart(ctx context.Context, cfg agent.Config, profile agent.ModelProfile, manager agent.RuntimeManager, epoch uint64,
+	start func(context.Context, agent.Config, agent.ModelProfile, *agent.MeshBootstrap) (agent.RuntimeManager, string, error)) {
+	var stopErr error
+	if manager != nil {
+		if !s.checkStrataRestartBeforeStop(ctx, profile, manager, epoch, false) {
+			return
+		}
+		// A drain timeout still permits Stop; ownership and the outer restart
+		// deadline are checked when authorizing it.
+		_ = waitForDrain(ctx, s.activeRequests, manager, s.drainTimeout)
+		if !s.checkStrataRestartBeforeStop(ctx, profile, manager, epoch, true) {
+			return
+		}
+		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		stopErr = manager.Stop(stopCtx)
+		cancel()
+	}
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	if epoch != s.assignmentEpoch {
+		s.clearStaleStrataTargetLocked(manager)
+		return
+	}
+	if s.currentManager() != manager {
+		return
+	}
+	if stopErr != nil {
+		if !s.strataDeactivated.Load() && !errors.Is(stopErr, agent.ErrStopInProgress) {
+			manager.SetFailure(stopErr)
+		}
+		return
+	}
+	current, ok := agent.SelectedProfile(*s.cfg)
+	if ctx.Err() != nil || s.strataDeactivated.Load() || !ok || profileKey(profile) != profileKey(current) {
+		return
+	}
+	s.activeRequests.Reset()
+	started, installError, err := start(ctx, cfg, profile, nil)
+	if err != nil {
+		if manager != nil {
+			manager.SetFailure(err)
+		}
+		return
+	}
+	s.setManager(started, installError)
 }

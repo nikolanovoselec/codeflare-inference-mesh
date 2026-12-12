@@ -6,13 +6,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nikolanovoselec/codeflare-inference-mesh/packages/node-agent/internal/agent"
@@ -42,7 +46,7 @@ func TestREQNODE010ProfileRestartProvisionsMeshPeerFirewall(t *testing.T) {
 	loop.goos = "linux"
 	loop.warpIface = "CloudflareWARP"
 
-	loop.finishProfileRestart(context.Background(), cfg, "starting")
+	loop.finishProfileRestart(context.Background(), cfg, 0, "starting", 0)
 
 	mu.Lock()
 	got := allow
@@ -160,7 +164,7 @@ func TestREQNODE007HeartbeatMetricsCarryMeshState(t *testing.T) {
 
 func TestREQNODE013LlamaCppBinaryPathUsesHostInstalledOverride(t *testing.T) {
 	cfg := agent.Config{DataDir: t.TempDir(), LlamaCppBinaryPath: " /opt/llama-cuda/bin/llama-server ", RuntimeVersions: agent.RuntimeBinaryVersions{LlamaCpp: "b9928"}}
-	binaryPath, backend, installError := llamaCppBinaryPath(cfg)
+	binaryPath, backend, _, installError := llamaCppBinaryPath(cfg)
 	if binaryPath != "/opt/llama-cuda/bin/llama-server" {
 		t.Fatalf("expected host-installed llama.cpp binary override, got %q", binaryPath)
 	}
@@ -205,6 +209,248 @@ func TestREQNODE013RuntimeVersionChangeRestartsSelectedProfile(t *testing.T) {
 	if current.RuntimeVersions.MeshLLM != "v0.73.0" || current.RuntimeVersions.LlamaCpp != "b9912" {
 		t.Fatalf("runtime versions not persisted: %#v", current.RuntimeVersions)
 	}
+}
+
+func TestREQNODE013HeartbeatUsesProvisionedLegacyVersion(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("fixture uses a Linux executable shim")
+	}
+	for _, tc := range []struct {
+		kind            string
+		binary          string
+		version         string
+		allowUnverified bool
+	}{
+		{kind: "meshllm", binary: "mesh-llm", version: "v0.72.2"},
+		{kind: "meshllm", binary: "mesh-llm", version: "v0.72.2", allowUnverified: true},
+		{kind: "llamacpp", binary: "llama-server", version: "b9912"},
+		{kind: "llamacpp", binary: "llama-server", version: "b9912", allowUnverified: true},
+	} {
+		name := tc.kind + "/verified"
+		if tc.allowUnverified {
+			name = tc.kind + "/unverified"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			binary := filepath.Join(dir, tc.binary)
+			t.Setenv("PATH", dir)
+			script := "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '" + tc.version + "'; exit 0; fi\nexec /bin/sleep 30\n"
+			if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			router := newRouterFixture(t, agent.HeartbeatResponse{})
+			profile := agent.ModelProfile{ID: "test", Runtime: tc.kind, Active: true}
+			cfg := agent.Config{RouterURL: router.server.URL, DataDir: dir, Profiles: []agent.ModelProfile{profile}, ActiveProfileIDs: []string{profile.ID}, RuntimeVersions: agent.RuntimeBinaryVersions{MeshLLM: tc.version, LlamaCpp: tc.version}}
+			if tc.allowUnverified {
+				cfg.MeshLLMAllowUnpinned = true
+				cfg.LlamaCppBinaryPath = binary
+			}
+			ctx := context.Background()
+			manager, installError, err := startRuntimeForProfile(ctx, cfg, profile, nil)
+			if manager != nil {
+				defer manager.Stop(ctx)
+			}
+			if err != nil || installError != "" || manager == nil {
+				t.Fatalf("fixture launch: %v, %s", err, installError)
+			}
+			cfg.RuntimeVersions = agent.RuntimeBinaryVersions{MeshLLM: "v0.73.0", LlamaCpp: "b9928"}
+			loop := newLoopForTest(t, cfg, &agent.ActiveCounter{}, manager, nil, nil)
+			loop.cudaProbe = func() bool { return false }
+			loop.cmdRunner = func(context.Context, string, ...string) ([]byte, error) { return nil, nil }
+			loop.tick(ctx)
+			if router.requestCount() != 1 {
+				t.Fatalf("heartbeat did not reach router: %s", loop.currentHeartbeatError())
+			}
+			metrics := router.request(0).Metrics
+			var wantMesh, wantLlama string
+			if !tc.allowUnverified {
+				if tc.kind == "meshllm" {
+					wantMesh = tc.version
+				} else {
+					wantLlama = tc.version
+				}
+			}
+			if metrics.MeshLLMVersion != wantMesh || metrics.LlamaCppVersion != wantLlama {
+				t.Errorf("wire heartbeat: MeshLLM %q, llama.cpp %q; want %q, %q", metrics.MeshLLMVersion, metrics.LlamaCppVersion, wantMesh, wantLlama)
+			}
+		})
+	}
+}
+
+func TestREQNODE013REQNODE014HeartbeatRestartsForApplicableLegacySelection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		loop, outgoing, legacy, _ := legacyStrataSwitchFixture(t)
+		ctx := context.Background()
+		loop.handleResponse(ctx, agent.HeartbeatResponse{DesiredRuntimeVersions: agent.RuntimeBinaryVersions{LlamaCpp: "b9928"}})
+		synctest.Wait()
+		if outgoing.restartCount() != 0 {
+			t.Errorf("a llama.cpp-only selection restarted MeshLLM: %v", outgoing.eventLog())
+		}
+		const repo = "Codeflare/mesh-llm"
+		for i, repository := range []string{repo, repo, ""} {
+			legacy.DesiredRuntimeVersions.MeshLLMRepository = repository
+			loop.handleResponse(ctx, legacy)
+			synctest.Wait()
+			want := 1
+			if i == 2 {
+				want = 2
+			}
+			if len(outgoing.restartInputs) != want || outgoing.restartInputs[want-1].MeshLLMRepository != repository {
+				t.Errorf("repository %q: want %d restarts and latest input repository %q, got %+v", repository, want, repository, outgoing.restartInputs)
+			}
+		}
+	})
+}
+
+// versionStopContention holds a dashboard restart on the old input while a
+// heartbeat attempt encounters its in-progress stop.
+type versionStopContention struct {
+	*fakeKindRuntime
+	dashboardDone chan struct{}
+	stopResult    chan error
+}
+
+func (r *versionStopContention) Restart(ctx context.Context) error {
+	select {
+	case <-r.dashboardDone:
+		r.SetState("ready")
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *versionStopContention) Stop(ctx context.Context) error {
+	select {
+	case <-r.dashboardDone:
+		return r.fakeMeshRuntime.Stop(ctx)
+	default:
+	}
+	select {
+	case err := <-r.stopResult:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *versionStopContention) RestartWithInput(ctx context.Context, in agent.MeshLLMRenderInput, window int) error {
+	if err := r.Stop(ctx); err != nil {
+		return err
+	}
+	return r.fakeMeshRuntime.RestartWithInput(ctx, in, window)
+}
+
+func newVersionStopContention(t *testing.T, cfg agent.Config, kind string) (*serviceLoop, *versionStopContention) {
+	t.Helper()
+	counter := &agent.ActiveCounter{}
+	manager := &versionStopContention{
+		fakeKindRuntime: &fakeKindRuntime{fakeMeshRuntime: newFakeMeshRuntime(counter), kind: kind},
+		dashboardDone:   make(chan struct{}),
+		stopResult:     make(chan error, 1),
+	}
+	loop := newLoopForTest(t, cfg, counter, manager, nil, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	controller := &currentRuntimeController{loop: loop}
+	go func() { _ = controller.Restart(ctx) }()
+	synctest.Wait()
+	return loop, manager
+}
+
+func TestREQNODE013HeartbeatRetriesLegacyVersionAfterBusyStop(t *testing.T) {
+	busy := fmt.Errorf("overlapping dashboard restart: %w", agent.ErrStopInProgress)
+	for _, tc := range []struct {
+		name         string
+		version      string
+		newerVersion string
+		stopErr      error
+		want         string
+	}{
+		{name: "unchanged heartbeat", version: "v0.73.0", stopErr: busy, want: "v0.73.0"},
+		{name: "newer version arrives during attempt", version: "v0.73.0", newerVersion: "v0.74.0", stopErr: busy, want: "v0.74.0"},
+		{name: "other failures do not retry", version: "v0.73.0", stopErr: errors.New("permanent failure")},
+		{name: "reload alone does not retry", stopErr: busy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				profile := agent.ModelProfile{ID: "legacy", UpstreamModel: "u1", Runtime: "meshllm", Active: true}
+				cfg := agent.Config{Profiles: []agent.ModelProfile{profile}, ActiveProfileIDs: []string{profile.ID}, MeshLLMFlavor: "cpu"}
+				loop, manager := newVersionStopContention(t, cfg, "meshllm")
+				loop.loadState.Set(profile)
+				ctx := context.Background()
+				response := agent.HeartbeatResponse{ReloadNonce: "reload", DesiredRuntimeVersions: agent.RuntimeBinaryVersions{MeshLLM: tc.version}}
+				loop.handleResponse(ctx, response)
+				synctest.Wait()
+				loop.cudaProbe = func() bool { return false }
+				loop.cmdRunner = func(context.Context, string, ...string) ([]byte, error) { return nil, nil }
+				_, identity := loop.collect(ctx, loop.currentConfig())
+				if identity.ReloadNonce != "reload" || manager.restartCount() != 0 {
+					t.Errorf("reload must be acknowledged before any relaunch, got nonce %q and %d relaunches", identity.ReloadNonce, manager.restartCount())
+				}
+				if tc.newerVersion != "" {
+					response.DesiredRuntimeVersions.MeshLLM = tc.newerVersion
+					loop.handleResponse(ctx, response)
+					synctest.Wait()
+				}
+				manager.stopResult <- tc.stopErr
+				synctest.Wait()
+				if manager.LastError() != tc.stopErr.Error() {
+					t.Errorf("expected rejected stop to surface, got %q", manager.LastError())
+				}
+				close(manager.dashboardDone)
+				synctest.Wait()
+				if len(manager.restartInputs) != 0 {
+					t.Errorf("version work must wait for another heartbeat, got %+v", manager.restartInputs)
+				}
+
+				// Neither the desired version nor the echoed nonce changes.
+				loop.handleResponse(ctx, response)
+				synctest.Wait()
+				inputs := manager.restartInputs
+				if tc.want == "" {
+					if len(inputs) != 0 {
+						t.Errorf("unexpected relaunch on unchanged heartbeat: %+v", inputs)
+					}
+				} else if len(inputs) != 1 || inputs[0].MeshLLMVersion != tc.want {
+					t.Errorf("want exactly one relaunch with %s on unchanged heartbeat, got %+v", tc.want, inputs)
+				}
+				loop.handleResponse(ctx, response)
+				synctest.Wait()
+				if len(manager.restartInputs) != len(inputs) {
+					t.Errorf("version work must not relaunch again after completion, got %+v", manager.restartInputs)
+				}
+			})
+		})
+	}
+}
+
+func TestREQNODE013HeartbeatRetriesVersionSwitchAfterBusyStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		profile := agent.ModelProfile{ID: "direct", UpstreamModel: "u1", Runtime: "llamacpp", Active: true}
+		cfg := agent.Config{Profiles: []agent.ModelProfile{profile}, ActiveProfileIDs: []string{profile.ID}, LlamaCppBinaryPath: filepath.Join(t.TempDir(), "missing-llama-server")}
+		// An unmanaged outgoing kind resolves to MeshLLM for dispatch, but does
+		// not trigger ordinary kind-mismatch reconciliation on an unchanged tick.
+		loop, manager := newVersionStopContention(t, cfg, "legacy-kind")
+		loop.loadState.Set(profile)
+		ctx := context.Background()
+		response := agent.HeartbeatResponse{DesiredRuntimeVersions: agent.RuntimeBinaryVersions{LlamaCpp: "b9928"}}
+		loop.handleResponse(ctx, response)
+		synctest.Wait()
+		manager.stopResult <- agent.ErrStopInProgress
+		synctest.Wait()
+		if loop.currentManager() != manager || manager.LastError() != agent.ErrStopInProgress.Error() {
+			t.Errorf("busy stop should report failure without replacing the old manager, got %q", manager.LastError())
+		}
+		close(manager.dashboardDone)
+		synctest.Wait()
+
+		loop.handleResponse(ctx, response)
+		synctest.Wait()
+		if got := loop.currentManager(); got.Runtime() != "llamacpp" || got.State() != "dependency-missing" {
+			t.Errorf("unchanged heartbeat must retry the switch to llama.cpp, got kind %q state %q", got.Runtime(), got.State())
+		}
+	})
 }
 
 func TestREQNODE011DeactivatedNodeStopsRuntimeAndReactivationRelaunches(t *testing.T) {

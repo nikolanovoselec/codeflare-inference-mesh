@@ -289,6 +289,18 @@ export const CLIENT_ACTIONS = `\
     numeric('model-edit-sampling-repetition-penalty', 'repetitionPenalty');
     return block;
   };
+  const strataTunables = (source) => {
+    const block = {};
+    for (const { key, kind } of config.strataEditorFields[source]) {
+      const field = byId('model-edit-strata-' + key);
+      const raw = (field.value || '').trim();
+      if (raw === field.dataset.original) continue;
+      const numeric = kind === 'int' || kind === 'number' || (kind === 'expert' && raw !== 'auto');
+      block[key] = raw === '' ? null : kind === 'boolean' ? raw === 'on' : numeric ? Number(raw) : raw;
+      if (numeric && raw !== '' && !Number.isFinite(block[key])) block[key] = raw;
+    }
+    return block;
+  };
   const modelSavePayload = (button) => {
     const runtime = button.dataset.runtime || 'meshllm';
     const payload = { profileId: button.dataset.profileId || '', runtime: runtime };
@@ -298,13 +310,14 @@ export const CLIENT_ACTIONS = `\
     // Blank = Auto for both runtimes: 0 lets mesh-llm auto-plan and renders
     // --ctx-size 0 for llama.cpp (the model's native context).
     const ctxRaw = readInput('model-edit-context');
-    payload.contextWindow = ctxRaw === '' ? 0 : Number(ctxRaw);
+    if (runtime !== 'strata') payload.contextWindow = ctxRaw === '' ? 0 : Number(ctxRaw);
+    else if (ctxRaw !== byId('model-edit-context').dataset.original) payload.contextWindow = ctxRaw === '' ? null : Number(ctxRaw);
     const modelRaw = readInput('model-edit-model');
-    if (modelRaw !== '') payload.modelRef = modelRaw;
+    if (runtime === 'strata' ? modelRaw !== byId('model-edit-model').dataset.original : modelRaw !== '') payload.modelRef = modelRaw;
     // Empty means "leave as-is"; 0 explicitly clears the mesh-llm cap. Direct runtimes
     // (llama.cpp, vLLM) do not use this mesh-only VRAM budget.
     const vramRaw = readInput('model-edit-vram');
-    if (runtime !== 'llamacpp' && runtime !== 'vllm' && vramRaw !== '') payload.maxVramGb = Number(vramRaw);
+    if (runtime !== 'llamacpp' && runtime !== 'vllm' && runtime !== 'strata' && vramRaw !== '') payload.maxVramGb = Number(vramRaw);
     // Only send name / call name when the operator actually changed them, so saving
     // an unrelated setting never rewrites a default model's extra canonical aliases.
     const nameEl = byId('model-edit-name');
@@ -313,6 +326,7 @@ export const CLIENT_ACTIONS = `\
     if (callEl && callEl.value.trim() && callEl.value !== callEl.dataset.original) payload.callName = callEl.value.trim();
     if (runtime === 'llamacpp') payload.llamacpp = llamaCppTunables();
     else if (runtime === 'vllm') payload.vllm = vllmTunables();
+    else if (runtime === 'strata') payload.strata = strataTunables(button.dataset.strataSource);
     else Object.assign(payload, meshllmTunables());
     // Sampling rides every runtime's save: the block is profile-level.
     payload.sampling = samplingSettings();

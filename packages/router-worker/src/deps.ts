@@ -26,6 +26,7 @@ export interface RouterDeps {
   readonly accessClient?: { provisionAccess(input: AccessProvisionRequest): Promise<AccessProvisionResult> }
   readonly jwksFetcher?: typeof fetch
   readonly releasesFetcher?: typeof fetch
+  readonly strataHubFetcher?: typeof fetch
   readonly playgroundFetcher?: typeof fetch
   readonly identityFetcher?: typeof fetch
 }

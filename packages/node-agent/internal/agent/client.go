@@ -58,8 +58,8 @@ type HeartbeatRequest struct {
 	MeshID             string      `json:"meshId,omitempty"`
 	MeshToken          string      `json:"meshToken,omitempty"`
 	AgentVersion       string      `json:"agentVersion,omitempty"`
-	// ReloadNonce echoes the Force Reload directive the node has already applied so the
-	// router can retire the one-shot request (REQ-NODE-012).
+	// ReloadNonce echoes the accepted Force Reload directive so the router can
+	// retire it. It does not report completion or readiness (REQ-NODE-012).
 	ReloadNonce string      `json:"reloadNonce,omitempty"`
 	Metrics     NodeMetrics `json:"metrics"`
 }
@@ -73,9 +73,8 @@ type HeartbeatResponse struct {
 	// Deactivated tells a tainted node to run no model: it keeps heartbeating but tears down /
 	// never launches mesh-llm until the taint clears. REQ-NODE-011.
 	Deactivated bool `json:"deactivated,omitempty"`
-	// ReloadNonce is a one-shot Force Reload directive: when it differs from the nonce the
-	// node last applied, the node drains and restarts mesh-llm exactly once, then echoes it
-	// back on the next heartbeat so the router can retire it. REQ-NODE-012.
+	// ReloadNonce is a one-shot Force Reload directive for the selected managed
+	// runtime. The node echoes it after accepting a restart (REQ-NODE-012).
 	ReloadNonce string `json:"reloadNonce,omitempty"`
 }
 
@@ -106,6 +105,10 @@ func ApplyClaim(cfg Config, claim ClaimResponse, path string) (Config, error) {
 	if len(activeProfiles) > 0 {
 		next.ActiveProfileIDs = profileIDs(activeProfiles)
 		next.PublicModels = profileAliases(activeProfiles)
+	} else if before, ok := SelectedProfile(cfg); ok && before.Runtime == "strata" {
+		next.ActiveProfileIDs = nil
+		next.PublicModels = nil
+		next.RuntimeModel = ""
 	}
 	if selected, ok := SelectedProfile(next); ok {
 		next.RuntimeModel = selected.UpstreamModel
@@ -130,16 +133,21 @@ func ApplyDesiredRuntimeVersions(cfg Config, desired RuntimeBinaryVersions, path
 }
 
 func ApplyDesiredProfiles(cfg Config, desired []ModelProfile, path string) (Config, bool, bool, error) {
-	if len(desired) == 0 {
+	before, hadBefore := SelectedProfile(cfg)
+	strataWithdrawal := hadBefore && before.Runtime == "strata"
+	if len(desired) == 0 && (desired == nil || !strataWithdrawal) {
 		return cfg, false, false, nil
 	}
-	before, hadBefore := SelectedProfile(cfg)
 	next := cfg
 	next.Profiles = append([]ModelProfile(nil), desired...)
 	activeProfiles := activeDesiredProfiles(desired)
 	if len(activeProfiles) > 0 {
 		next.ActiveProfileIDs = profileIDs(activeProfiles)
 		next.PublicModels = profileAliases(activeProfiles)
+	} else if strataWithdrawal {
+		next.ActiveProfileIDs = nil
+		next.PublicModels = nil
+		next.RuntimeModel = ""
 	}
 	if selected, ok := SelectedProfile(next); ok {
 		next.RuntimeModel = selected.UpstreamModel
@@ -229,8 +237,8 @@ func HeartbeatFromConfig(cfg Config, metrics NodeMetrics, inFlight int, identity
 		InferencePort:      cfg.InferencePort,
 		LocalDashboardPort: 17777,
 		Status:             "online",
-		PublicModels:       append([]string(nil), cfg.PublicModels...),
-		ActiveProfileIDs:   append([]string(nil), cfg.ActiveProfileIDs...),
+		PublicModels:       append([]string{}, cfg.PublicModels...),
+		ActiveProfileIDs:   append([]string{}, cfg.ActiveProfileIDs...),
 		Capacity:           cfg.Capacity,
 		InFlight:           inFlight,
 		Runtime:            runtimeKind,

@@ -1,5 +1,5 @@
 import { InvalidJsonBodyError } from './errors'
-import type { RuntimeKind, Store } from './types'
+import type { Store } from './types'
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' }
 const CACHE_TTL_MS = 10 * 60 * 1000
@@ -78,9 +78,10 @@ const SOURCES = {
     desiredKey: 'desired_vllm_version',
     defaultVersion: DEFAULT_VLLM_VERSION
   }
-  // Exhaustiveness against the types.ts RuntimeKind union: adding a kind there
-  // fails compilation here until its source registry entry exists.
-} as const satisfies Record<RuntimeKind, { repository: string; cacheKey: string; desiredKey: string; defaultVersion: string }>
+} as const satisfies Record<keyof RuntimeBinaryVersions, { repository: string; cacheKey: string; desiredKey: string; defaultVersion: string }>
+
+// Strata package pins belong to the node agent, not the selectable release registry.
+type SelectableRuntime = keyof RuntimeBinaryVersions
 
 export interface RuntimeBinaryVersions {
   readonly meshllm: string
@@ -181,7 +182,7 @@ async function selectMeshllmSource(value: unknown, store: Store, env: MeshllmSou
   return json({ ok: true, source: value }, 200)
 }
 
-function repositoryFor(kind: RuntimeKind, overrides?: RuntimeRepositoryOverrides): string {
+function repositoryFor(kind: SelectableRuntime, overrides?: RuntimeRepositoryOverrides): string {
   if (kind === 'meshllm' && overrides?.meshllm) return overrides.meshllm
   return SOURCES[kind].repository
 }
@@ -194,7 +195,7 @@ function cacheMatchesRepository(cache: RuntimeVersionsCache | undefined, reposit
   return (cache.repository ?? defaultRepository) === repository
 }
 
-async function runtimeList(kind: RuntimeKind, store: Store, fetcher: typeof fetch, overrides?: RuntimeRepositoryOverrides): Promise<RuntimeVersionList> {
+async function runtimeList(kind: SelectableRuntime, store: Store, fetcher: typeof fetch, overrides?: RuntimeRepositoryOverrides): Promise<RuntimeVersionList> {
   const now = Date.now()
   const source = SOURCES[kind]
   const repository = repositoryFor(kind, overrides)
@@ -207,7 +208,7 @@ async function runtimeList(kind: RuntimeKind, store: Store, fetcher: typeof fetc
   return { tags: served.tags, fetchedAt: served.fetchedAt, stale: !fresh, desired }
 }
 
-async function currentTags(kind: RuntimeKind, store: Store, fetcher: typeof fetch, now: number, overrides?: RuntimeRepositoryOverrides): Promise<readonly string[]> {
+async function currentTags(kind: SelectableRuntime, store: Store, fetcher: typeof fetch, now: number, overrides?: RuntimeRepositoryOverrides): Promise<readonly string[]> {
   const source = SOURCES[kind]
   const repository = repositoryFor(kind, overrides)
   const cachedRaw = await store.getConfig<RuntimeVersionsCache>(source.cacheKey)
@@ -220,7 +221,7 @@ function isCacheFresh(cache: RuntimeVersionsCache | undefined, now: number): cac
   return cache !== undefined && now - cache.fetchedAt < CACHE_TTL_MS
 }
 
-async function refreshCache(kind: RuntimeKind, store: Store, fetcher: typeof fetch, now: number, repository: string): Promise<RuntimeVersionsCache | undefined> {
+async function refreshCache(kind: SelectableRuntime, store: Store, fetcher: typeof fetch, now: number, repository: string): Promise<RuntimeVersionsCache | undefined> {
   const tags = await fetchReleaseTags(repository, fetcher)
   if (!tags) return undefined
   const cache = { fetchedAt: now, tags, repository }

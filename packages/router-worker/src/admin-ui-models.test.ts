@@ -4,9 +4,10 @@
  * One slice of the console dashboard suite; shared fixtures live in
  * `./admin-ui-test-support`.
  */
-import { ADMIN_UI_DRAWER, ADMIN_UI_POLLING } from './admin-ui'
+import { ADMIN_UI_DRAWER, ADMIN_UI_POLLING, adminUiHtml } from './admin-ui'
 import { dashboardHarness, resetDashboardEnvironment, statusFetches, statusFixture } from './admin-ui-test-support'
-import { descendants } from './admin-ui-harness'
+import { adminUiHarness, descendants } from './admin-ui-harness'
+import { bearer, githubReleasesFetcher, mintKey, routerFixture } from './router-test-support'
 import { afterEach, describe, expect, it } from 'vitest'
 
 describe('model drawer and model management contracts', () => {
@@ -213,4 +214,89 @@ describe('model drawer and model management contracts', () => {
     expect(harness.timers.some((timer) => timer.delay === ADMIN_UI_POLLING.intervalMs && !timer.cancelled), 'poll keeps rescheduling').toBe(true)
   })
 
+})
+
+describe('Strata in the existing Models console', () => {
+  afterEach(resetDashboardEnvironment)
+
+  it('REQ-RUN-026: adds and edits Strata through the existing console with defaults and resets visible in the API', async () => {
+    const { router } = routerFixture({ releasesFetcher: githubReleasesFetcher([]) })
+    const { token } = await mintKey(router)
+    const profiles = async () => {
+      const response = await router(new Request('https://router.test/api/v1/models', { headers: bearer(token) }))
+      expect(response.status).toBe(200)
+      return (await response.json() as { models: Array<{ id: string; runtime: string; strata?: { vramReserveMib: number } }> }).models
+    }
+    const html = adminUiHtml('https://router.test', { view: 'dashboard', phase: 'complete', customDomain: 'router.test', recovery: false })
+    const harness = adminUiHarness(html, (path, init) => router(new Request(new URL(path, 'https://router.test'), init)), { sessionToken: 'admin-secret', hostname: 'router.test' })
+    harness.run()
+    await harness.flush(10)
+
+    // The stub DOM doesn't parse static options, so scope this markup assertion to the served runtime selector.
+    const choices = harness.html.match(/<select\b[^>]*\bid="model-add-runtime"[^>]*>([^]*?)<\/select>/)?.[1]
+    expect(choices).toMatch(/<option\b[^>]*\bvalue="strata"/)
+    const modelRef = 'qwen4-35b-a3b:UD-IQ4_XS'
+    harness.byId('model-add-mode').value = 'single'
+    harness.byId('model-add-runtime').value = 'strata'
+    harness.byId('model-add-ref').value = modelRef
+    harness.byId('model-add-name').value = 'Strata Coding'
+    await harness.clickAction('model-add')
+    const model = (await profiles()).find((entry) => entry.runtime === 'strata')!
+    expect(model).toMatchObject({
+      modelRef, displayName: 'Strata Coding', active: false, contextWindow: 327680,
+      strata: { contextWindow: 327680, kvStreaming: true, vramReserveMib: 3072, drafting: 'auto' }
+    })
+    const stratum = harness.byId('profile-list').children.find((row) => row.dataset.profileRow === model.id)!
+    expect(descendants(stratum).find((node) => node.dataset.runtime)?.dataset.runtime).toBe('strata')
+    expect(descendants(stratum).find((node) => node.dataset.servingMode)?.dataset.servingMode).toBe('single')
+
+    const drawerFields = () => descendants(harness.byId(ADMIN_UI_DRAWER.bodyId))
+    const control = (label: RegExp) => drawerFields().find((node) => node.tagName === 'label' && label.test(node.textContent))
+      ?.children.find((node) => node.tagName === 'input' || node.tagName === 'select')
+    const open = async (id: string) => {
+      await harness.clickAction('model-detail', { profileId: id })
+      expect(harness.byId(ADMIN_UI_DRAWER.containerId).hidden).toBe(false)
+    }
+    const save = async () => {
+      const button = drawerFields().find((node) => node.dataset.action === 'model-save')!
+      await harness.click(button)
+      return (await profiles()).find((entry) => entry.id === model.id)
+    }
+    const reserve = /vram.*reserve/i
+    await open(model.id)
+    expect(harness.byId('model-edit-context').value).toBe('327680')
+    expect(control(reserve)?.value).toBe(String(model.strata!.vramReserveMib))
+    control(reserve)!.value = '0'
+    expect(await save()).toMatchObject({ strata: { vramReserveMib: 0 } })
+    await open(model.id)
+    expect(control(reserve)?.value).toBe('0')
+    control(reserve)!.value = ''
+    expect(await save()).toMatchObject({ strata: { vramReserveMib: 3072 } })
+    await open(model.id)
+    expect(control(reserve)?.value).toBe('3072')
+
+    const meshllm = (await profiles()).find((entry) => entry.runtime === 'meshllm')!
+    await open(meshllm.id)
+    expect(control(reserve)).toBeUndefined()
+    expect(harness.byId('model-edit-vram').type).toBe('number')
+  })
+
+  it('REQ-RUN-026: shows both observed Strata versions plus effective context, drafting and vision in the existing machine drawer', async () => {
+    const harness = await dashboardHarness({ status: statusFixture({ nodes: [{
+      id: 'strata-node', displayName: 'Strata node', status: 'online', runtime: 'strata', activeProfileIds: [], agentVersion: 'v1.3.0',
+      metrics: {
+        runtimeKind: 'strata', runtimeState: 'ready', activeRequests: 0, apiReady: true,
+        strataControlVersion: '0.1.78', strataEngineVersion: '0.1.77', strataContextWindow: 270336,
+        strataDrafting: 'dflash2', strataVision: 'cpu'
+      }
+    }] }) })
+    await harness.clickAction('node-detail', { nodeId: 'strata-node' })
+    expect(harness.byId(ADMIN_UI_DRAWER.titleId).textContent).toBe('Strata node')
+    const values = descendants(harness.byId(ADMIN_UI_DRAWER.bodyId)).filter((node) => node.tagName === 'code').map((node) => node.textContent)
+    expect(values.join('\n')).toMatch(/\b0\.1\.78\b/)
+    expect(values.join('\n')).toMatch(/\b0\.1\.77\b/)
+    expect(values.join('\n')).toMatch(/\b270[,. ]?336\b/)
+    expect(values.join('\n')).toMatch(/\bdflash\s*2\b/i)
+    expect(values.join('\n')).toMatch(/\bcpu\b/i)
+  })
 })

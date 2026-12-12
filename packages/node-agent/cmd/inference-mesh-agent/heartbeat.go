@@ -41,7 +41,7 @@ func (s *serviceLoop) collect(ctx context.Context, current agent.Config) (agent.
 	}
 	cudaAvailable := probe()
 	metrics.Platform = capabilityGoos
-	metrics.CudaAvailable = &cudaAvailable
+	if metrics.CudaAvailable == nil { metrics.CudaAvailable = &cudaAvailable }
 	if manager != nil {
 		if coordinator, ok := manager.(agent.MeshCoordinator); ok {
 			status, consoleReady := coordinator.PollStatus(ctx)
@@ -115,7 +115,18 @@ func (s *serviceLoop) handleResponse(ctx context.Context, response agent.Heartbe
 	// A deactivated node is tainted: it keeps heartbeating and self-updating but runs no model.
 	// Tear down a running runtime (idempotent) and hold it down until the taint clears. REQ-NODE-011.
 	if response.Deactivated {
-		if manager := s.currentManager(); !s.deactivated && manager != nil {
+		s.stateMu.Lock()
+		manager := s.currentManager()
+		if !s.deactivated {
+			s.assignmentEpoch++
+			if manager != nil && manager.Runtime() == "strata" {
+				manager.SetState("stopping")
+				s.loadState.Clear()
+			}
+		}
+		s.strataDeactivated.Store(true)
+		s.stateMu.Unlock()
+		if !s.deactivated && manager != nil {
 			_ = waitForDrain(ctx, s.activeRequests, manager, s.drainTimeout)
 			stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			_ = manager.Stop(stopCtx)
@@ -128,72 +139,112 @@ func (s *serviceLoop) handleResponse(ctx context.Context, response agent.Heartbe
 	}
 	reactivated := s.deactivated
 	s.deactivated = false
-	// A Force Reload directive is one-shot: apply a new nonce once, echo it back on the next
-	// heartbeat (via collect) so the router retires it, and never re-fire the same nonce nor
-	// re-fire a stale one after an agent restart. REQ-NODE-012.
-	reloadRequested := response.ReloadNonce != "" && response.ReloadNonce != s.lastReloadNonce
-	if reloadRequested {
-		s.lastReloadNonce = response.ReloadNonce
+	// Keep the router's latest one-shot Force Reload pending until an eligible
+	// restart claims the slot; only then can collect echo it back. REQ-NODE-012.
+	if response.ReloadNonce != "" && response.ReloadNonce != s.lastReloadNonce {
+		s.pendingReloadNonce = response.ReloadNonce
 	}
 	s.stateMu.Lock()
-	next, runtimeVersionsChanged, versionErr := agent.ApplyDesiredRuntimeVersions(*s.cfg, response.DesiredRuntimeVersions, s.configPath)
+	s.strataDeactivated.Store(false)
+	previousVersions := s.cfg.RuntimeVersions
+	next, versionsChanged, versionErr := agent.ApplyDesiredRuntimeVersions(*s.cfg, response.DesiredRuntimeVersions, s.configPath)
 	if versionErr == nil {
 		*s.cfg = next
+		if versionsChanged {
+			// The persisted change may arrive while another restart owns the slot.
+			s.restartMu.Lock()
+			s.pendingRuntimeVersions |= changedRuntimeVersions(previousVersions, next.RuntimeVersions)
+			s.restartMu.Unlock()
+		}
 	}
 	next, _, profilesRestart, err := agent.ApplyDesiredProfiles(*s.cfg, response.DesiredProfiles, s.configPath)
 	if err == nil {
+		if profilesRestart {
+			s.assignmentEpoch++
+			if manager := s.currentManager(); manager != nil && manager.Runtime() == "strata" &&
+				selectedProfileKey(*s.cfg) != selectedProfileKey(next) {
+				// Strata's state change revokes the lifetime's foreground launch
+				// permission without cancelling it. Drain and Stop stay outside stateMu.
+				manager.SetState("stopping")
+			}
+		}
 		*s.cfg = next
 	}
+	epoch := s.assignmentEpoch
 	s.stateMu.Unlock()
+	if err == nil && versionErr == nil && s.reconcileStrata(ctx, next, epoch, reactivated) {
+		s.maybeSelfUpdate(ctx, response.DesiredAgentVersion)
+		return
+	}
 	if manager := s.currentManager(); manager != nil {
 		coordinator, isMesh := manager.(agent.MeshCoordinator)
 		if isMesh {
 			coordinator.ApplyBootstrap(response.MeshBootstrap)
 		}
-		if reactivated {
+		profile, selected := agent.SelectedProfile(next)
+		configOK := versionErr == nil && err == nil
+		s.restartMu.Lock()
+		versionRestart := selected && s.pendingRuntimeVersions&runtimeVersionTarget(profile.Runtime) != 0
+		s.restartMu.Unlock()
+		target, _ := s.loadState.Snapshot()
+		var restartState string
+		switch {
+		case reactivated:
 			// Taint cleared: relaunch the selected profile even though the desired profiles are
 			// unchanged (ApplyDesiredProfiles reports no restart for an unchanged set). REQ-NODE-011.
-			if profile, ok := agent.SelectedProfile(next); ok && beginRestart(&s.restartMu, &s.restartPending) {
-				s.loadState.SetStarting(profile)
-				go s.finishProfileRestart(ctx, next, "starting")
+			if selected && beginRestart(&s.restartMu, &s.restartPending) {
+				if profile.Runtime != "strata" || manager.Runtime() == "strata" {
+					s.loadState.SetStarting(profile)
+				}
+				restartState = "starting"
 			}
-		} else if versionErr == nil && err == nil && profilesRestart && s.beginProfileRestart(next) {
-			go s.finishProfileRestart(ctx, next, "starting")
-		} else if versionErr == nil && err == nil && runtimeVersionsChanged && beginRestart(&s.restartMu, &s.restartPending) {
-			if profile, ok := agent.SelectedProfile(next); ok {
+		case configOK && profilesRestart && s.beginProfileRestart(next):
+			restartState = "starting"
+		case configOK && selected && (versionRestart || s.pendingReloadNonce != "") && beginRestart(&s.restartMu, &s.restartPending):
+			// Both directives can use one restart from the current selected
+			// profile and persisted runtime versions, not the manager's old input.
+			restartState = "starting"
+			if versionRestart {
+				restartState = "downloading"
 				s.loadState.SetStarting(profile)
 			}
-			go s.finishProfileRestart(ctx, next, "downloading")
-		} else if reloadRequested && beginRestart(&s.restartMu, &s.restartPending) {
-			// Force Reload: drain and restart from the current selected profile config on operator demand.
-			// This must not reuse the manager's previous render input, otherwise changed runtime tunables
-			// such as maxVramGb keep relaunching with stale argv. REQ-NODE-012 / REQ-RUN-003.
-			go s.finishProfileRestart(ctx, next, "starting")
-		} else if profile, ok := agent.SelectedProfile(next); versionErr == nil && err == nil && ok && runtimeKindMismatch(manager, profile) && beginRestart(&s.restartMu, &s.restartPending) {
+		case configOK && selected && runtimeKindMismatch(manager, profile) && beginRestart(&s.restartMu, &s.restartPending):
 			// A transiently failed runtime switch must not wedge the node: ApplyDesiredProfiles
 			// reports no restart for an unchanged set, so a switch that died mid-flight would
 			// leave actual and desired runtime kinds disagreeing forever. Reconcile them on
 			// every heartbeat and relaunch through the switch path until they agree. REQ-RUN-010.
-			s.loadState.SetStarting(profile)
-			go s.finishProfileRestart(ctx, next, "starting")
-		} else if s.meshWaitSelfHeal(next, response.MeshBootstrap) && beginRestart(&s.restartMu, &s.restartPending) {
+			if profile.Runtime != "strata" {
+				s.loadState.SetStarting(profile)
+			}
+			restartState = "starting"
+		case configOK && target.Runtime == "strata" && s.beginProfileRestart(next):
+			// Resume a legacy assignment that still needs a restart after a
+			// superseded switch to Strata releases ownership.
+			restartState = "starting"
+		case s.meshWaitSelfHeal(next, response.MeshBootstrap) && beginRestart(&s.restartMu, &s.restartPending):
 			// MeshLLM can occasionally stay tokenless/peerless until a manual Force Reload. After the
 			// node reports the stuck waiting state on consecutive heartbeats, relaunch once for this
 			// bootstrap/profile key using the same path as Force Reload. REQ-RUN-005.
-			go s.finishProfileRestart(ctx, next, "starting")
-		} else if isMesh && coordinator.NeedsRestart(response.MeshBootstrap) && beginRestart(&s.restartMu, &s.restartPending) {
+			restartState = "starting"
+		case isMesh && coordinator.NeedsRestart(response.MeshBootstrap) && beginRestart(&s.restartMu, &s.restartPending):
 			// Mesh bootstrap changes and readiness self-heal also relaunch from the current selected
 			// profile config, so a restart cannot preserve stale render inputs.
-			go s.finishProfileRestart(ctx, next, "starting")
+			restartState = "starting"
+		}
+		if restartState != "" {
+			if configOK && selected {
+				s.startHeartbeatRestart(ctx, next, profile, epoch, restartState)
+			} else {
+				go s.finishProfileRestart(ctx, next, epoch, restartState, 0)
+			}
 		}
 	}
 	s.maybeSelfUpdate(ctx, response.DesiredAgentVersion)
 }
 
 // runtimeKindMismatch reports whether the running manager's kind disagrees with the
-// selected profile's runtime. Only managed kinds (runtimeSpecs members) participate:
-// a nil manager is external mode, and an unknown/legacy profile runtime must never
-// flap the runtime.
+// selected profile's runtime. Only managed kinds (runtimeSpecs members) participate;
+// an unknown legacy runtime must not flap.
 func runtimeKindMismatch(manager agent.RuntimeManager, profile agent.ModelProfile) bool {
 	if _, ok := runtimeSpecs[profile.Runtime]; !ok {
 		return false

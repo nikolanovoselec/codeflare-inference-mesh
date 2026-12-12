@@ -26,10 +26,12 @@ type MeshLLMRenderInput struct {
 	// same source as its binary instead of upstream. REQ-NODE-014.
 	MeshLLMVersion    string
 	MeshLLMRepository string
-	Rotation          int
-	JoinTokens        []string
-	NostrRelays       []string
-	ConfigPath        string
+	// InstalledVersion is the release confirmed by provisioning this binary.
+	InstalledVersion string
+	Rotation         int
+	JoinTokens       []string
+	NostrRelays      []string
+	ConfigPath       string
 	// Per-model runtime tunables rendered into the mesh-llm config file (not argv).
 	// A zero/empty/nil value is unset and omitted so mesh-llm auto-plans it.
 	Tunables MeshLLMSettings

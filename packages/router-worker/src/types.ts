@@ -1,4 +1,5 @@
 import type { CustomDomainProvisionResult } from './cloudflare-api'
+import type { EncryptedEnvelope } from './mesh-crypto'
 
 /** A custom-domain provisioning result as persisted under the `custom_domain` config key. */
 export interface StoredCustomDomain extends CustomDomainProvisionResult {
@@ -21,11 +22,11 @@ export interface TokenRecord {
 
 // The single source of runtime-kind truth: validators, dispatch, and the
 // versions registry all derive from these two consts.
-export const RUNTIME_KINDS = ['meshllm', 'llamacpp', 'vllm'] as const
+export const RUNTIME_KINDS = ['meshllm', 'llamacpp', 'vllm', 'strata'] as const
 export type RuntimeKind = (typeof RUNTIME_KINDS)[number]
 /** Runtimes dispatched per-node with session affinity, not via mesh entry selection. */
-export const DIRECT_RUNTIMES: ReadonlySet<RuntimeKind> = new Set(['llamacpp', 'vllm'])
-export type ModelSourceMode = 'meshllm-ref' | 'llamacpp-hf' | 'vllm-hf'
+export const DIRECT_RUNTIMES: ReadonlySet<RuntimeKind> = new Set(['llamacpp', 'vllm', 'strata'])
+export type ModelSourceMode = 'meshllm-ref' | 'llamacpp-hf' | 'vllm-hf' | 'strata-native'
 
 export interface MeshLLMProfileSettings {
   readonly modelRef: string
@@ -127,6 +128,37 @@ export interface VllmProfileSettings {
  * left unset resolves from the mode preset, and the data plane injects the
  * effective values into forwarded chat completions the caller left unset.
  */
+export interface StrataProfileSettings {
+  readonly modelRef: string
+  readonly bindPort: number
+  readonly contextWindow?: number
+  readonly parallel?: number
+  readonly kv?: 'int8' | 'q4_0' | 'k8v4' | 'fp16' | 'fp8'
+  readonly kvStreaming?: boolean
+  readonly kvResident?: number
+  readonly vramReserveMib?: number
+  readonly expertCache?: 'auto' | number
+  readonly pleIO?: 'ram' | 'mmap'
+  readonly prefill?: number
+  readonly conversationCacheMib?: number
+  readonly conversationCacheMinFreeMib?: number
+  readonly drafting?: 'auto' | 'off' | 'mtp' | 'dflash2'
+  readonly vision?: 'auto' | 'off' | 'cpu' | 'gpu'
+  readonly effort?: 'off' | 'low' | 'high' | 'xhigh'
+  readonly maxQueue?: number
+  readonly queueTimeoutSeconds?: number
+  readonly visionTokens?: number
+  readonly gpu?: number
+  readonly loop?: boolean
+  readonly revision?: string
+  /** Publisher commit pinned by the Worker, never accepted from a mutation. */
+  readonly resolvedRevision?: string
+  readonly shard1?: string
+  readonly shard2?: string
+  readonly projector?: string
+  readonly mtpFile?: string
+}
+
 export interface SamplingSettings {
   readonly mode?: 'thinking' | 'instruct'
   readonly temperature?: number
@@ -147,6 +179,7 @@ export interface ModelProfile {
   readonly runtime: RuntimeKind
   readonly meshllm?: MeshLLMProfileSettings
   readonly llamacpp?: LlamaCppProfileSettings
+  readonly strata?: StrataProfileSettings
   readonly vllm?: VllmProfileSettings
   readonly sampling?: SamplingSettings
   readonly version: number
@@ -238,6 +271,11 @@ export interface NodeMetrics {
   readonly meshllmVersion?: string
   readonly llamacppVersion?: string
   readonly vllmVersion?: string
+  readonly strataControlVersion?: string
+  readonly strataEngineVersion?: string
+  readonly strataContextWindow?: number
+  readonly strataDrafting?: 'off' | 'mtp' | 'dflash2'
+  readonly strataVision?: 'off' | 'cpu' | 'gpu'
   /**
    * Observed host capabilities (REQ-NODE-016 / REQ-OBS-014): present only when
    * the agent actually probed them. The vLLM scheduler gate fails closed on
@@ -277,7 +315,11 @@ export interface LastSpeedTestSummary {
   readonly cacheTokens?: number
 }
 
+// Symbol-keyed so internal membership data survives copies but never enters wire JSON.
+export const membershipGeneration = Symbol('membership generation')
+
 export interface NodeRecord {
+  readonly [membershipGeneration]?: string
   readonly id: string
   readonly displayName: string
   readonly meshIp: string
@@ -380,25 +422,79 @@ export interface DirectSessionRecord {
   readonly failoverCount: number
 }
 
+export type NodeOperatorPatch = Partial<Pick<NodeRecord, 'displayName' | 'meshId' | 'deactivated' | 'reloadNonce'>> & {
+  readonly maxVramGbOverride?: number | null
+}
+
+export type NodeHeartbeatUpdate = Pick<NodeRecord,
+  'id' | 'displayName' | 'meshIp' | 'inferencePort' | 'localDashboardPort' | 'status' | 'publicModels' |
+  'activeProfileIds' | 'capacity' | 'lastSeenAt' | 'runtime' | 'runtimeModel' | 'agentVersion' | 'metrics'> & {
+  readonly reloadNonceEcho?: string
+}
+
+export interface DepartedMembership {
+  /** Undefined identifies the initial membership of a row predating generations. */
+  readonly generation: string | undefined
+  readonly meshId?: string
+}
+
+export interface PendingMeshDeparture extends DepartedMembership {
+  readonly id: string
+}
+
+export type OperatorAudit = Pick<AuditEvent, 'actor' | 'at'>
+export type LegacyNodeCredential = Pick<TokenRecord, 'id' | 'verifier' | 'createdAt'>
+export type MeshStateReporter = Pick<NodeRecord, 'id' | 'nodeTokenVerifier' | 'lastSeenAt' | typeof membershipGeneration> & {
+  readonly meshId: string
+  readonly legacyCredential?: LegacyNodeCredential
+}
+
+export interface MeshBootstrapFence {
+  readonly profile: ModelProfile
+  readonly envelope: EncryptedEnvelope | undefined
+  readonly members: readonly { readonly nodeId: string; readonly generation: string | undefined }[]
+}
+
+export interface NodeDirectiveSnapshot {
+  readonly node: NodeRecord | undefined
+  readonly profiles: readonly ModelProfile[]
+  readonly legacyCredentialCurrent: boolean
+  readonly bootstrapCurrent: boolean
+}
+
 export interface Store {
   seedDefaultProfiles(profiles: readonly ModelProfile[]): Promise<void>
   getProfileByPublicModel(publicModel: string): Promise<ModelProfile | undefined>
   listProfiles(): Promise<readonly ModelProfile[]>
-  setProfile(profile: ModelProfile): Promise<void>
-  setActiveProfile(profileId: string, rolloutPercent: number): Promise<void>
+  /** Upsert unless blocked by a current Strata row or a Strata claim. */
+  setProfile(profile: ModelProfile): Promise<boolean>
+  /** Check the row snapshot (null = insert), Strata claims, and competing claims absent from the validation catalog. */
+  setProfileIfCurrent(profile: ModelProfile, expected: ModelProfile | null, catalog?: readonly ModelProfile[]): Promise<boolean>
+  /** Patch rollout, returning displaced profile IDs or undefined if the target is missing. */
+  setActiveProfile(profileId: string, rolloutPercent: number): Promise<readonly string[] | undefined>
   deleteProfile(profileId: string): Promise<void>
   listNodes(now: number): Promise<readonly NodeRecord[]>
   getNode(nodeId: string): Promise<NodeRecord | undefined>
   upsertNode(node: NodeRecord): Promise<void>
-  updateNodeHeartbeat(node: NodeRecord): Promise<void>
+  /** Commit membership changes with their audit and any exact departure still needing cleanup. */
+  patchNodeOperator(nodeId: string, patch: NodeOperatorPatch, audit: OperatorAudit): Promise<NodeRecord | undefined>
+  listMeshDepartures(nodeId: string): Promise<readonly PendingMeshDeparture[]>
+  completeMeshDeparture(nodeId: string, id: string): Promise<void>
+  /** One snapshot for final directive authorization; no secrets are decrypted here. */
+  readNodeDirectives(nodeId: string, now: number, legacy?: LegacyNodeCredential, bootstrap?: MeshBootstrapFence): Promise<NodeDirectiveSnapshot>
+  /** Check the node verifier and any exact legacy credential used at authentication. */
+  updateNodeHeartbeat(update: NodeHeartbeatUpdate, verifier: string | undefined, legacy?: LegacyNodeCredential): Promise<NodeRecord | undefined>
+  unregisterNode(nodeId: string, now: number, verifier: string | undefined): Promise<boolean>
   getDirectSession(affinityKey: string): Promise<DirectSessionRecord | undefined>
   putDirectSession(session: DirectSessionRecord): Promise<void>
-  revokeNode(nodeId: string, now: number): Promise<void>
+  revokeNode(nodeId: string, now: number): Promise<NodeRecord | undefined>
   deleteNode(nodeId: string): Promise<void>
   getToken(kind: CredentialKind, id: string): Promise<TokenRecord | undefined>
   putToken(token: TokenRecord): Promise<void>
   revokeToken(kind: CredentialKind, id: string, now: number): Promise<void>
   listTokens(kind?: CredentialKind): Promise<readonly TokenRecord[]>
+  /** Compare the snapshot and any reporter's eligibility, committing prune audits only with the winning write. */
+  putMeshStateIfCurrent(profileId: string, value: EncryptedEnvelope, expected: EncryptedEnvelope | undefined, reporter?: MeshStateReporter, pruneAudit?: readonly AuditEvent[]): Promise<boolean>
   putConfig(key: string, value: unknown): Promise<void>
   getConfig<T>(key: string): Promise<T | undefined>
   appendAudit(event: AuditEvent): Promise<void>

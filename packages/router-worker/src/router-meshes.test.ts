@@ -540,4 +540,118 @@ describe('multi-mesh machine groups', () => {
     expect(body.model.active).toBe(false)
     expect((await store.listProfiles()).some((profile) => profile.id === body.model.id)).toBe(true)
   })
+
+  it('REQ-SEC-006 setup-token claim withholds peer invites while node-token heartbeat delivers them', async () => {
+    const { router, store } = routerFixture({ env: { MESH_STATE_KEY: MESH_STATE_KEY_B64 } })
+    await store.upsertNode(nodeFixture({ nodeTokenVerifier: await hashToken('peer-node-secret') }))
+    const post = (path: string, token: string, body?: string) => router(new Request(`https://router.test/${path}`, {
+      method: 'POST', headers: { ...bearer(token), 'content-type': 'application/json' }, ...(body !== undefined ? { body } : {})
+    }))
+    expect((await post('node/heartbeat', 'peer-node-secret', heartbeatBody({ meshToken: 'eligible-peer-invite' }))).status).toBe(200)
+    const { setupToken } = await (await post('admin/setup-tokens', 'admin-secret')).json() as { setupToken: string }
+    const claim = await post('node/claim', setupToken, JSON.stringify({
+      displayName: 'New node', meshIp: '100.64.1.11', inferencePort: 8080, publicModels: ['codeflare-mesh'],
+      activeProfileIds: [DEFAULT_MODEL_PROFILES[0]!.id], capacity: 1
+    }))
+    expect(claim.status).toBe(201)
+    const claimed = await claim.text()
+    const { nodeId, nodeToken } = JSON.parse(claimed) as { nodeId: string; nodeToken: string }
+    const body = heartbeatBody({ nodeId })
+    expect((await post('node/heartbeat', setupToken, body)).status).toBe(401)
+    const heartbeat = await post('node/heartbeat', nodeToken, body)
+    expect(heartbeat.status).toBe(200)
+    expect(await heartbeat.json()).toMatchObject({ meshBootstrap: { action: 'join', joinTokens: ['eligible-peer-invite'] } })
+    expect(claimed).not.toContain('eligible-peer-invite')
+    expect(JSON.parse(claimed)).toMatchObject({ meshBootstrap: { action: 'wait', rotation: 0 } })
+    expect(JSON.parse(claimed)).not.toHaveProperty('meshBootstrap.joinTokens')
+  })
+
+  it('REQ-RUN-026: activates, disables and reassigns Strata through the same mesh-scoped desired profile handshake', async () => {
+    const pinned = 'a'.repeat(40)
+    let upstreamRevision = pinned
+    const { router } = routerFixture({ strataHubFetcher: async () => Response.json({ sha: upstreamRevision }) })
+    const token = await mintKey(router)
+    const modelRef = 'owner/Qwen4-35B-A3B-GGUF:IQ4_XS'
+    const meshAlias = 'codeflare-mesh-development'
+    expect((await createMeshReq(router, 'Development')).status).toBe(201)
+    expect((await createMeshReq(router, 'Ops')).status).toBe(201)
+    // Put the profile in Default first so a fresh claim projects that exact wire format.
+    const add = await addModelReq(router, { modelRef, runtime: 'strata', mode: 'single' })
+    expect(add.status).toBe(201)
+    const { profileId } = await add.json() as { profileId: string }
+    const setup = await router(new Request('https://router.test/admin/setup-tokens', { method: 'POST', headers: bearer('admin-secret') }))
+    const { setupToken } = await setup.json() as { setupToken: string }
+    const claim = await router(new Request('https://router.test/node/claim', {
+      method: 'POST', headers: { ...bearer(setupToken), 'content-type': 'application/json' },
+      body: JSON.stringify({ displayName: 'Strata node', meshIp: '100.64.1.10', inferencePort: 8080, publicModels: [], activeProfileIds: [], capacity: 1 })
+    }))
+    expect(claim.status).toBe(201)
+    type Desired = { id: string; version: number; active: boolean; rolloutPercent: number }
+    const { nodeId, nodeToken, profiles } = await claim.json() as { nodeId: string; nodeToken: string; profiles: Desired[] }
+    const wire = { id: profileId, runtime: 'strata', sourceMode: 'strata-native', upstreamModel: modelRef, contextWindow: 327680,
+      strata: expect.objectContaining({ modelRef, contextWindow: 327680, resolvedRevision: pinned, kvStreaming: true, vramReserveMib: 3072 }) }
+    expect(profiles).toContainEqual(expect.objectContaining({ ...wire, active: false, rolloutPercent: 0 }))
+    expect(profiles.filter((profile) => profile.active).map((profile) => profile.id)).toEqual(['mesh-smoke-qwen25-1.5b'])
+
+    const assignNode = await router(new Request(`https://router.test/admin/nodes/${nodeId}/config`, {
+      method: 'POST', headers: { ...bearer('admin-secret'), 'content-type': 'application/json' }, body: JSON.stringify({ meshId: 'development' })
+    }))
+    expect(assignNode.status).toBe(200)
+    const beat = async (version?: number) => {
+      const response = await router(new Request('https://router.test/node/heartbeat', {
+        method: 'POST', headers: { ...bearer(nodeToken), 'content-type': 'application/json' },
+        body: heartbeatBody({
+          nodeId, runtime: version === undefined ? 'meshllm' : 'strata',
+          activeProfileIds: version === undefined ? [] : [profileId], publicModels: [meshAlias],
+          metrics: version === undefined ? { runtimeState: 'standby', activeRequests: 0, apiReady: false } : {
+            runtimeKind: 'strata', runtimeState: 'ready', activeRequests: 0, apiReady: true, readyModels: [modelRef],
+            loadedProfileId: profileId, loadedProfileVersion: version, platform: 'linux', cudaAvailable: true, strataContextWindow: 327680
+          }
+        })
+      }))
+      expect(response.status).toBe(200)
+      return await response.json() as { desiredProfiles: Desired[] }
+    }
+    expect((await beat()).desiredProfiles).toEqual([])
+
+    upstreamRevision = 'b'.repeat(40)
+    const moved = await configureProfile(router, { profileId, meshId: 'development' })
+    expect(moved.status).toBe(200)
+    const previous = await addModelReq(router, { modelRef: DEV_GGUF, mode: 'single', meshId: 'development' })
+    expect(previous.status).toBe(201)
+    const { profileId: previousId } = await previous.json() as { profileId: string }
+    const toggle = (action: 'enable' | 'disable', id = profileId) => router(new Request(`https://router.test/api/v1/models/${id}/${action}`, { method: 'POST', headers: bearer(token) }))
+    expect((await toggle('enable', previousId)).status).toBe(200)
+    const enabled = await toggle('enable')
+    expect(enabled.status).toBe(200)
+    expect(await enabled.json()).toMatchObject({ activated: profileId, deactivated: [previousId] })
+    const active = await beat()
+    expect(active.desiredProfiles.filter((profile) => profile.active)).toEqual([expect.objectContaining({
+      ...wire, meshId: 'development', active: true, rolloutPercent: 100,
+      publicAliases: expect.arrayContaining([meshAlias])
+    })])
+    const { version } = active.desiredProfiles[0]!
+    const infer = () => router(new Request('https://router.test/v1/chat/completions', {
+      method: 'POST', headers: { ...bearer('provider-secret'), 'content-type': 'application/json' },
+      body: JSON.stringify({ model: meshAlias, user: 'user:dev|session:editor', messages: [] })
+    }))
+    const loaded = await beat(version)
+    expect(loaded).not.toHaveProperty('meshBootstrap')
+    expect((await infer()).status).toBe(200)
+    expect((await toggle('disable')).status).toBe(200)
+    expect((await beat(version)).desiredProfiles.filter((profile) => profile.active)).toEqual([])
+    expect((await infer()).status).toBe(404)
+
+    expect((await toggle('enable')).status).toBe(200)
+    expect((await configureProfile(router, { profileId, meshId: 'ops' })).status).toBe(200)
+    expect((await beat(version)).desiredProfiles.map((profile) => profile.id)).toEqual([previousId])
+    expect((await infer()).status).toBe(404)
+    const listed = await router(new Request('https://router.test/api/v1/models', { headers: bearer(token) }))
+    const { models } = await listed.json() as { models: Array<{ id: string }> }
+    expect(models.find((model) => model.id === profileId)).toMatchObject({
+      meshId: 'ops', active: false, rolloutPercent: 0, callableNames: expect.arrayContaining(['codeflare-mesh-ops'])
+    })
+    expect(models.find((model) => model.id === 'mesh-smoke-qwen25-1.5b')).toMatchObject({ active: true, meshId: 'default' })
+  })
+
 })

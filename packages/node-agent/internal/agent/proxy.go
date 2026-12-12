@@ -85,6 +85,10 @@ func ProxyHandler(targetInput any, upstreamToken string, counters ...*ActiveCoun
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+		if len(counters) > 0 && counters[0] != nil {
+			finish := counters[0].Begin()
+			defer finish()
+		}
 		targetText := strings.TrimRight(provider.TargetURL(), "/")
 		if targetText == "" {
 			http.Error(w, "runtime_unavailable", http.StatusServiceUnavailable)
@@ -101,10 +105,6 @@ func ProxyHandler(targetInput any, upstreamToken string, counters ...*ActiveCoun
 			originalDirector(req)
 			req.URL.Path = singleJoiningSlash(target.Path, req.URL.Path)
 			filterRuntimeHeaders(req.Header)
-		}
-		if len(counters) > 0 && counters[0] != nil {
-			finish := counters[0].Begin()
-			defer finish()
 		}
 		proxy.ServeHTTP(w, req)
 	}), nil
@@ -127,8 +127,8 @@ func targetProvider(input any) (RuntimeTargetProvider, error) {
 func filterRuntimeHeaders(headers http.Header) {
 	for name := range headers {
 		lower := strings.ToLower(name)
-		if lower == "authorization" || strings.HasPrefix(lower, "cf-") || strings.Contains(lower, "api-token") {
-			headers.Del(name)
+		if lower == "authorization" || lower == "x-api-key" || strings.HasPrefix(lower, "cf-") || strings.Contains(lower, "api-token") {
+			delete(headers, name)
 		}
 	}
 }
