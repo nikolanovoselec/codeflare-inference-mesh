@@ -77,32 +77,23 @@ func runtimeMetrics(manager agent.RuntimeManager, loadState *runtimeLoadState, c
 	if !loaded && state == "starting" && profile.UpstreamModel != "" {
 		metrics.NodeState = "loading model " + profile.UpstreamModel
 	}
+	// Installed versions come from runtime observations, never the mutable
+	// desired config. The MeshLLM console poll can override the installer fallback.
 	if state != "downloading" && state != "dependency-missing" && installError == "" {
-		if runtimeKind == "meshllm" {
-			metrics.MeshLLMVersion = runtimeVersionOrDefault(cfg.RuntimeVersions.MeshLLM, agent.MeshLLMPinnedVersion)
+		switch runtime := manager.(type) {
+		case *agent.MeshLLMManager:
+			metrics.MeshLLMVersion = runtime.InstalledVersion()
+		case *agent.LlamaCppManager:
+			observed := runtime.Metrics()
+			metrics.LlamaCppVersion = observed.LlamaCppVersion
+			metrics.LlamaCppBackend = observed.LlamaCppBackend
 		}
-		if runtimeKind == "llamacpp" {
-			metrics.LlamaCppVersion = runtimeVersionOrDefault(cfg.RuntimeVersions.LlamaCpp, agent.LlamaCppDefaultVersion)
-			if direct, ok := manager.(*agent.LlamaCppManager); ok {
-				metrics.LlamaCppBackend = direct.Metrics().LlamaCppBackend
-			}
-		}
-		// vllm deliberately has no arm here: the manager reports the *installed*
-		// version from the completion marker, so echoing the desired config back
-		// would make the console's desired-vs-installed comparison a tautology.
 	}
 	if loaded {
 		metrics.LoadedProfileID = profile.ID
 		metrics.LoadedProfileVersion = profile.Version
 	}
 	return metrics
-}
-
-func runtimeVersionOrDefault(value string, fallback string) string {
-	if value != "" {
-		return value
-	}
-	return fallback
 }
 
 // applyMeshStatusMetrics overlays the per-tick MeshLLM console and API poll
@@ -138,7 +129,9 @@ func applyMeshStatusMetrics(metrics agent.NodeMetrics, profile agent.ModelProfil
 	metrics.StageAssignments = append([]agent.MeshLLMStage(nil), status.Stages...)
 	metrics.APIReady = apiReady
 	metrics.ConsoleReady = consoleReady
-	metrics.MeshLLMVersion = status.Version
+	if status.Version != "" {
+		metrics.MeshLLMVersion = status.Version
+	}
 	metrics.NodeState = status.NodeState
 	if status.TokPerSec > 0 {
 		metrics.TokensPerSecond = status.TokPerSec

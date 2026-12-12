@@ -40,14 +40,50 @@ func (s *serviceLoop) beginProfileRestart(cfg agent.Config) bool {
 	return ok
 }
 
+type runtimeVersionChanges uint8
+
+const (
+	meshVersionChange runtimeVersionChanges = 1 << iota
+	llamaVersionChange
+	vllmVersionChange
+)
+
+func changedRuntimeVersions(before, after agent.RuntimeBinaryVersions) runtimeVersionChanges {
+	var changes runtimeVersionChanges
+	if before.MeshLLM != after.MeshLLM || before.MeshLLMRepository != after.MeshLLMRepository {
+		changes |= meshVersionChange
+	}
+	if before.LlamaCpp != after.LlamaCpp {
+		changes |= llamaVersionChange
+	}
+	if before.Vllm != after.Vllm {
+		changes |= vllmVersionChange
+	}
+	return changes
+}
+
+func runtimeVersionTarget(kind string) runtimeVersionChanges {
+	switch effectiveRuntimeKind(kind) {
+	case "meshllm":
+		return meshVersionChange
+	case "llamacpp":
+		return llamaVersionChange
+	case "vllm":
+		return vllmVersionChange
+	default: // Strata has no legacy binary version selector.
+		return 0
+	}
+}
+
 // startHeartbeatRestart takes an already-claimed restart slot and a selected
-// profile. Acceptance, not a successful launch or readiness, consumes directives.
-func (s *serviceLoop) startHeartbeatRestart(ctx context.Context, cfg agent.Config, epoch uint64, restartState string) {
+// profile. Acceptance acknowledges the nonce and consumes only the target's
+// own pending binary selection, regardless of launch or readiness.
+func (s *serviceLoop) startHeartbeatRestart(ctx context.Context, cfg agent.Config, profile agent.ModelProfile, epoch uint64, restartState string) {
 	if s.pendingReloadNonce != "" {
 		s.lastReloadNonce = s.pendingReloadNonce
 		s.pendingReloadNonce = ""
 	}
-	s.pendingRuntimeVersionRestart = false
+	s.pendingRuntimeVersions &^= runtimeVersionTarget(profile.Runtime)
 	go s.finishProfileRestart(ctx, cfg, epoch, restartState)
 }
 
@@ -219,8 +255,8 @@ func restartRuntimeForSelectedProfile(ctx context.Context, cfg agent.Config, man
 // seam fails closed there.
 func restartLlamaCppRuntime(ctx context.Context, cfg agent.Config, profile agent.ModelProfile, manager agent.RuntimeManager) (string, error) {
 	if direct, ok := manager.(*agent.LlamaCppManager); ok {
-		binaryPath, backend, installError := llamaCppBinaryPath(cfg)
-		if err := direct.RestartWithLlamaInput(ctx, llamaCppInput(profile, binaryPath, cfg.DataDir, backend)); err != nil && !errors.Is(err, agent.ErrRuntimeDependencyMissing) {
+		input, installError := llamaCppInput(profile, cfg)
+		if err := direct.RestartWithLlamaInput(ctx, input); err != nil && !errors.Is(err, agent.ErrRuntimeDependencyMissing) {
 			return installError, err
 		}
 		return installError, nil
@@ -252,12 +288,8 @@ type meshInputRestarter interface {
 
 func restartMeshRuntime(ctx context.Context, cfg agent.Config, profile agent.ModelProfile, manager agent.RuntimeManager) (string, error) {
 	if mesh, ok := manager.(*agent.MeshLLMManager); ok {
-		binaryPath, installErr := agent.EnsureMeshLLMVersion(cfg.DataDir, cfg.MeshLLMFlavor, cfg.MeshLLMAllowUnpinned, cfg.RuntimeVersions.MeshLLM, agent.WithMeshLLMRepository(cfg.RuntimeVersions.MeshLLMRepository))
-		installError := ""
-		if installErr != nil {
-			installError = installErr.Error()
-		}
-		if err := mesh.RestartWithBinaryInput(ctx, meshRenderInput(profile, cfg), profile.ContextWindow, binaryPath); err != nil && !errors.Is(err, agent.ErrRuntimeDependencyMissing) {
+		input, binaryPath, installError := provisionMeshRuntime(profile, cfg)
+		if err := mesh.RestartWithBinaryInput(ctx, input, profile.ContextWindow, binaryPath); err != nil && !errors.Is(err, agent.ErrRuntimeDependencyMissing) {
 			return installError, err
 		}
 		return installError, nil
@@ -319,7 +351,7 @@ func (s *serviceLoop) reconcileStrata(ctx context.Context, cfg agent.Config, epo
 			manager.SetState("starting")
 		}
 		s.loadState.SetStarting(profile)
-		s.startHeartbeatRestart(ctx, cfg, epoch, "starting")
+		s.startHeartbeatRestart(ctx, cfg, profile, epoch, "starting")
 	}
 	return true
 }

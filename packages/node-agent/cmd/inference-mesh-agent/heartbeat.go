@@ -146,12 +146,14 @@ func (s *serviceLoop) handleResponse(ctx context.Context, response agent.Heartbe
 	}
 	s.stateMu.Lock()
 	s.strataDeactivated.Store(false)
-	next, runtimeVersionsChanged, versionErr := agent.ApplyDesiredRuntimeVersions(*s.cfg, response.DesiredRuntimeVersions, s.configPath)
+	previousVersions := s.cfg.RuntimeVersions
+	next, versionsChanged, versionErr := agent.ApplyDesiredRuntimeVersions(*s.cfg, response.DesiredRuntimeVersions, s.configPath)
 	if versionErr == nil {
 		*s.cfg = next
-		// A later heartbeat sees the persisted version as unchanged, even if a
-		// superseded switch still owned the restart slot when we saved it.
-		s.pendingRuntimeVersionRestart = s.pendingRuntimeVersionRestart || runtimeVersionsChanged
+		if versionsChanged {
+			// The persisted change may arrive while another restart owns the slot.
+			s.pendingRuntimeVersions |= changedRuntimeVersions(previousVersions, next.RuntimeVersions)
+		}
 	}
 	next, _, profilesRestart, err := agent.ApplyDesiredProfiles(*s.cfg, response.DesiredProfiles, s.configPath)
 	if err == nil {
@@ -179,6 +181,7 @@ func (s *serviceLoop) handleResponse(ctx context.Context, response agent.Heartbe
 		}
 		profile, selected := agent.SelectedProfile(next)
 		configOK := versionErr == nil && err == nil
+		versionRestart := selected && s.pendingRuntimeVersions&runtimeVersionTarget(profile.Runtime) != 0
 		target, _ := s.loadState.Snapshot()
 		var restartState string
 		switch {
@@ -193,15 +196,13 @@ func (s *serviceLoop) handleResponse(ctx context.Context, response agent.Heartbe
 			}
 		case configOK && profilesRestart && s.beginProfileRestart(next):
 			restartState = "starting"
-		case configOK && selected && (s.pendingRuntimeVersionRestart || s.pendingReloadNonce != "") && beginRestart(&s.restartMu, &s.restartPending):
+		case configOK && selected && (versionRestart || s.pendingReloadNonce != "") && beginRestart(&s.restartMu, &s.restartPending):
 			// Both directives can use one restart from the current selected
 			// profile and persisted runtime versions, not the manager's old input.
 			restartState = "starting"
-			if s.pendingRuntimeVersionRestart {
+			if versionRestart {
 				restartState = "downloading"
-				if profile.Runtime != "strata" || manager.Runtime() == "strata" {
-					s.loadState.SetStarting(profile)
-				}
+				s.loadState.SetStarting(profile)
 			}
 		case configOK && selected && runtimeKindMismatch(manager, profile) && beginRestart(&s.restartMu, &s.restartPending):
 			// A transiently failed runtime switch must not wedge the node: ApplyDesiredProfiles
@@ -228,7 +229,7 @@ func (s *serviceLoop) handleResponse(ctx context.Context, response agent.Heartbe
 		}
 		if restartState != "" {
 			if configOK && selected {
-				s.startHeartbeatRestart(ctx, next, epoch, restartState)
+				s.startHeartbeatRestart(ctx, next, profile, epoch, restartState)
 			} else {
 				go s.finishProfileRestart(ctx, next, epoch, restartState)
 			}

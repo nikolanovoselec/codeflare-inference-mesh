@@ -40,9 +40,9 @@ export async function setNodeDeactivated(deps: RouterDeps, nodeId: string, deact
   return json({ ok: true, deactivated }, 200, requestId)
 }
 
-// Force Reload stamps a one-shot nonce on the node. The node applies it once (draining and
-// restarting mesh-llm) and echoes it back on the next heartbeat, when the router retires it. It is
-// reversible (a stale nonce is harmless) and never decommissions the node. REQ-NODE-012.
+// Force Reload records the latest one-shot request for the selected managed
+// runtime. Delivery pauses while deactivated; the node echoes acceptance, not
+// completion, so the router can retire the matching nonce. REQ-NODE-012.
 export async function requestNodeReload(deps: RouterDeps, nodeId: string, actor: string, requestId: string, now: number): Promise<Response> {
   const node = await deps.store.getNode(nodeId)
   if (!node || node.status === 'revoked') return json({ error: 'unknown_node', requestId }, 404, requestId)

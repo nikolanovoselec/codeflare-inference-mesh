@@ -259,6 +259,13 @@ func EnsureMeshLLM(dataDir, flavorOverride string, allowUnpinned bool, opts ...M
 // never installs MeshLLM's upstream service units. Any failure wraps
 // ErrRuntimeDependencyMissing so the node stays up but never eligible.
 func EnsureMeshLLMVersion(dataDir, flavorOverride string, allowUnpinned bool, version string, opts ...MeshLLMInstallOption) (string, error) {
+	path, _, err := ProvisionMeshLLM(dataDir, flavorOverride, allowUnpinned, version, opts...)
+	return path, err
+}
+
+// ProvisionMeshLLM also returns the verified release, except for an unchecked
+// host binary selected with allowUnpinned.
+func ProvisionMeshLLM(dataDir, flavorOverride string, allowUnpinned bool, version string, opts ...MeshLLMInstallOption) (path, installedVersion string, err error) {
 	if version == "" {
 		version = MeshLLMPinnedVersion
 	}
@@ -276,10 +283,10 @@ func EnsureMeshLLMVersion(dataDir, flavorOverride string, allowUnpinned bool, ve
 
 	if pathBinary, err := options.lookPath("mesh-llm"); err == nil {
 		if allowUnpinned {
-			return pathBinary, nil
+			return pathBinary, "", nil
 		}
 		if output, versionErr := options.queryVersion(pathBinary); versionErr == nil && meshLLMVersionMatches(output, version) {
-			return pathBinary, nil
+			return pathBinary, version, nil
 		}
 	}
 
@@ -287,7 +294,7 @@ func EnsureMeshLLMVersion(dataDir, flavorOverride string, allowUnpinned bool, ve
 	target := filepath.Join(dataDir, "bin", binaryName)
 	if _, err := os.Stat(target); err == nil {
 		if output, versionErr := options.queryVersion(target); versionErr == nil && meshLLMVersionMatches(output, version) {
-			return target, nil
+			return target, version, nil
 		}
 	}
 
@@ -304,7 +311,7 @@ func EnsureMeshLLMVersion(dataDir, flavorOverride string, allowUnpinned bool, ve
 		}
 		resolved, err := MeshLLMAssetForVersion(options.goos, options.goarch, flavor, version)
 		if err != nil {
-			return "", fmt.Errorf("%w: %v", ErrRuntimeDependencyMissing, err)
+			return "", "", fmt.Errorf("%w: %v", ErrRuntimeDependencyMissing, err)
 		}
 		asset = resolved
 	}
@@ -312,38 +319,38 @@ func EnsureMeshLLMVersion(dataDir, flavorOverride string, allowUnpinned bool, ve
 	assetURL := meshLLMReleaseBaseURLFor(version, options.repository) + "/" + asset.AssetName
 	data, err := options.download(assetURL)
 	if err != nil {
-		return "", fmt.Errorf("%w: download %s: %v", ErrRuntimeDependencyMissing, asset.AssetName, err)
+		return "", "", fmt.Errorf("%w: download %s: %v", ErrRuntimeDependencyMissing, asset.AssetName, err)
 	}
 	sha := asset.SHA256
 	if sha == "" {
 		checksum, checksumErr := options.download(assetURL + ".sha256")
 		if checksumErr != nil {
-			return "", fmt.Errorf("%w: download %s.sha256: %v", ErrRuntimeDependencyMissing, asset.AssetName, checksumErr)
+			return "", "", fmt.Errorf("%w: download %s.sha256: %v", ErrRuntimeDependencyMissing, asset.AssetName, checksumErr)
 		}
 		sha = parseSHA256File(checksum)
 		if sha == "" {
-			return "", fmt.Errorf("%w: invalid checksum file for %s", ErrRuntimeDependencyMissing, asset.AssetName)
+			return "", "", fmt.Errorf("%w: invalid checksum file for %s", ErrRuntimeDependencyMissing, asset.AssetName)
 		}
 	}
 	if !VerifyBytesSHA256(data, sha) {
-		return "", fmt.Errorf("%w: checksum mismatch for %s", ErrRuntimeDependencyMissing, asset.AssetName)
+		return "", "", fmt.Errorf("%w: checksum mismatch for %s", ErrRuntimeDependencyMissing, asset.AssetName)
 	}
 	binary, err := extractMeshLLMBinary(data, asset.AssetName, binaryName)
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrRuntimeDependencyMissing, err)
+		return "", "", fmt.Errorf("%w: %v", ErrRuntimeDependencyMissing, err)
 	}
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
-		return "", fmt.Errorf("%w: create bin dir: %v", ErrRuntimeDependencyMissing, err)
+		return "", "", fmt.Errorf("%w: create bin dir: %v", ErrRuntimeDependencyMissing, err)
 	}
 	tmp := target + ".tmp"
 	if err := os.WriteFile(tmp, binary, 0o700); err != nil {
-		return "", fmt.Errorf("%w: stage mesh-llm binary: %v", ErrRuntimeDependencyMissing, err)
+		return "", "", fmt.Errorf("%w: stage mesh-llm binary: %v", ErrRuntimeDependencyMissing, err)
 	}
 	if err := os.Rename(tmp, target); err != nil {
 		_ = os.Remove(tmp)
-		return "", fmt.Errorf("%w: install mesh-llm binary: %v", ErrRuntimeDependencyMissing, err)
+		return "", "", fmt.Errorf("%w: install mesh-llm binary: %v", ErrRuntimeDependencyMissing, err)
 	}
-	return target, nil
+	return target, version, nil
 }
 
 func meshLLMBinaryName(goos string) string {

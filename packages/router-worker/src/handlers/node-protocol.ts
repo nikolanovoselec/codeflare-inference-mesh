@@ -90,7 +90,7 @@ export async function handleNodeHeartbeat(request: Request, deps: RouterDeps, re
     ...(body.runtimeModel !== undefined ? { runtimeModel: body.runtimeModel } : {}),
     ...(body.agentVersion !== undefined ? { agentVersion: body.agentVersion } : {}),
     ...(metrics !== undefined ? { metrics } : {}),
-    // Retire the Force Reload directive once the node echoes back the nonce it applied. REQ-NODE-012.
+    // Retire the current Force Reload directive on an exact acceptance echo. REQ-NODE-012.
     ...(body.reloadNonce !== undefined && body.reloadNonce !== '' && body.reloadNonce === node.reloadNonce ? { reloadNonce: '' } : {})
   }
   await deps.store.updateNodeHeartbeat(next)

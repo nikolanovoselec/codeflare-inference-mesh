@@ -75,6 +75,12 @@ func NewMeshLLMManager(in MeshLLMRenderInput, contextWindow int, dataDir string,
 
 func (m *MeshLLMManager) Runtime() string { return "meshllm" }
 
+func (m *MeshLLMManager) InstalledVersion() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.input.InstalledVersion
+}
+
 func (m *MeshLLMManager) MaxVramGb() float64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()

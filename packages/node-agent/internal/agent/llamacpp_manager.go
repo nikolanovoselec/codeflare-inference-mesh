@@ -23,6 +23,8 @@ type LlamaCppInput struct {
 	UpstreamModel  string
 	Settings       LlamaCppSettings
 	BinaryPath     string
+	// InstalledVersion is the release confirmed by provisioning this binary.
+	InstalledVersion string
 	// Backend is the verified managed backend family, or unknown for a custom or
 	// host-selected binary whose build cannot be inferred reliably.
 	Backend string
@@ -436,6 +438,7 @@ func (m *LlamaCppManager) Metrics() NodeMetrics {
 		TokensPerSecond:           m.generationRate,
 		PromptTokensPerSecond:     m.promptRate,
 		GenerationTokensPerSecond: m.generationRate,
+		LlamaCppVersion:           m.input.InstalledVersion,
 		LlamaCppBackend:           m.input.Backend,
 		LastError:                 m.lastError,
 		RuntimeDetail:             m.RuntimeErrorDetail(),

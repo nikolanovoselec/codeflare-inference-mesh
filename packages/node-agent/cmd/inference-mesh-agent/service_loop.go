@@ -90,10 +90,10 @@ type serviceLoop struct {
 
 	// Heartbeat-owned restart directives survive a busy slot until an eligible
 	// restart accepts the latest config and pending reload nonce.
-	pendingReloadNonce           string
-	pendingRuntimeVersionRestart bool
-	lastReloadNonce              string
-	lastMetrics                  agent.NodeMetrics
+	pendingReloadNonce     string
+	pendingRuntimeVersions runtimeVersionChanges
+	lastReloadNonce        string
+	lastMetrics            agent.NodeMetrics
 
 	meshWaitSelfHealKey   string
 	meshWaitSelfHealTicks int

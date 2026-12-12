@@ -8,11 +8,14 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nikolanovoselec/codeflare-inference-mesh/packages/node-agent/internal/agent"
@@ -160,7 +163,7 @@ func TestREQNODE007HeartbeatMetricsCarryMeshState(t *testing.T) {
 
 func TestREQNODE013LlamaCppBinaryPathUsesHostInstalledOverride(t *testing.T) {
 	cfg := agent.Config{DataDir: t.TempDir(), LlamaCppBinaryPath: " /opt/llama-cuda/bin/llama-server ", RuntimeVersions: agent.RuntimeBinaryVersions{LlamaCpp: "b9928"}}
-	binaryPath, backend, installError := llamaCppBinaryPath(cfg)
+	binaryPath, backend, _, installError := llamaCppBinaryPath(cfg)
 	if binaryPath != "/opt/llama-cuda/bin/llama-server" {
 		t.Fatalf("expected host-installed llama.cpp binary override, got %q", binaryPath)
 	}
@@ -205,6 +208,97 @@ func TestREQNODE013RuntimeVersionChangeRestartsSelectedProfile(t *testing.T) {
 	if current.RuntimeVersions.MeshLLM != "v0.73.0" || current.RuntimeVersions.LlamaCpp != "b9912" {
 		t.Fatalf("runtime versions not persisted: %#v", current.RuntimeVersions)
 	}
+}
+
+func TestREQNODE013HeartbeatUsesProvisionedLegacyVersion(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("fixture uses a Linux executable shim")
+	}
+	for _, tc := range []struct {
+		kind            string
+		binary          string
+		version         string
+		allowUnverified bool
+	}{
+		{kind: "meshllm", binary: "mesh-llm", version: "v0.72.2"},
+		{kind: "meshllm", binary: "mesh-llm", version: "v0.72.2", allowUnverified: true},
+		{kind: "llamacpp", binary: "llama-server", version: "b9912"},
+		{kind: "llamacpp", binary: "llama-server", version: "b9912", allowUnverified: true},
+	} {
+		name := tc.kind + "/verified"
+		if tc.allowUnverified {
+			name = tc.kind + "/unverified"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			binary := filepath.Join(dir, tc.binary)
+			t.Setenv("PATH", dir)
+			script := "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '" + tc.version + "'; exit 0; fi\nexec /bin/sleep 30\n"
+			if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			router := newRouterFixture(t, agent.HeartbeatResponse{})
+			profile := agent.ModelProfile{ID: "test", Runtime: tc.kind, Active: true}
+			cfg := agent.Config{RouterURL: router.server.URL, DataDir: dir, Profiles: []agent.ModelProfile{profile}, ActiveProfileIDs: []string{profile.ID}, RuntimeVersions: agent.RuntimeBinaryVersions{MeshLLM: tc.version, LlamaCpp: tc.version}}
+			if tc.allowUnverified {
+				cfg.MeshLLMAllowUnpinned = true
+				cfg.LlamaCppBinaryPath = binary
+			}
+			ctx := context.Background()
+			manager, installError, err := startRuntimeForProfile(ctx, cfg, profile, nil)
+			if manager != nil {
+				defer manager.Stop(ctx)
+			}
+			if err != nil || installError != "" || manager == nil {
+				t.Fatalf("fixture launch: %v, %s", err, installError)
+			}
+			cfg.RuntimeVersions = agent.RuntimeBinaryVersions{MeshLLM: "v0.73.0", LlamaCpp: "b9928"}
+			loop := newLoopForTest(t, cfg, &agent.ActiveCounter{}, manager, nil, nil)
+			loop.cudaProbe = func() bool { return false }
+			loop.cmdRunner = func(context.Context, string, ...string) ([]byte, error) { return nil, nil }
+			loop.tick(ctx)
+			if router.requestCount() != 1 {
+				t.Fatalf("heartbeat did not reach router: %s", loop.currentHeartbeatError())
+			}
+			metrics := router.request(0).Metrics
+			var wantMesh, wantLlama string
+			if !tc.allowUnverified {
+				if tc.kind == "meshllm" {
+					wantMesh = tc.version
+				} else {
+					wantLlama = tc.version
+				}
+			}
+			if metrics.MeshLLMVersion != wantMesh || metrics.LlamaCppVersion != wantLlama {
+				t.Errorf("wire heartbeat: MeshLLM %q, llama.cpp %q; want %q, %q", metrics.MeshLLMVersion, metrics.LlamaCppVersion, wantMesh, wantLlama)
+			}
+		})
+	}
+}
+
+func TestREQNODE013REQNODE014HeartbeatRestartsForApplicableLegacySelection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		loop, outgoing, legacy, _ := legacyStrataSwitchFixture(t)
+		ctx := context.Background()
+		loop.handleResponse(ctx, agent.HeartbeatResponse{DesiredRuntimeVersions: agent.RuntimeBinaryVersions{LlamaCpp: "b9928"}})
+		synctest.Wait()
+		if outgoing.restartCount() != 0 {
+			t.Errorf("a llama.cpp-only selection restarted MeshLLM: %v", outgoing.eventLog())
+		}
+		const repo = "Codeflare/mesh-llm"
+		for i, repository := range []string{repo, repo, ""} {
+			legacy.DesiredRuntimeVersions.MeshLLMRepository = repository
+			loop.handleResponse(ctx, legacy)
+			synctest.Wait()
+			want := 1
+			if i == 2 {
+				want = 2
+			}
+			if len(outgoing.restartInputs) != want || outgoing.restartInputs[want-1].MeshLLMRepository != repository {
+				t.Errorf("repository %q: want %d restarts and latest input repository %q, got %+v", repository, want, repository, outgoing.restartInputs)
+			}
+		}
+	})
 }
 
 func TestREQNODE011DeactivatedNodeStopsRuntimeAndReactivationRelaunches(t *testing.T) {

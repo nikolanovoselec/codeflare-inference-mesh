@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -405,6 +406,8 @@ func TestREQRUN027HeartbeatStrataRestartRejectsReinstatedAssignment(t *testing.T
 		{"no manager", "deactivation"},
 	} {
 		t.Run(tc.outgoingKind+"/"+tc.reason, func(t *testing.T) {
+			router := newRouterFixture(t, agent.HeartbeatResponse{})
+			router.server.Config.SetKeepAlivesEnabled(false)
 			synctest.Test(t, func(t *testing.T) {
 				loop, strata, _ := strataDashboardFixture(t)
 				profile, _ := agent.SelectedProfile(loop.currentConfig())
@@ -428,7 +431,17 @@ func TestREQRUN027HeartbeatStrataRestartRejectsReinstatedAssignment(t *testing.T
 				if loop.currentManager() != outgoing {
 					t.Error("old heartbeat restart published a manager on a reinstated assignment")
 				}
-				assertFreshStrataReconcile(t, loop, outgoing)
+				loop.cfg.RouterURL = router.server.URL
+				loop.cudaProbe = func() bool { return false }
+				loop.cmdRunner = func(context.Context, string, ...string) ([]byte, error) { return nil, nil }
+				loop.tick(context.Background())
+				if router.requestCount() != 1 || router.request(0).ReloadNonce != "first-restart" {
+					t.Error("next wire heartbeat did not echo the accepted, superseded Strata reload")
+				}
+				synctest.Wait()
+				if manager := loop.currentManager(); manager == outgoing || manager == nil || manager.Runtime() != "strata" {
+					t.Error("fresh heartbeat did not reconcile the reinstated Strata assignment")
+				}
 			})
 		})
 	}
@@ -478,34 +491,46 @@ func TestREQRUN027HeartbeatPreservesRestoredLegacyBeforeStrataSwitchStops(t *tes
 
 func TestREQNODE012REQNODE013HeartbeatDefersRestoredLegacyRestartDuringStrataDrain(t *testing.T) {
 	for _, tc := range []struct {
-		name          string
-		reload        bool
-		version       bool
-		profileChange bool
-		reactivate    bool
+		name              string
+		reload            bool
+		version           bool
+		versionWithSwitch bool
+		profileChange     bool
+		reactivate        bool
 	}{
 		{name: "force reload", reload: true},
 		{name: "persisted runtime version", version: true},
+		{name: "version arrives with Strata switch", version: true, versionWithSwitch: true},
 		{name: "reload and version coalesce", reload: true, version: true},
 		{name: "profile restart accepts both", reload: true, version: true, profileChange: true},
 		{name: "reactivation accepts both", reload: true, version: true, reactivate: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			router := newRouterFixture(t, agent.HeartbeatResponse{})
+			router.server.Config.SetKeepAlivesEnabled(false)
 			synctest.Test(t, func(t *testing.T) {
 				loop, outgoing, legacy, strata := legacyStrataSwitchFixture(t)
+				loop.cfg.RouterURL = router.server.URL
+				outgoing.status = agent.MeshLLMStatus{Version: "0.72.2"}
 				loop.cudaProbe = func() bool { return false }
 				loop.cmdRunner = func(context.Context, string, ...string) ([]byte, error) { return nil, nil }
 				ctx := context.Background()
 				if tc.reload {
 					legacy.ReloadNonce = "restore-reload"
 				}
-				if tc.version {
-					legacy.DesiredRuntimeVersions.MeshLLM = "v0.73.0"
+				const version = "v0.73.0"
+				if tc.versionWithSwitch {
+					strata.DesiredRuntimeVersions.MeshLLM = version
+				} else if tc.version {
+					legacy.DesiredRuntimeVersions.MeshLLM = version
 				}
-				echo := func() string {
-					cfg := loop.currentConfig()
-					metrics, identity := loop.collect(ctx, cfg)
-					return agent.HeartbeatFromConfig(cfg, metrics, loop.activeRequests.Value(), identity).ReloadNonce
+				heartbeat := func() agent.HeartbeatRequest {
+					index := router.requestCount()
+					loop.tick(ctx)
+					if router.requestCount() != index+1 {
+						t.Fatalf("heartbeat did not reach router: %s", loop.currentHeartbeatError())
+					}
+					return router.request(index)
 				}
 
 				finish := loop.activeRequests.Begin()
@@ -513,12 +538,16 @@ func TestREQNODE012REQNODE013HeartbeatDefersRestoredLegacyRestartDuringStrataDra
 				loop.handleResponse(ctx, strata)
 				synctest.Wait()
 				loop.handleResponse(ctx, legacy)
-				if got := echo(); got != "" {
+				held := heartbeat()
+				if got := held.ReloadNonce; got != "" {
 					t.Errorf("heartbeat echoed %q before a restart could accept it", got)
 				}
 				if tc.version {
+					if got := held.Metrics.MeshLLMVersion; got != "0.72.2" {
+						t.Errorf("wire heartbeat during Strata drain: installed MeshLLM = %q, want observed 0.72.2", got)
+					}
 					persisted, err := agent.LoadConfig(loop.configPath)
-					if err != nil || persisted.RuntimeVersions.MeshLLM != legacy.DesiredRuntimeVersions.MeshLLM {
+					if err != nil || persisted.RuntimeVersions.MeshLLM != version {
 						t.Fatalf("runtime version not persisted while the restart was blocked: %q, %v", persisted.RuntimeVersions.MeshLLM, err)
 					}
 				}
@@ -545,8 +574,12 @@ func TestREQNODE012REQNODE013HeartbeatDefersRestoredLegacyRestartDuringStrataDra
 				}
 				loop.handleResponse(ctx, retry)
 				synctest.Wait()
-				if got := echo(); got != legacy.ReloadNonce || outgoing.restartCount() != 0 {
+				accepted := heartbeat()
+				if got := accepted.ReloadNonce; got != legacy.ReloadNonce || outgoing.restartCount() != 0 {
 					t.Errorf("accepted restart still draining: echo = %q, want %q; events = %v", got, legacy.ReloadNonce, outgoing.eventLog())
+				}
+				if tc.version && accepted.Metrics.MeshLLMVersion != "0.72.2" {
+					t.Errorf("wire heartbeat during accepted legacy drain: installed MeshLLM = %q, want observed 0.72.2", accepted.Metrics.MeshLLMVersion)
 				}
 				finishRestartDrain()
 				time.Sleep(500 * time.Millisecond)
@@ -558,8 +591,8 @@ func TestREQNODE012REQNODE013HeartbeatDefersRestoredLegacyRestartDuringStrataDra
 					t.Fatalf("restart did not render the current assignment: %v", outgoing.eventLog())
 				}
 				input := outgoing.restartInputs[0]
-				if tc.version && input.MeshLLMVersion != legacy.DesiredRuntimeVersions.MeshLLM {
-					t.Errorf("restart version = %q, want %q", input.MeshLLMVersion, legacy.DesiredRuntimeVersions.MeshLLM)
+				if tc.version && input.MeshLLMVersion != version {
+					t.Errorf("restart version = %q, want %q", input.MeshLLMVersion, version)
 				}
 				if tc.profileChange && input.MaxVramGb != 16 {
 					t.Errorf("restart VRAM = %v, want 16", input.MaxVramGb)
@@ -573,6 +606,75 @@ func TestREQNODE012REQNODE013HeartbeatDefersRestoredLegacyRestartDuringStrataDra
 		})
 	}
 }
+
+func TestREQNODE013HeartbeatOmitsUnknownLegacyVersionUntilLaunch(t *testing.T) {
+	for _, tc := range []struct {
+		kind     string
+		versions agent.RuntimeBinaryVersions
+	}{
+		{"meshllm", agent.RuntimeBinaryVersions{MeshLLM: "v0.73.0"}},
+		{"llamacpp", agent.RuntimeBinaryVersions{LlamaCpp: "b9928"}},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			router := newRouterFixture(t, agent.HeartbeatResponse{})
+			router.server.Config.SetKeepAlivesEnabled(false)
+			synctest.Test(t, func(t *testing.T) {
+				loop, outgoing, legacy, strata := legacyStrataSwitchFixture(t)
+				profile := legacy.DesiredProfiles[0]
+				profile.Runtime = tc.kind
+				legacy.DesiredProfiles[0] = profile
+				loop.cfg.Profiles = legacy.DesiredProfiles
+				loop.loadState.Set(profile)
+				// No runtime version source: exercise the heartbeat's base fallback.
+				loop.setManager(legacyWithoutVersion{RuntimeManager: outgoing, kind: tc.kind}, "")
+				loop.cfg.RouterURL = router.server.URL
+				loop.cudaProbe = func() bool { return false }
+				loop.cmdRunner = func(context.Context, string, ...string) ([]byte, error) { return nil, nil }
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				assertWire := func(stage, nonce string) {
+					index := router.requestCount()
+					loop.tick(ctx)
+					if router.requestCount() != index+1 {
+						t.Fatalf("%s: heartbeat did not reach router: %s", stage, loop.currentHeartbeatError())
+					}
+					got := router.request(index)
+					if got.Metrics.MeshLLMVersion != "" || got.Metrics.LlamaCppVersion != "" || got.ReloadNonce != nonce {
+						t.Errorf("%s: heartbeat reported MeshLLM %q, llama.cpp %q, nonce %q; want unknown versions and nonce %q", stage, got.Metrics.MeshLLMVersion, got.Metrics.LlamaCppVersion, got.ReloadNonce, nonce)
+					}
+				}
+				switchPause := &strataRestartPause{Context: ctx, resume: make(chan struct{})}
+				resumeSwitch := sync.OnceFunc(func() { close(switchPause.resume) })
+				defer resumeSwitch()
+				loop.handleResponse(switchPause, strata)
+				synctest.Wait()
+				legacy.DesiredRuntimeVersions = tc.versions
+				legacy.ReloadNonce = "restore-reload"
+				loop.handleResponse(ctx, legacy)
+				assertWire("held by Strata restart", "")
+				resumeSwitch()
+				synctest.Wait()
+
+				launchPause := &strataRestartPause{Context: ctx, resume: make(chan struct{})}
+				defer func() {
+					cancel()
+					close(launchPause.resume)
+				}()
+				loop.handleResponse(launchPause, legacy)
+				synctest.Wait()
+				assertWire("accepted before installer or launch", "restore-reload")
+			})
+		})
+	}
+}
+
+// Deliberately exposes no coordinator status or direct-runtime metrics.
+type legacyWithoutVersion struct {
+	agent.RuntimeManager
+	kind string
+}
+
+func (r legacyWithoutVersion) Runtime() string { return r.kind }
 
 func TestREQRUN027HeartbeatRecoversLegacyAssignmentAfterSupersededStrataSwitch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

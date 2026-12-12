@@ -130,13 +130,13 @@ POST /node/heartbeat
 
 **Origin check:** n/a
 
-**Request body:** JSON heartbeat body with node status, Mesh address, capacity, active profiles, `runtime` (`"meshllm"`, `"llamacpp"`, `"vllm"`, or `"strata"`), `agentVersion`, the node's current `meshId` and `meshToken` (its own invite token, resent on every heartbeat), and metrics.
+**Request body:** JSON heartbeat body with node status, Mesh address, capacity, active profiles, `runtime` (`"meshllm"`, `"llamacpp"`, `"vllm"`, or `"strata"`), `agentVersion`, the node's current `meshId` and `meshToken` (its own invite token, resent on every heartbeat), metrics, and optional `reloadNonce` (echo of an accepted restart).
 
 **Response**
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | Node lease, metrics, and mesh token set are refreshed. | `ok`, `desiredProfiles`, optional `meshBootstrap`, optional `desiredAgentVersion`. |
+| `200` | Node lease, metrics, and mesh token set are refreshed. | `ok`, `desiredProfiles`, optional `meshBootstrap`, optional `desiredAgentVersion`, `desiredRuntimeVersions`, optional `reloadNonce` (current reload directive), and `deactivated: true` when deactivated. |
 | `400` | `nodeId` is missing. | `{ "error": "invalid_heartbeat" }` |
 | `401` | Node token is invalid. | `{ "error": "unauthorized" }` |
 | `403` | Node is revoked and cannot restore eligibility. | `{ "error": "node_revoked" }` |
@@ -145,6 +145,8 @@ POST /node/heartbeat
 **Implements:** [REQ-NODE-002](../../sdd/spec/node-agent.md), [REQ-NODE-007](../../sdd/spec/node-agent.md), [REQ-NODE-016](../../sdd/spec/node-agent.md#req-node-016-direct-runtime-backend-identity), [REQ-OBS-003](../../sdd/spec/observability.md), [REQ-OBS-013](../../sdd/spec/observability.md#req-obs-013-direct-runtime-capability-reporting), [REQ-RUN-008](../../sdd/spec/runtime-profiles.md), [REQ-SEC-006](../../sdd/spec/security.md), [REQ-ADM-008](../../sdd/spec/setup-admin.md)
 
 **Notes:** Invite-token values (`meshToken`, `joinTokens`) are stored encrypted, never logged, and never surfaced through any admin or status response. ([REQ-SEC-006](../../sdd/spec/security.md)) The `metrics` and `meshBootstrap` shapes are detailed below.
+
+A `reloadNonce` echo acknowledges acceptance, not runtime readiness. Responses to deactivated nodes omit the reload directive. ([REQ-NODE-012](../../sdd/spec/node-agent.md#req-node-012-on-demand-runtime-reload)) `desiredRuntimeVersions` carries runtime selections, not observed installed versions. It may include `meshllm`, `llamacpp`, `vllm`, and `meshllmRepository`. ([REQ-NODE-013](../../sdd/spec/node-agent.md#req-node-013-runtime-binary-bootstrap), [REQ-NODE-014](../../sdd/spec/node-agent.md#req-node-014-configurable-runtime-release-source))
 
 #### Heartbeat `metrics` fields
 
@@ -744,7 +746,7 @@ POST /api/v1/nodes/{id}/reload
 
 **Implements:** [REQ-ADM-032](../../sdd/spec/setup-admin.md#req-adm-032-node-force-reload), [REQ-NODE-012](../../sdd/spec/node-agent.md#req-node-012-on-demand-runtime-reload)
 
-The router sends the nonce on heartbeats until the agent accepts and echoes it. Repeated delivery does not schedule another restart. Withdrawal, replacement, or deactivation may supersede an accepted Strata restart. ([REQ-NODE-012](../../sdd/spec/node-agent.md#req-node-012-on-demand-runtime-reload))
+The router sends the current nonce until the agent accepts and echoes it or a newer request replaces it. Delivery pauses while the node is deactivated and resumes for any outstanding request on reactivation. Repeated delivery does not schedule another restart. Withdrawal, replacement, or deactivation may supersede an accepted Strata restart. ([REQ-NODE-012](../../sdd/spec/node-agent.md#req-node-012-on-demand-runtime-reload))
 
 ### GET /api/v1/meshes
 
