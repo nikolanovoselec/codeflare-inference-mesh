@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { bearer, heartbeatBody, mintKey, routerFixture } from './router-test-support'
 
 const baseline = 'v0.2.29'
@@ -56,6 +56,37 @@ function jsonWrite(path: string, method: 'POST' | 'PUT', token: string, body: un
 }
 
 describe('Strata release bundle parity', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+
+  async function warmReleaseCache(path: string, method: 'POST' | 'PUT', unavailable: (url: URL) => boolean) {
+    const fetchedAt = Date.UTC(2026, 11, 6)
+    let now = fetchedAt
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const healthy = strataReleaseFetcher()
+    const { router, store } = routerFixture({
+      now: () => now,
+      releasesFetcher: async (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : input)
+        if (now !== fetchedAt && unavailable(url)) return new Response(null, { status: 503 })
+        return healthy(input, init)
+      }
+    })
+    const token = method === 'POST' ? 'admin-secret' : (await mintKey(router)).token
+    const list = async () => {
+      const response = await router(new Request(`https://router.test${path}`, { headers: bearer(token) }))
+      expect(response.status).toBe(200)
+      return await response.json()
+    }
+    const write = (body: unknown) => router(jsonWrite(path, method, token, body))
+    const initial = await list()
+    expect(initial).toMatchObject({
+      llamacpp: { tags: ['b9900'], desired: 'b9912' },
+      strata: { tags: [baseline, published], stale: false, fetchedAt, desired: baseline }
+    })
+    now += 11 * 60 * 1000
+    return { list, write, store, fetchedAt }
+  }
+
   it.each(versionRoutes)('REQ-ADM-033 REQ-API-010 lists only compatible published bundle tags and selects the signed alternative at $path', async ({ path, method }) => {
     const { router } = routerFixture({ releasesFetcher: strataReleaseFetcher() })
     const token = method === 'POST' ? 'admin-secret' : (await mintKey(router)).token
@@ -77,6 +108,33 @@ describe('Strata release bundle parity', () => {
     const current = await getVersions()
     expect(current.status).toBe(200)
     expect(await current.json()).toMatchObject({ llamacpp: { desired: 'b9900' }, strata: { desired: published } })
+  })
+
+  it.each(versionRoutes)('REQ-ADM-033 REQ-API-010 rejects a mixed selection at $path when the verified Strata cache expires and the release list is down', async ({ path, method }) => {
+    const { list, write, store, fetchedAt } = await warmReleaseCache(path, method, (url) =>
+      url.hostname === 'api.github.com' && url.pathname === `/repos/${publisher}/releases`)
+
+    const rejected = await write({ llamacpp: 'b9900', strata: published })
+    expect.soft(rejected.status).toBe(400)
+    expect.soft(await rejected.json()).toMatchObject({ error: 'unknown_strata_version', version: published })
+    expect.soft(await list()).toMatchObject({
+      llamacpp: { desired: 'b9912' },
+      strata: { tags: [baseline, published], desired: baseline, stale: true, fetchedAt }
+    })
+    expect((await store.listAudit(20)).filter(({ type }) => type === 'runtime_versions_selected')).toEqual([])
+  })
+
+  it.each([feedName, signatureName])('REQ-ADM-033 preserves the verified list as stale, without selection authority, when %s is temporarily unavailable', async (asset) => {
+    const { list, write, store, fetchedAt } = await warmReleaseCache('/admin/runtime-versions', 'POST', (url) =>
+      url.href === `https://github.com/${publisher}/releases/download/${published}/${asset}`)
+
+    const stale = { tags: [baseline, published], desired: baseline, stale: true, fetchedAt }
+    expect.soft(await list()).toMatchObject({ strata: stale })
+    const rejected = await write({ strata: published })
+    expect.soft(rejected.status).toBe(400)
+    expect.soft(await rejected.json()).toMatchObject({ error: 'unknown_strata_version', version: published })
+    expect.soft(await list()).toMatchObject({ strata: stale })
+    expect((await store.listAudit(20)).filter(({ type }) => type === 'runtime_versions_selected')).toEqual([])
   })
 
   it.each([

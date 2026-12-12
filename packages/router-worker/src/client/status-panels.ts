@@ -314,16 +314,16 @@ export const CLIENT_STATUS_PANELS = `\
         option.textContent = tag;
         select.appendChild(option);
       });
-      const unavailable = kind === 'strata' && info.desired && !tags.includes(info.desired);
-      if (unavailable || (!tags.length && info.desired)) {
+      const unavailable = info.desired && !tags.includes(info.desired);
+      if (unavailable) {
         const option = document.createElement('option');
-        option.value = unavailable ? '' : info.desired;
+        option.value = '';
         option.selected = true;
-        option.disabled = Boolean(unavailable);
-        option.textContent = info.desired + (unavailable ? ' (unavailable)' : '');
+        option.disabled = true;
+        option.textContent = info.desired + ' (unavailable)';
         select.appendChild(option);
       }
-      select.disabled = unavailable ? tags.length === 0 : select.children.length === 0;
+      select.disabled = tags.length === 0;
       select.value = unavailable ? '' : (info.desired || (tags[0] || ''));
       return true;
     };

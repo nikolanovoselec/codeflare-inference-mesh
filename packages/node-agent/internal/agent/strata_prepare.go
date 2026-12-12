@@ -24,22 +24,22 @@ type strataProvision struct {
  env []string
 }
 
-func provisionStrata(ctx context.Context,dataDir string,p ModelProfile,release string)(result strataProvision,err error){
+func provisionStrata(ctx context.Context,dataDir string,p ModelProfile,release string,download strataDownload)(result strataProvision,err error){
  m,err:=validateStrataProfile(p);if err!=nil{return result,err}
  if m.repo != "" && !strataCommit.MatchString(p.Strata.ResolvedRevision) {return result,fmt.Errorf("Strata custom source is missing its assigned Hub commit")}
  devices,err:=strataHardware(ctx,p.Strata.GPU);if err!=nil{return result,fmt.Errorf("%w: %v",ErrRuntimeDependencyMissing,err)}
  if dataDir==""{return result,fmt.Errorf("Strata requires agent-owned storage")}
  release=EffectiveStrataRelease(release)
- controlPin,enginePin,err:=selectStrataRelease(ctx,release,m.family)
+ controlPin,enginePin,err:=selectStrataRelease(ctx,release,m.family,download)
  if err!=nil{return result,fmt.Errorf("%w: %v",ErrRuntimeDependencyMissing,err)}
  if err:=checkStrataEngineHardware(enginePin,devices);err!=nil{return result,fmt.Errorf("%w: %v",ErrRuntimeDependencyMissing,err)}
  root,err:=filepath.Abs(filepath.Join(dataDir,"strata"));if err!=nil{return result,err}
  if err:=os.MkdirAll(root,0700);err!=nil{return result,err}
  root,err=filepath.EvalSymlinks(root);if err!=nil{return result,err}
- controlDir,err:=installStrataControl(ctx,root,controlPin);if err!=nil{return result,fmt.Errorf("%w: %v",ErrRuntimeDependencyMissing,err)}
+ controlDir,err:=installStrataControl(ctx,root,controlPin,download);if err!=nil{return result,fmt.Errorf("%w: %v",ErrRuntimeDependencyMissing,err)}
  result.control=filepath.Join(controlDir,"bin","strata")
  result.controlVersion=controlPin.version
- components,err:=installStrataEngine(ctx,root,result.control,enginePin,m.family!="qwen");if err!=nil{return result,fmt.Errorf("%w: %v",ErrRuntimeDependencyMissing,err)}
+ components,err:=installStrataEngine(ctx,root,result.control,enginePin,m.family!="qwen",download);if err!=nil{return result,fmt.Errorf("%w: %v",ErrRuntimeDependencyMissing,err)}
  result.engineVersion=enginePin.version
  result.releaseVersion=release
  result.root=root
@@ -87,9 +87,9 @@ func provisionStrata(ctx context.Context,dataDir string,p ModelProfile,release s
  result.prepared=prepared;return result,nil
 }
 
-func installStrataControl(ctx context.Context,root string,pin strataPackage)(string,error){
+func installStrataControl(ctx context.Context,root string,pin strataPackage,download strataDownload)(string,error){
  dir:=filepath.Join(root,"control-"+pin.sha256)
- archive,err:=pin.archive(ctx,root);if err!=nil{return "",err}
+ archive,err:=pin.archive(ctx,root,download);if err!=nil{return "",err}
  if verifyInstalledStrataControl(ctx,archive,dir){return dir,nil}
  if err:=ctx.Err();err!=nil{return "",err}
  stage,err:=os.MkdirTemp(root,".control-");if err!=nil{return "",err};defer os.RemoveAll(stage)
@@ -118,10 +118,10 @@ func publishStrataDir(dir,stage string)error{
  return os.RemoveAll(backup)
 }
 
-func installStrataEngine(ctx context.Context,root,control string,pin strataPackage,shaped bool)(string,error){
+func installStrataEngine(ctx context.Context,root,control string,pin strataPackage,shaped bool,download strataDownload)(string,error){
  dir:=filepath.Join(root,"components-"+pin.sha256)
  if verifiedStrataEngine(ctx,dir,pin,shaped){return dir,nil}
- archive,err:=pin.archive(ctx,root);if err!=nil{return "",err}
+ archive,err:=pin.archive(ctx,root,download);if err!=nil{return "",err}
  stage,err:=os.MkdirTemp(root,".components-");if err!=nil{return "",err};defer os.RemoveAll(stage)
  installer,err:=os.MkdirTemp(root,".engine-install-");if err!=nil{return "",err};defer os.RemoveAll(installer)
  if err:=runStrataCommand(ctx,control,[]string{"components","install-file",archive,"--output","json"},strataEnv(root,installer,stage),io.Discard);err!=nil{return "",fmt.Errorf("install signed Strata engine %s: %w",pin.version,err)}

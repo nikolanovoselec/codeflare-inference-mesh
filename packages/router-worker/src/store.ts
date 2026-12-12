@@ -443,11 +443,20 @@ export class D1Store implements Store {
     return result?.meta.changes === 1
   }
 
+  private configWrite(key: string, value: unknown, now: number): D1PreparedStatement {
+    return this.db.prepare('INSERT OR REPLACE INTO router_config (key, value_json, updated_at) VALUES (?, ?, ?)')
+      .bind(key, JSON.stringify(value), now)
+  }
+
   async putConfig(key: string, value: unknown): Promise<void> {
-    await this.db.prepare('INSERT OR REPLACE INTO router_config (key, value_json, updated_at) VALUES (?, ?, ?)')
-      .bind(key, JSON.stringify(value), this.now())
-      .run()
+    await this.configWrite(key, value, this.now()).run()
     if (GATE_CONFIG_KEYS.has(key)) gateConfigCache.get(this.db)?.delete(key)
+  }
+
+  async putConfigsWithAudit(entries: readonly (readonly [string, unknown])[], audit: AuditEvent): Promise<void> {
+    const now = this.now()
+    await this.db.batch([...entries.map(([key, value]) => this.configWrite(key, value, now)), this.auditWrite(audit)])
+    for (const [key] of entries) if (GATE_CONFIG_KEYS.has(key)) gateConfigCache.get(this.db)?.delete(key)
   }
 
   async getConfig<T>(key: string): Promise<T | undefined> {
@@ -466,10 +475,13 @@ export class D1Store implements Store {
     return value
   }
 
-  async appendAudit(event: AuditEvent): Promise<void> {
-    await this.db.prepare('INSERT INTO audit_events (id, event_json, type, at, actor, target) VALUES (?, ?, ?, ?, ?, ?)')
+  private auditWrite(event: AuditEvent): D1PreparedStatement {
+    return this.db.prepare('INSERT INTO audit_events (id, event_json, type, at, actor, target) VALUES (?, ?, ?, ?, ?, ?)')
       .bind(event.id, JSON.stringify(event), event.type, event.at, event.actor, event.target ?? null)
-      .run()
+  }
+
+  async appendAudit(event: AuditEvent): Promise<void> {
+    await this.auditWrite(event).run()
   }
 
   async listAudit(limit: number): Promise<readonly AuditEvent[]> {

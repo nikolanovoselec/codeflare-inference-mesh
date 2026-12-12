@@ -157,6 +157,38 @@ describe('settings, API keys and version control contracts', () => {
     expect(JSON.parse(String(saved?.init?.body))).not.toHaveProperty('strata')
   })
 
+  it('REQ-ADM-033 shows off-page desired legacy versions and applies Strata without submitting them', async () => {
+    const harness = await dashboardHarness({ respond: (path, init) => {
+      if (path !== '/admin/runtime-versions') return undefined
+      if (init?.method === 'POST') return Response.json({ ok: true })
+      return Response.json({
+        meshllm: { tags: ['v0.73.0'], desired: 'v0.70.0', stale: false },
+        llamacpp: { tags: ['b9912'], desired: 'b9800', stale: false },
+        vllm: { tags: ['v0.27.1'], desired: 'v0.26.0', stale: false },
+        strata: { tags: ['v0.2.29', 'v0.2.28'], desired: 'v0.2.29', stale: false }
+      })
+    } })
+    const legacy = [
+      [ADMIN_UI_RUNTIME_VERSION.meshllmSelectId, 'v0.70.0'],
+      [ADMIN_UI_RUNTIME_VERSION.llamacppSelectId, 'b9800'],
+      [ADMIN_UI_RUNTIME_VERSION.vllmSelectId, 'v0.26.0']
+    ] as const
+    const selectedLabel = (id: string) => {
+      const select = harness.byId(id)
+      return select.children.find((option) => option.tagName === 'option' && option.value === select.value)?.textContent
+    }
+    for (const [id, desired] of legacy) expect.soft(selectedLabel(id) ?? '').toContain(desired)
+
+    harness.byId(ADMIN_UI_RUNTIME_VERSION.strataSelectId).value = 'v0.2.28'
+    await harness.clickAction('runtime-versions-set', { out: 'runtime-version-output' })
+    await harness.flush(3)
+
+    const saved = harness.fetchCalls.find((entry) => entry.path === '/admin/runtime-versions' && entry.init?.method === 'POST')
+    expect(saved).toBeDefined()
+    expect.soft(JSON.parse(String(saved?.init?.body))).toEqual({ strata: 'v0.2.28' })
+    expect(harness.byId('runtime-version-output').textContent).toBe('Runtime versions saved.')
+  })
+
   it('REQ-NODE-014 renders the MeshLLM binary source selector and switches source on change', async () => {
     const harness = await dashboardHarness({ respond: (path, init) => {
       const method = (init && init.method) || 'GET'

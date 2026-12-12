@@ -74,9 +74,15 @@ func ensureStrataArchive(ctx context.Context,dest string,size int64,digest strin
  return stageStrataArchive(ctx,dest,body,size,digest)
 }
 
-func fetchStrata(ctx context.Context, rawURL string) (io.ReadCloser,error) {
+type strataDownload func(context.Context, string) (io.ReadCloser, error)
+
+func fetchStrata(ctx context.Context, rawURL string) (io.ReadCloser, error) {
+ return fetchStrataWithTransport(ctx, rawURL, nil)
+}
+
+func fetchStrataWithTransport(ctx context.Context, rawURL string, transport http.RoundTripper) (io.ReadCloser,error) {
  req,err:=http.NewRequestWithContext(ctx,http.MethodGet,rawURL,nil);if err!=nil{return nil,err}
- client:=&http.Client{CheckRedirect:func(r *http.Request, via []*http.Request)error{
+ client:=&http.Client{Transport:transport, CheckRedirect:func(r *http.Request, via []*http.Request)error{
   if len(via)>=10 || r.URL.Scheme!="https" {return fmt.Errorf("Strata download redirect refused")}
   if strings.HasPrefix(rawURL, strataReleases) && !oneOf(r.URL.Host, "release-assets.githubusercontent.com", "objects.githubusercontent.com") {
    return fmt.Errorf("Strata publisher redirect refused")
@@ -88,9 +94,9 @@ func fetchStrata(ctx context.Context, rawURL string) (io.ReadCloser,error) {
  return resp.Body,nil
 }
 
-func (p strataPackage) archive(ctx context.Context,root string)(string,error){
+func (p strataPackage) archive(ctx context.Context,root string,download strataDownload)(string,error){
  local:=filepath.Join(root,"downloads",p.sha256,p.name)
- err:=ensureStrataArchive(ctx,local,p.size,p.sha256,func(ctx context.Context)(io.ReadCloser,error){return fetchStrata(ctx,strataReleases+p.release+"/"+p.name)})
+ err:=ensureStrataArchive(ctx,local,p.size,p.sha256,func(ctx context.Context)(io.ReadCloser,error){return download(ctx,strataReleases+p.release+"/"+p.name)})
  if err!=nil{return "",fmt.Errorf("Strata package %s: %w",p.name,err)};return local,nil
 }
 

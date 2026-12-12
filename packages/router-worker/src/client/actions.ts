@@ -405,8 +405,10 @@ export const CLIENT_ACTIONS = `\
       const llamacpp = byId(config.runtimeVersion.llamacppSelectId);
       const vllm = byId(config.runtimeVersion.vllmSelectId);
       const strata = byId(config.runtimeVersion.strataSelectId);
-      // An absent or empty optional selector means leave that version as-is.
-      const versionsBody = { meshllm: meshllm ? meshllm.value : '', llamacpp: llamacpp ? llamacpp.value : '' };
+      // Keep versions with unavailable or unloaded options unchanged.
+      const versionsBody = {};
+      if (meshllm && meshllm.value) versionsBody.meshllm = meshllm.value;
+      if (llamacpp && llamacpp.value) versionsBody.llamacpp = llamacpp.value;
       if (vllm && vllm.value) versionsBody.vllm = vllm.value;
       if (strata && strata.value) versionsBody.strata = strata.value;
       await request('/admin/runtime-versions', { method: 'POST', headers: headers(true), body: JSON.stringify(versionsBody) });

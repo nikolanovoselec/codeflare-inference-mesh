@@ -37,7 +37,7 @@ func EffectiveStrataRelease(tag string) string {
 	return tag
 }
 
-func selectStrataRelease(ctx context.Context, tag, family string) (control, engine strataPackage, err error) {
+func selectStrataRelease(ctx context.Context, tag, family string, download strataDownload) (control, engine strataPackage, err error) {
 	if tag == strataBaselineRelease {
 		if family == "qwen" {
 			return strataControl, strataGenericEngine, nil
@@ -50,19 +50,19 @@ func selectStrataRelease(ctx context.Context, tag, family string) (control, engi
 	ctx, cancel := context.WithTimeout(ctx, strataMetadataTimeout)
 	defer cancel()
 	base := strataReleases + tag + "/"
-	feed, err := readStrataMetadata(ctx, base+strataFeedName, 256<<10)
+	feed, err := readStrataMetadata(ctx, base+strataFeedName, 256<<10, download)
 	if err != nil {
 		return control, engine, fmt.Errorf("fetch Strata release %s feed: %w", tag, err)
 	}
-	signature, err := readStrataMetadata(ctx, base+strataFeedName+".sig", 1024)
+	signature, err := readStrataMetadata(ctx, base+strataFeedName+".sig", 1024, download)
 	if err != nil {
 		return control, engine, fmt.Errorf("fetch Strata release %s signature: %w", tag, err)
 	}
 	return resolveStrataReleaseFeed(feed, signature, tag, runtime.GOOS, runtime.GOARCH, family)
 }
 
-func readStrataMetadata(ctx context.Context, url string, limit int64) ([]byte, error) {
-	body, err := fetchStrata(ctx, url)
+func readStrataMetadata(ctx context.Context, url string, limit int64, download strataDownload) ([]byte, error) {
+	body, err := download(ctx, url)
 	if err != nil {
 		return nil, err
 	}

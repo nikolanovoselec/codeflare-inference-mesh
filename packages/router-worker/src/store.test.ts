@@ -5,7 +5,8 @@ import { createTokenRecord, hashToken } from './auth'
 import { decryptJson, encryptJson, importMeshStateKey, type EncryptedEnvelope } from './mesh-crypto'
 import { electSeedIfAbsent, removeNodeMeshTokens, type MeshStateRecord } from './mesh-state'
 import { buildCustomProfile, buildDuplicateProfile, DEFAULT_MODEL_PROFILES, nodeMeshId, profileMeshId } from './profiles'
-import { bearer, heartbeatBody, MESH_STATE_KEY_B64, mintKey, routerFixture } from './router-test-support'
+import { bearer, githubReleasesFetcher, heartbeatBody, MESH_STATE_KEY_B64, mintKey, routerFixture } from './router-test-support'
+import { desiredRuntimeVersions, handleRuntimeVersionsSelect } from './runtime-versions'
 import { StoreScheduler } from './scheduler'
 import { D1Store, singleActiveActivation } from './store'
 import { MemoryStore, nodeFixture } from './test-helpers'
@@ -198,6 +199,34 @@ describe('D1 store behavioral contracts', () => {
     expect(await reader.listAudit(1)).toEqual([audit])
     expect(selection.node?.id).toBe('node-a')
     expect(selection.profile?.upstreamModel).toBe(profile.upstreamModel)
+  })
+
+  it('REQ-ADM-033 REQ-OBS-006 rolls back all desired runtime versions when their D1 selection audit cannot be inserted', async () => {
+    const db = new FakeD1Database()
+    const store = new D1Store(db as unknown as D1Database)
+    const before = { meshllm: 'v0.72.2', llamacpp: 'b9912', vllm: 'v0.27.1', strata: 'v0.2.28' }
+    for (const [kind, version] of Object.entries(before)) await store.putConfig(`desired_${kind}_version`, version)
+    expect(await desiredRuntimeVersions(store)).toEqual(before)
+
+    const updates = { meshllm: 'v0.73.0', llamacpp: 'b9900', vllm: 'v0.27.0', strata: 'v0.2.29' }
+    const fetcher = githubReleasesFetcher([updates.meshllm, updates.llamacpp, updates.vllm])
+    const select = () => handleRuntimeVersionsSelect(new Request('https://router.test/admin/runtime-versions', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(updates)
+    }), store, fetcher, 'admin:test')
+    const selectionAudits = async () => (await store.listAudit(20)).filter(({ type }) => type === 'runtime_versions_selected')
+    db.sql.exec(`CREATE TRIGGER reject_runtime_selection BEFORE INSERT ON audit_events WHEN NEW.type = 'runtime_versions_selected'
+      BEGIN SELECT RAISE(ABORT, 'injected runtime selection audit failure'); END`)
+
+    await expect(select()).rejects.toThrow('injected runtime selection audit failure')
+    expect.soft(await desiredRuntimeVersions(store)).toEqual(before)
+    expect(await selectionAudits()).toEqual([])
+
+    db.sql.exec('DROP TRIGGER reject_runtime_selection')
+    const retry = await select()
+    expect(retry.status).toBe(200)
+    expect(await retry.json()).toMatchObject({ ok: true, desired: updates })
+    expect(await desiredRuntimeVersions(store)).toEqual(updates)
+    expect(await selectionAudits()).toEqual([expect.objectContaining({ actor: 'admin:test', detail: updates })])
   })
 
   describe('D1 node directive ownership', () => {

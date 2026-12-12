@@ -171,10 +171,11 @@ export async function handleRuntimeVersionsSelect(request: Request, store: Store
     const tags = await currentTags(kind, store, fetcher, now, overrides)
     if (!tags.includes(version)) return json({ error: `unknown_${kind}_version`, version }, 400)
   }
-  for (const [kind, version] of selections) await store.putConfig(SOURCES[kind].desiredKey, version)
   const updates = Object.fromEntries(selections)
+  await store.putConfigsWithAudit(selections.map(([kind, version]) => [SOURCES[kind].desiredKey, version]), {
+    id: crypto.randomUUID(), type: 'runtime_versions_selected', at: now, actor, detail: updates
+  })
   const desired = await desiredRuntimeVersions(store)
-  await store.appendAudit({ id: crypto.randomUUID(), type: 'runtime_versions_selected', at: now, actor, detail: updates })
   return json({ ok: true, desired }, 200)
 }
 
@@ -219,7 +220,9 @@ async function currentTags(kind: SelectableRuntime, store: Store, fetcher: typeo
   const repository = repositoryFor(kind, overrides)
   const cachedRaw = await store.getConfig<RuntimeVersionsCache>(source.cacheKey)
   const cached = cacheMatchesRepository(cachedRaw, repository, source.repository) ? cachedRaw : undefined
-  const current = isCacheFresh(cached, now) ? cached : (await refreshCache(kind, store, fetcher, now, repository)) ?? cached
+  const fresh = isCacheFresh(cached, now) ? cached : await refreshCache(kind, store, fetcher, now, repository)
+  // Expired Strata data can populate the picker but cannot authorize a rollout.
+  const current = fresh ?? (kind === 'strata' ? undefined : cached)
   return current?.tags ?? [source.defaultVersion]
 }
 

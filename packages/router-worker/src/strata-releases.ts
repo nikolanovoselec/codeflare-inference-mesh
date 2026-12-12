@@ -50,14 +50,15 @@ export async function fetchStrataReleaseTags(fetcher: typeof fetch): Promise<rea
 }
 
 async function compatibleRelease(tag: string, fetcher: typeof fetch, signal: AbortSignal): Promise<boolean> {
+  // Never use links supplied by release metadata. A temporary transport error
+  // invalidates this refresh; a missing or invalid signed asset excludes its tag.
+  const base = `${RELEASE_DOWNLOAD}${tag}/`
+  const [feedBytes, signatureBytes] = await Promise.all([
+    fetcher(base + FEED_NAME, { signal }).then((response) => readReleaseAsset(response, MAX_FEED_BYTES)),
+    fetcher(base + SIGNATURE_NAME, { signal }).then((response) => readReleaseAsset(response, MAX_SIGNATURE_BYTES))
+  ])
+  if (!feedBytes || !signatureBytes) return false
   try {
-    // Never use links supplied by the release response. GitHub may redirect its
-    // own versioned downloads to the asset CDN; feed bytes still require a signature.
-    const base = `${RELEASE_DOWNLOAD}${tag}/`
-    const [feedBytes, signatureBytes] = await Promise.all([
-      fetcher(base + FEED_NAME, { signal }).then((response) => readBounded(response, MAX_FEED_BYTES)),
-      fetcher(base + SIGNATURE_NAME, { signal }).then((response) => readBounded(response, MAX_SIGNATURE_BYTES))
-    ])
     const signature = object(parseJson(signatureBytes))
     if (signature?.alg !== 'ed25519' || signature.key_id !== KEY_ID || typeof signature.value !== 'string') return false
     const detached = fromBase64(signature.value)
@@ -120,18 +121,37 @@ function fromBase64(value: string): Uint8Array<ArrayBuffer> {
   return Uint8Array.from(atob(value), (char) => char.charCodeAt(0))
 }
 
+class InvalidStrataAsset extends Error {}
+
+async function readReleaseAsset(response: Response, limit: number): Promise<Uint8Array<ArrayBuffer> | undefined> {
+  if (response.status === 404 || response.status === 410) {
+    await response.body?.cancel().catch(() => undefined)
+    return undefined
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined)
+    throw new Error('Strata release asset unavailable')
+  }
+  try {
+    return await readBounded(response, limit)
+  } catch (error) {
+    if (error instanceof InvalidStrataAsset) return undefined
+    throw error
+  }
+}
+
 async function readBounded(response: Response, limit: number): Promise<Uint8Array<ArrayBuffer>> {
-  if (!response.body) throw new Error('Missing Strata response body')
+  if (!response.body) throw new InvalidStrataAsset('Missing Strata response body')
   const reader = response.body.getReader()
   try {
-    if (!response.ok || Number(response.headers.get('content-length')) > limit) throw new Error('Invalid Strata response')
+    if (!response.ok || Number(response.headers.get('content-length')) > limit) throw new InvalidStrataAsset('Invalid Strata response')
     const chunks: Uint8Array[] = []
     let size = 0
     for (;;) {
       const { value, done } = await reader.read()
       if (done) break
       size += value.byteLength
-      if (size > limit) throw new Error('Strata response exceeds byte limit')
+      if (size > limit) throw new InvalidStrataAsset('Strata response exceeds byte limit')
       chunks.push(value)
     }
     const bytes = new Uint8Array(size)

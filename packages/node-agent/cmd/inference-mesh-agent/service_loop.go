@@ -168,18 +168,10 @@ func (c *currentRuntimeController) Start(ctx context.Context) error {
 }
 
 func (c *currentRuntimeController) Stop(ctx context.Context) error {
-	s := c.loop
-	s.stateMu.RLock()
-	m := s.currentManager()
-	if direct, ok := m.(*agent.StrataManager); ok && !direct.MatchesRelease(s.cfg.RuntimeVersions.Strata) {
-		s.stateMu.RUnlock()
-		return nil
+	if m := c.loop.currentManager(); m != nil {
+		return m.Stop(ctx)
 	}
-	s.stateMu.RUnlock()
-	if m == nil {
-		return nil
-	}
-	return m.Stop(ctx)
+	return nil
 }
 
 func (c *currentRuntimeController) Restart(ctx context.Context) error {

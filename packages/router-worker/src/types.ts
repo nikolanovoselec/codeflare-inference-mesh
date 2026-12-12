@@ -497,6 +497,7 @@ export interface Store {
   /** Compare the snapshot and any reporter's eligibility, committing prune audits only with the winning write. */
   putMeshStateIfCurrent(profileId: string, value: EncryptedEnvelope, expected: EncryptedEnvelope | undefined, reporter?: MeshStateReporter, pruneAudit?: readonly AuditEvent[]): Promise<boolean>
   putConfig(key: string, value: unknown): Promise<void>
+  putConfigsWithAudit(entries: readonly (readonly [string, unknown])[], audit: AuditEvent): Promise<void>
   getConfig<T>(key: string): Promise<T | undefined>
   appendAudit(event: AuditEvent): Promise<void>
   listAudit(limit: number): Promise<readonly AuditEvent[]>

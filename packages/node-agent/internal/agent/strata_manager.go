@@ -68,7 +68,7 @@ func newStrataManager(profile ModelProfile, prepared, control, root string, laun
 		prepared: strataProvision{prepared: prepared, control: control, root: root}, launch: launch, state: "stopped",
 		client: &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	m.provision = func(ctx context.Context, dataDir string, p ModelProfile) (strataProvision, error) {
-		return provisionStrata(ctx, dataDir, p, m.release)
+		return provisionStrata(ctx, dataDir, p, m.release, fetchStrata)
 	}
 	return m
 }

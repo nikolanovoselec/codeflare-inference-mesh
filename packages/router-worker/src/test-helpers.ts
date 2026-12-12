@@ -238,6 +238,11 @@ export class MemoryStore implements Store {
     this.config.set(key, value)
   }
 
+  async putConfigsWithAudit(entries: readonly (readonly [string, unknown])[], audit: AuditEvent): Promise<void> {
+    for (const [key, value] of entries) this.config.set(key, value)
+    this.audit.push(audit)
+  }
+
   async getConfig<T>(key: string): Promise<T | undefined> {
     return this.config.get(key) as T | undefined
   }

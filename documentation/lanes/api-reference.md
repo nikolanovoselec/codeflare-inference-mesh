@@ -110,13 +110,13 @@ POST /node/claim
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `201` | Setup token is consumed and node credentials are created. | Node credentials, desired profile state, optional `meshBootstrap`, and optional `desiredAgentVersion`. |
+| `201` | Setup token is consumed and node credentials are created. | Node credentials, desired profile state, optional `meshBootstrap`, optional `desiredAgentVersion`, and `desiredRuntimeVersions`. |
 | `400` | Claim body is missing required node fields or has invalid capacity. | `{ "error": "invalid_claim", "fields": string[] }` |
 | `401` | Setup token is expired, claimed, missing, or invalid. | Error object. |
 
 **Implements:** [REQ-ADM-003](../../sdd/spec/setup-admin.md), [REQ-NODE-002](../../sdd/spec/node-agent.md), [REQ-NODE-007](../../sdd/spec/node-agent.md), [REQ-RUN-008](../../sdd/spec/runtime-profiles.md)
 
-**Notes:** `desiredAgentVersion` follows the heartbeat contract. A claim may return a non-secret `meshBootstrap` directive (`create` or `wait`), but never peer invite credentials. Join material requires a subsequent node-token-authenticated heartbeat. ([REQ-SEC-006](../../sdd/spec/security.md))
+**Notes:** `desiredAgentVersion` and `desiredRuntimeVersions` follow the [heartbeat contract](#post-nodeheartbeat). ([REQ-NODE-013](../../sdd/spec/node-agent.md#req-node-013-runtime-binary-bootstrap)) A claim may return a non-secret `meshBootstrap` directive (`create` or `wait`), but never peer invite credentials. Join material requires a subsequent node-token-authenticated heartbeat. ([REQ-SEC-006](../../sdd/spec/security.md))
 
 ### POST /node/heartbeat
 
@@ -1069,7 +1069,7 @@ GET /api/v1/agent-versions
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | Available versions, including the deployed installer’s published tag if GitHub’s list is stale or unavailable. | `{ "tags": string[], "stale": boolean, "desired"?: string }`. |
+| `200` | Available versions, including the deployed installer’s published tag if GitHub’s list is stale or unavailable. | [Shared agent version list](api-reference-admin.md#get-adminagent-versions), including optional `fetchedAt` and `error`. |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
 
 **Implements:** [REQ-API-010](../../sdd/spec/control-plane-api.md#req-api-010-programmatic-version-and-gateway-management)
@@ -1086,14 +1086,14 @@ PUT /api/v1/agent-version
 
 **Origin check:** n/a (automation-key bearer path; Access-backed mutation guard does not apply).
 
-**Request body:** `{ "version": string }` — must be one of the available versions; the router refreshes the release list once when the requested tag is missing from the warm cache.
+**Request body:** `{ "version": string }` — accepts the deployed installer’s published tag or a tag in the release list. For other tags missing from the warm cache, the router refreshes once before rejecting.
 
 **Response**
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | The desired fleet version was set after release-list validation, including a cache refresh when needed. | `{ "ok": true, "desired": string }`. |
-| `400` | The version was missing or absent from the available list after refresh. | `invalid_version` / `unknown_version` error body. |
+| `200` | The validated fleet version was stored and audited. | `{ "ok": true, "desired": string }`. |
+| `400` | The version was missing or was neither the deployed installer tag nor present after refresh. | `invalid_version` / `unknown_version` error body. |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
 
 **Implements:** [REQ-API-010](../../sdd/spec/control-plane-api.md#req-api-010-programmatic-version-and-gateway-management)
@@ -1142,7 +1142,7 @@ GET /api/v1/runtime-versions
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | Available runtime versions. | `{ "meshllm": { "tags": string[], "fetchedAt"?: number, "stale": boolean, "desired": string, "error"?: string }, "llamacpp": { "tags": string[], "fetchedAt"?: number, "stale": boolean, "desired": string, "error"?: string }, "vllm": { "tags": string[], "fetchedAt"?: number, "stale": boolean, "desired": string, "error"?: string }, "strata": { "tags": string[], "fetchedAt"?: number, "stale": boolean, "desired": string, "error"?: string } }`. |
+| `200` | Available versions and desired selections. Failed refreshes can return a stale list. | [Runtime version list](api-reference-admin.md#runtime-version-list). |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
 
 **Implements:** [REQ-API-010](../../sdd/spec/control-plane-api.md#req-api-010-programmatic-version-and-gateway-management)
@@ -1159,15 +1159,15 @@ PUT /api/v1/runtime-versions
 
 **Origin check:** n/a (automation-key bearer path; Access-backed mutation guard does not apply).
 
-**Request body:** `{ "meshllm"?: string, "llamacpp"?: string, "vllm"?: string, "strata"?: string }` — each provided value must be in the corresponding release-tag list; or `{ "meshllmSource": "official" | "fork" }` to switch the mesh-llm binary source (posted on its own).
+**Request body:** `{ "meshllm"?: string, "llamacpp"?: string, "vllm"?: string, "strata"?: string }`; or `{ "meshllmSource": "official" | "fork" }` to switch the mesh-llm binary source (posted on its own). The built-in Strata baseline `v0.2.29` is accepted directly. Alternatives require a fresh verified list.
 
 **Response**
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | Desired runtime versions were stored and audited. | `{ "ok": true, "desired": { "meshllm": string, "llamacpp": string, "vllm": string, "strata": string } }`. |
+| `200` | All versions are validated before the desired values and `runtime_versions_selected` audit event commit together. | `{ "ok": true, "desired": { "meshllm": string, "llamacpp": string, "vllm": string, "strata": string } }`. |
 | `200` | A `meshllmSource` change was stored and audited as `runtime_source_selected`. | `{ "ok": true, "source": "official" \| "fork" }`. |
-| `400` | No version was provided, a version string was invalid, a tag is absent from the release-tag list, the source is unknown, or a `fork` source was requested with no fork configured. | `invalid_runtime_versions`, `invalid_meshllm_version`, `invalid_llamacpp_version`, `invalid_vllm_version`, `invalid_strata_version`, `unknown_meshllm_version`, `unknown_llamacpp_version`, `unknown_vllm_version`, `unknown_strata_version`, `invalid_meshllm_source`, or `meshllm_fork_unavailable` error body. |
+| `400` | One or more selections are invalid or unavailable. | [Runtime selection errors](api-reference-admin.md#runtime-selection-errors). |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
 
 **Implements:** [REQ-API-010](../../sdd/spec/control-plane-api.md#req-api-010-programmatic-version-and-gateway-management), [REQ-NODE-014](../../sdd/spec/node-agent.md#req-node-014-configurable-runtime-release-source)

@@ -148,6 +148,46 @@ func TestREQNODE013StrataVersionOnlyHeartbeatDrainsAndRollsSelectedRuntime(t *te
 	}
 }
 
+func TestREQRUN027DashboardStopStopsInvalidatedStrataDuringPendingRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		loop, outgoing, handler := strataDashboardFixture(t)
+		finish := sync.OnceFunc(loop.activeRequests.Begin())
+		defer finish()
+
+		restart := make(chan *httptest.ResponseRecorder, 1)
+		go func() { restart <- strataDashboardRestart(ctx, handler) }()
+		synctest.Wait()
+		select {
+		case out := <-restart:
+			t.Fatalf("precondition: dashboard Restart returned HTTP %d before the active request drained", out.Code)
+		default:
+		}
+
+		loop.handleResponse(ctx, strataReleaseHeartbeat(t, strataPreviousFixture))
+		if got := strataVersionSelection(t, loop.currentConfig()); got != strataPreviousFixture {
+			t.Fatalf("precondition: heartbeat selected Strata release %q, want %q", got, strataPreviousFixture)
+		}
+		if got := outgoing.State(); got != "stopping" {
+			t.Fatalf("precondition: outgoing Strata state = %q, want stopping", got)
+		}
+
+		// Explicit Stop must act on the outgoing manager while Restart is still draining.
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:17777/api/runtime/stop", nil)
+		req.Header.Set("x-inference-mesh-dashboard-token", "test-dashboard-token")
+		out := httptest.NewRecorder()
+		handler.ServeHTTP(out, req)
+		if got := outgoing.State(); out.Code != http.StatusOK || got != "stopped" {
+			t.Fatalf("dashboard Stop returned HTTP %d with outgoing Strata state %q before drain, want HTTP 200 and stopped", out.Code, got)
+		}
+
+		finish()
+		if out := <-restart; out.Code != http.StatusOK || outgoing.State() != "stopped" {
+			t.Errorf("superseded dashboard Restart returned HTTP %d with outgoing Strata state %q, want HTTP 200 and stopped", out.Code, outgoing.State())
+		}
+	})
+}
+
 func TestREQNODE013StrataHeartbeatPersistsSelectionWithoutRollingOtherRuntimes(t *testing.T) {
 	for _, kind := range []string{"meshllm", "llamacpp", "vllm"} {
 		t.Run(kind, func(t *testing.T) {

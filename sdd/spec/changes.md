@@ -2,6 +2,8 @@
 
 ## 2026-12-12
 
+- Select signed Strata bundles under Runtime binaries. Load available versions rechecks the node-agent releases without changing the fleet selection. ([REQ-ADM-033](setup-admin.md#req-adm-033-runtime-binary-version-and-install-visibility), [REQ-ADM-008](setup-admin.md#req-adm-008-agent-version-management))
+
 - Strata joins the standard node agent as a direct runtime. Manage a supported catalog or custom GGUF model from the existing console and API; the agent verifies native packages and prepares the selected model automatically. Existing Gateway routing stays unchanged. ([REQ-RUN-026](runtime-profiles.md#req-run-026-direct-strata-profiles), [REQ-RUN-027](runtime-profiles.md#req-run-027-managed-native-strata-lifecycle), [REQ-NODE-018](node-agent.md#req-node-018-strata-native-provisioning))
 - A newer Force Reload replaces the outstanding request. Delivery pauses for deactivated nodes and resumes on reactivation. Acknowledgement means the agent accepted the restart, not that the model is ready. ([REQ-ADM-032](setup-admin.md#req-adm-032-node-force-reload), [REQ-NODE-012](node-agent.md#req-node-012-on-demand-runtime-reload))
 

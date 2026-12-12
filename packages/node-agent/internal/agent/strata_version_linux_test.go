@@ -1,9 +1,8 @@
-package main
+package agent
 
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"io"
 	"net/http"
 	"os"
@@ -13,8 +12,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/nikolanovoselec/codeflare-inference-mesh/packages/node-agent/internal/agent"
 )
 
 func TestREQNODE018StrataProvisioningChoosesOnlyVerifiedReleaseArchives(t *testing.T) {
@@ -29,18 +26,12 @@ func TestREQNODE018StrataProvisioningChoosesOnlyVerifiedReleaseArchives(t *testi
 	const engine028 = "strata-q4-lite-0.1.76-linux-x86_64-cuda-cuda13.tar.gz"
 	const engine029 = "strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda13.tar.gz"
 	bin := t.TempDir()
-	writeLegacyLaunchFixture(t, filepath.Join(bin, "nvidia-smi"), "#!/bin/sh\nprintf '580.65.06, 8.6\\n'\n")
+	if err := os.WriteFile(filepath.Join(bin, "nvidia-smi"), []byte("#!/bin/sh\nprintf '580.65.06, 8.6\\n'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("PATH", bin)
 
-	fixtureDir := filepath.Join("..", "..", "..", "router-worker", "src", "test-fixtures", "strata-v0.2.28")
-	feed, err := os.ReadFile(filepath.Join(fixtureDir, feedName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	signature, err := os.ReadFile(filepath.Join(fixtureDir, signatureName))
-	if err != nil {
-		t.Fatal(err)
-	}
+	feed, signature := readStrata028PublisherFeed(t)
 	// Whitespace is legal JSON, but the original signature does not cover it.
 	tampered := append(bytes.Clone(feed), '\n')
 	for _, tc := range []struct {
@@ -100,7 +91,7 @@ func TestREQNODE018StrataProvisioningChoosesOnlyVerifiedReleaseArchives(t *testi
 				}
 			}
 			if tc.control == "" && status != "" {
-				t.Errorf("dashboard reported unverified release %q", status)
+				t.Errorf("manager reported unverified release %q", status)
 			}
 		})
 	}
@@ -109,64 +100,42 @@ func TestREQNODE018StrataProvisioningChoosesOnlyVerifiedReleaseArchives(t *testi
 func observeStrataProvisioningFailure(t *testing.T, tag string, transport http.RoundTripper) string {
 	t.Helper()
 
-	oldTransport := http.DefaultTransport
-	http.DefaultTransport = transport
-	t.Cleanup(func() { http.DefaultTransport = oldTransport })
-
-	profile := strataVersionProfile()
-	profile.SourceMode = "strata-native"
-	profile.Strata = &agent.StrataSettings{ModelRef: profile.UpstreamModel}
-	cfg := agent.Config{DataDir: t.TempDir(), Profiles: []agent.ModelProfile{profile}, ActiveProfileIDs: []string{profile.ID}, RuntimeVersions: strataReleaseHeartbeat(t, tag).DesiredRuntimeVersions}
+	const model = "qwen4-35b-a3b:Balanced"
+	profile := ModelProfile{ID: "strata-profile", Version: 3, UpstreamModel: model, Runtime: "strata", Active: true,
+		SourceMode: "strata-native", Strata: &StrataSettings{ModelRef: model}}
+	manager := NewStrataManagerForRelease(profile, t.TempDir(), tag)
+	manager.provision = func(ctx context.Context, dir string, profile ModelProfile) (strataProvision, error) {
+		return provisionStrata(ctx, dir, profile, manager.release, func(ctx context.Context, url string) (io.ReadCloser, error) {
+			return fetchStrataWithTransport(ctx, url, transport)
+		})
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	manager, _, err := startRuntimeForProfile(ctx, cfg, profile, nil)
-	if manager != nil {
-		t.Cleanup(func() {
-			stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer stopCancel()
-			if stopErr := manager.Stop(stopCtx); stopErr != nil {
-				t.Errorf("stop Strata fixture: %v", stopErr)
-			}
-		})
-		for manager.LastError() == "" {
-			select {
-			case <-ctx.Done():
-				t.Fatal("fixture did not surface a provisioning error")
-			case <-time.After(10 * time.Millisecond):
-			}
-		}
-	} else if err == nil {
-		t.Fatal("fixture produced neither a manager nor a provisioning error")
-	}
-
-	counter := &agent.ActiveCounter{}
-	loop := newLoopForTest(t, cfg, counter, manager, nil, nil)
-	loop.loadState.SetStarting(profile)
-	if manager != nil {
-		if manager.TargetURL() != "" || manager.APIReady() {
-			t.Error("failed provisioning exposed an inference target")
-		}
-		if state := manager.State(); state != "dependency-missing" {
-			t.Errorf("release install failure was not visible as a dependency error: %q", state)
-		}
-	}
-	body, err := json.Marshal(loop.dashboardStatus("test"))
-	if err != nil {
+	if err := manager.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	var status struct {
-		Metrics struct {
-			ReleaseVersion string `json:"strataReleaseVersion"`
-			APIReady       bool   `json:"apiReady"`
-		} `json:"metrics"`
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer stopCancel()
+		if err := manager.Stop(stopCtx); err != nil {
+			t.Errorf("stop Strata fixture: %v", err)
+		}
+	})
+	for manager.LastError() == "" {
+		select {
+		case <-ctx.Done():
+			t.Fatal("fixture did not surface a provisioning error")
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
-	if err := json.Unmarshal(body, &status); err != nil {
-		t.Fatal(err)
+	metrics := manager.Metrics()
+	if manager.TargetURL() != "" || metrics.APIReady {
+		t.Error("failed provisioning exposed an inference target")
 	}
-	if status.Metrics.APIReady {
-		t.Error("dashboard reported readiness after failed provisioning")
+	if metrics.RuntimeState != "dependency-missing" {
+		t.Errorf("release install failure was not visible as a dependency error: %q", metrics.RuntimeState)
 	}
-	return status.Metrics.ReleaseVersion
+	return metrics.StrataReleaseVersion
 }
 
 type strataVersionTransport func(*http.Request) (*http.Response, error)
