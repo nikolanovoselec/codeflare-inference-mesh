@@ -193,14 +193,16 @@ describe('settings, API keys and version control contracts', () => {
   })
 
   it.each([
-    { offset: 0, rollback: 0 }, { offset: -60_000, rollback: 0 },
-    { offset: 60_000, rollback: 0 }, { offset: 0, rollback: 500 }
-  ])('REQ-ADM-033 omits an expired Strata choice across repeated applies (offset $offset ms, rollback $rollback ms)', async ({ offset, rollback }) => {
+    { offset: 0, rollback: 0, sleep: 0 }, { offset: -60_000, rollback: 0, sleep: 0 },
+    { offset: 60_000, rollback: 0, sleep: 0 }, { offset: 0, rollback: 500, sleep: 0 },
+    { offset: 0, rollback: 3_000, sleep: 4_000 }
+  ])('REQ-ADM-033 omits an expired Strata choice across repeated applies (offset $offset ms, rollback $rollback ms, sleep $sleep ms)', async ({ offset, rollback, sleep }) => {
     const baseline = 'v0.2.29'
     const alternate = 'v0.2.28'
     const fetchedAt = Date.UTC(2026, 11, 6)
     const expiresAt = fetchedAt + 10 * 60 * 1000
-    let workerTime = expiresAt - 1_000
+    const requestedAt = expiresAt - 1_000 - sleep
+    let workerTime = requestedAt
     const clock = vi.spyOn(Date, 'now').mockReturnValue(workerTime + offset)
     const monotonic = vi.spyOn(performance, 'now').mockReturnValue(0)
     let savedStrata = baseline
@@ -212,10 +214,16 @@ describe('settings, API keys and version control contracts', () => {
         if (body.strata) savedStrata = body.strata
         return Response.json({ ok: true, desired: { strata: savedStrata } })
       }
-      return Response.json({
+      const response = Response.json({
         llamacpp: { tags: ['b9912', 'b9900'], desired: 'b9912', stale: false },
         strata: { tags: [baseline, alternate], desired: savedStrata, fetchedAt, freshForMs: Math.max(0, expiresAt - workerTime), stale: workerTime >= expiresAt }
       })
+      // Sleep after the Worker generated its response but before the picker renders.
+      if (sleep && workerTime === requestedAt) {
+        workerTime += sleep
+        clock.mockReturnValue(workerTime + offset)
+      }
+      return response
     } })
     const strata = harness.byId(ADMIN_UI_RUNTIME_VERSION.strataSelectId)
     const llama = harness.byId(ADMIN_UI_RUNTIME_VERSION.llamacppSelectId)

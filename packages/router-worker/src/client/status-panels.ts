@@ -300,12 +300,15 @@ export const CLIENT_STATUS_PANELS = `\
   let updateExpiredStrataOptions = () => false;
   function renderRuntimeVersions(view, requestedAt, monotonicStart) {
     const freshForMs = view && view.strata && view.strata.freshForMs;
-    // Measure from dispatch. The monotonic clock resists wall-clock rollback;
-    // wall time also accounts for sleep on platforms where that clock pauses.
+    // Carry forward wall time already observed beyond the monotonic clock
+    // (such as during sleep), even if the wall clock later rolls back.
+    let wallLead = 0;
     const strataExpired = () => {
       const wallElapsed = Date.now() - requestedAt;
+      const monotonicElapsed = performance.now() - monotonicStart;
+      wallLead = Math.max(wallLead, wallElapsed - monotonicElapsed);
       return !Number.isFinite(freshForMs) || wallElapsed < 0
-        || Math.max(wallElapsed, performance.now() - monotonicStart) >= freshForMs;
+        || monotonicElapsed + wallLead >= freshForMs;
     };
     const populate = (kind, selectId) => {
       const select = byId(selectId);
