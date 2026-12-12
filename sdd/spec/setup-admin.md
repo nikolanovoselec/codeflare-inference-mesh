@@ -529,7 +529,7 @@ This domain covers first-run setup, admin access, node setup tokens, Cloudflare 
 
 **Dependencies:** [REQ-ADM-007](#req-adm-007-operator-dashboard), [REQ-ADM-017](#req-adm-017-role-based-console-surface), [REQ-GWY-005](gateway.md#req-gwy-005-gateway-selection-and-provisioning), [REQ-ADM-029](#req-adm-029-playground-inference-endpoints), [REQ-ADM-031](#req-adm-031-operator-playground-target-selection)
 
-**Verification:** Automated test
+**Verification:** Automated: [Playground console tests](../../packages/router-worker/src/admin-ui-playground.test.ts)
 
 **Status:** Implemented
 

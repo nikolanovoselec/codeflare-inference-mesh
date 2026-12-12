@@ -414,11 +414,15 @@ func (m *StrataManager) pollStrataLive(ctx context.Context,target,instance strin
   case "1":image=true
   case "0":if image{return fail("vision reports inconsistent live state")}
   }
+  if p.Strata.Vision=="cpu" && string(metrics.Engine.Images)!="1"{return fail("native CPU vision requires active engine reader evidence")}
  }
  vision:="off"
  if image {
   switch {
-  case metrics.Engine.VisionNote!="":vision="cpu"
+  case nativePackName!="" && metrics.Engine.VisionDevice!="":
+   vision=""
+   if oneOf(metrics.Engine.VisionDevice,"cpu","gpu"){vision=metrics.Engine.VisionDevice}
+  case nativePackName=="" && metrics.Engine.VisionNote!="":vision="cpu"
   case oneOf(metrics.Engine.VisionDevice,"cpu","gpu"):vision=metrics.Engine.VisionDevice
   // CPU mode is forced by the managed launch, but only evidence of a live
   // reader (above) can establish readiness. Never infer GPU from a launch flag.

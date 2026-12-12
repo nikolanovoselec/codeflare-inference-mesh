@@ -339,6 +339,7 @@ type strataLiveFixture struct {
 	model, modelState, drafting string
 	engineModel, instanceState  string
 	instanceID, visionDevice    string
+	visionNote                  string
 	engineImages                json.RawMessage
 	modelContext, statusContext int
 	loaded, vision              bool
@@ -370,7 +371,7 @@ func (f strataLiveFixture) serve(w http.ResponseWriter, r *http.Request) {
 		if len(images) == 0 {
 			images = json.RawMessage("null")
 		}
-		fmt.Fprintf(w, `{"engine":{"model":%q,"drafting":%q,"max_context":%d,"images":%s,"vision_device":%q}}`, name, f.drafting, f.modelContext, images, f.visionDevice)
+		fmt.Fprintf(w, `{"engine":{"model":%q,"drafting":%q,"max_context":%d,"images":%s,"vision_device":%q,"vision_note":%q}}`, name, f.drafting, f.modelContext, images, f.visionDevice, f.visionNote)
 	default:
 		http.NotFound(w, r)
 	}
@@ -525,21 +526,23 @@ func TestREQRUN027StrataNativeCPUImageReadiness(t *testing.T) {
 	const ref, current = "qwen4-35b-a3b:Compact", "10bf71f2392a46cc95e5f87d068a0a2e"
 	const pack = "Compact.strata"
 	for _, tc := range []struct {
-		name, requested, images, device string
-		ready                           bool
+		name, requested, images, device, note string
+		ready, publicVision                   bool
 	}{
 		{name: "native CPU reader active despite Control reporting text only", requested: "cpu", images: "1", ready: true},
 		{name: "CPU reader failed to initialize", requested: "cpu", images: "0"},
 		{name: "no native engine image evidence", requested: "cpu", images: "false"},
 		{name: "engine reports GPU instead of CPU", requested: "cpu", images: "1", device: "gpu"},
+		{name: "public vision summaries without native reader evidence", requested: "cpu", publicVision: true},
+		{name: "vision note cannot mask reported GPU", requested: "cpu", images: "1", device: "gpu", note: "CPU fallback"},
 		{name: "engine still reads images when vision was turned off", requested: "off", images: "1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			live := strataLiveFixture{model: ref, engineModel: pack, drafting: "mtp", engineImages: json.RawMessage(tc.images), visionDevice: tc.device,
+			live := strataLiveFixture{model: ref, engineModel: pack, drafting: "mtp", engineImages: json.RawMessage(tc.images), visionDevice: tc.device, visionNote: tc.note, vision: tc.publicVision,
 				instanceID: current, modelState: "loaded", modelContext: 280576, statusContext: 280576, loaded: true}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/v1/status" {
-					fmt.Fprintf(w, `{"service":"strata","model":%q,"loaded":true,"context":{"max_positions":280576},"concurrency":{"serving":4},"vision":{"enabled":false,"available":false,"error":null}}`, ref)
+					fmt.Fprintf(w, `{"service":"strata","model":%q,"loaded":true,"context":{"max_positions":280576},"concurrency":{"serving":4},"vision":{"enabled":%t,"available":%t,"error":null}}`, ref, tc.publicVision, tc.publicVision)
 					return
 				}
 				live.serve(w, r)
