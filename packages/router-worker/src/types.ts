@@ -274,6 +274,7 @@ export interface NodeMetrics {
   readonly strataReleaseVersion?: string
   readonly strataControlVersion?: string
   readonly strataEngineVersion?: string
+  readonly strataRecovery?: 'unloaded' | 'restarting' | 'recovered' | 'failed'
   readonly strataContextWindow?: number
   readonly strataDrafting?: 'off' | 'mtp' | 'dflash2'
   readonly strataVision?: 'off' | 'cpu' | 'gpu'

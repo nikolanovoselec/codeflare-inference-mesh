@@ -143,8 +143,11 @@ export function resolveStrataSettings(input: {
       if (candidate != null && !auto(candidate)) return { error: `invalid_${key}` }
       continue
     }
+    // New Compact profiles (or explicit resets) use the safe KV format.
+    // Missing KV on an existing profile remains delegated to its prepared config.
+    const compactKv = key === 'kv' && modelRef === 'qwen4-35b-a3b:Compact' && (!existing || patch !== undefined)
     const resolved = candidate == null || (auto(candidate) && !rule.choices?.includes('auto') && rule.kind !== 'expert')
-      ? defaultValue(key, source, bindPort) : candidate
+      ? (compactKv ? 'int8' : defaultValue(key, source, bindPort)) : candidate
     if (resolved === undefined) continue
     if (!validField(resolved, rule)) return { error: `invalid_${key}` }
     next[key] = resolved

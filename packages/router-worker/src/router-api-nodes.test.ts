@@ -54,6 +54,21 @@ describe('control-plane API: node listing and lifecycle', () => {
     expect(await node.json()).toMatchObject({ node: { id: 'node-a', runtimeInstall: expectedInstall, metrics: observed } })
   })
 
+  it('REQ-OBS-014 projects Strata recovery in authenticated status', async () => {
+    const { router, store } = routerFixture()
+    const key = await mintKey(router)
+    await store.upsertNode(nodeFixture({ nodeTokenVerifier: await hashToken('node-secret') }))
+    const heartbeat = async (strataRecovery: string) => router(new Request('https://router.test/node/heartbeat', {
+      method: 'POST', headers: { ...bearer('node-secret'), 'content-type': 'application/json' },
+      body: heartbeatBody({ runtime: 'strata', activeProfileIds: [], metrics: { runtimeKind: 'strata', runtimeState: 'starting', activeRequests: 0, apiReady: false, strataRecovery } })
+    }))
+    expect((await heartbeat('restarting')).status).toBe(200)
+    expect((await heartbeat('assumed-cuda-fault')).status).toBe(400)
+    const status = await router(new Request('https://router.test/api/v1/status?detail=full', { headers: bearer(key.token) }))
+    expect(status.status).toBe(200)
+    expect(await status.json()).toMatchObject({ details: { nodes: [{ id: 'node-a', metrics: { apiReady: false, strataRecovery: 'restarting' } }] } })
+  })
+
   it('REQ-API-002 REQ-ADM-030 deactivates and reactivates a node over the automation API', async () => {
     const { router, store } = routerFixture()
     await store.upsertNode(nodeFixture())

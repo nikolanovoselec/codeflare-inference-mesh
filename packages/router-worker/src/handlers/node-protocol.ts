@@ -251,6 +251,7 @@ function validNodeMetrics(metrics: unknown): boolean {
     if (typeof failedProfileId !== 'string' || failedProfileId.length === 0 ||
       typeof failedVersion !== 'number' || !Number.isSafeInteger(failedVersion) || failedVersion <= 0) return false
   }
+  if (value.strataRecovery !== undefined && (value.runtimeKind !== 'strata' || !['unloaded', 'restarting', 'recovered', 'failed'].some((state) => state === value.strataRecovery))) return false
   const context = value.strataContextWindow
   if (context !== undefined && (typeof context !== 'number' || !Number.isSafeInteger(context) || context <= 0)) return false
   if (value.strataDrafting !== undefined && !['off', 'mtp', 'dflash2'].some((mode) => mode === value.strataDrafting)) return false

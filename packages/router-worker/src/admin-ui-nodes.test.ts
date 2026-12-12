@@ -481,6 +481,17 @@ describe('nodes table and node drawer contracts', () => {
     expect(fieldValue(fields.find((node) => node.dataset.drawerField === 'strataEngineVersion')!)).toBe('0.1.77')
   })
 
+  it('REQ-OBS-014 distinguishes Strata recovery from API readiness', async () => {
+    const nodes = [{
+      id: 'strata-node', status: 'online', runtime: 'strata',
+      metrics: { runtimeKind: 'strata', runtimeState: 'starting', activeRequests: 0, apiReady: false, strataRecovery: 'restarting' }
+    }]
+    const harness = await dashboardHarness({ status: statusFixture({ nodes }) })
+    await harness.clickAction('node-detail', { nodeId: 'strata-node' })
+    const fields = descendants(harness.byId(ADMIN_UI_DRAWER.bodyId))
+    expect(fieldValue(fields.find((node) => node.dataset.drawerField === 'strata-recovery')!)).toBe('Restarting after the engine unloaded')
+  })
+
   it('REQ-ADM-007 revoking and reloading a machine reach that machine\'s endpoints', async () => {
     // Both carry the node id on the button, so a handler bound to the wrong id would
     // still answer but call the wrong machine.

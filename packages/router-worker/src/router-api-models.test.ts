@@ -556,6 +556,17 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
     })
   })
 
+  it('REQ-RUN-026: new native Compact profiles default to int8 and explicit KV choices survive edits', async () => {
+    const { create, config } = await setup()
+    const model = await create({ modelRef: 'qwen4-35b-a3b:Compact' })
+    expect(model).toMatchObject({ strata: { kv: 'int8' } })
+    const override = await config(model.id, { strata: { kv: 'q4_0' } })
+    expect(override.status).toBe(200)
+    const edit = await config(model.id, { strata: { parallel: 4 } })
+    expect(edit.status).toBe(200)
+    expect(await edit.json()).toMatchObject({ model: { strata: { kv: 'q4_0', parallel: 4 } } })
+  })
+
   it('REQ-RUN-026: applies explicit settings on create and resolves the remaining defaults', async () => {
     const { create } = await setup()
     const strata = { vramReserveMib: 0, drafting: 'dflash2', vision: 'cpu' }

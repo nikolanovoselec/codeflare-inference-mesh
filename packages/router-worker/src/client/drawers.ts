@@ -146,6 +146,13 @@ export const CLIENT_DRAWERS = `\
       bodyEl.appendChild(drawerField('llamacpp', 'llama.cpp', metrics.llamacppVersion + backend, metrics.llamacppVersion + backend));
     }
     if (isStrata) {
+      const recoveryLabel = {
+        unloaded: 'Engine unloaded; Control is reachable',
+        restarting: 'Restarting after the engine unloaded',
+        recovered: 'Last recovery: engine returned to service',
+        failed: 'Recovery failed; inspect the runtime error or reload the model'
+      }[metrics.strataRecovery];
+      if (recoveryLabel) bodyEl.appendChild(drawerField('strata-recovery', 'Engine recovery', recoveryLabel));
       for (const [key, label] of [['strataControlVersion', 'Strata Control'], ['strataEngineVersion', 'Strata engine'], ['strataContextWindow', 'Effective context (tokens)'], ['strataDrafting', 'Observed drafting'], ['strataVision', 'Observed vision']]) {
         if (metrics[key] == null) continue;
         const value = String(metrics[key]);

@@ -342,20 +342,28 @@ type strataLiveFixture struct {
 	visionNote                  string
 	engineImages                json.RawMessage
 	modelContext, statusContext int
-	loaded, vision              bool
+	loaded, vision, empty       bool
 }
 
 func (f strataLiveFixture) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	switch r.URL.Path {
 	case "/v1/models":
+		if f.empty {
+			fmt.Fprint(w, `{"object":"list","data":[]}`)
+			return
+		}
 		modalities := `"text"`
 		if f.vision {
 			modalities += `,"image"`
 		}
 		fmt.Fprintf(w, `{"object":"list","data":[{"id":%q,"status":{"value":%q},"max_model_len":%d,"architecture":{"input_modalities":[%s]}}]}`, f.model, f.modelState, f.modelContext, modalities)
 	case "/v1/status":
-		fmt.Fprintf(w, `{"service":"strata","model":%q,"loaded":%t,"context":{"max_positions":%d},"activity":{"in_flight":2},"vision":{"enabled":%t,"available":%t,"error":null}}`, f.model, f.loaded, f.statusContext, f.vision, f.vision)
+		inFlight := 0
+		if f.loaded {
+			inFlight = 2
+		}
+		fmt.Fprintf(w, `{"service":"strata","model":%q,"loaded":%t,"context":{"max_positions":%d},"activity":{"in_flight":%d},"vision":{"enabled":%t,"available":%t,"error":null}}`, f.model, f.loaded, f.statusContext, inFlight, f.vision, f.vision)
 	case "/v1/telemetry":
 		state := f.instanceState
 		if state == "" {
@@ -851,5 +859,69 @@ func TestREQRUN027StrataManagerClearsTargetOnExitAndCanRestart(t *testing.T) {
 		}
 	default:
 		t.Fatal("Stop returned while the runtime process was still alive")
+	}
+}
+
+func TestREQRUN027StrataRecoversUnloadedEngineWithoutInference(t *testing.T) {
+	manager, live, launches, port, model := startStrataLiveFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := manager.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	publishStrataReadyFixture(t, waitForStrataLaunch(t, ctx, launches), port, model)
+	awaitStrata(t, ctx, "first launch not ready", manager.APIReady)
+	healthy := *live.Load()
+	failed := healthy
+	failed.empty, failed.loaded = true, false
+	live.Store(&failed)
+	awaitStrata(t, ctx, "unloaded engine still serving", func() bool {
+		return !manager.APIReady() && manager.TargetURL() == ""
+	})
+	replacement := waitForStrataLaunch(t, ctx, launches)
+	if manager.APIReady() || manager.TargetURL() != "" {
+		t.Fatal("replacement routed before fresh evidence")
+	}
+	live.Store(&healthy)
+	publishStrataReadyFixture(t, replacement, port, model)
+	awaitStrata(t, ctx, "replacement not ready", manager.APIReady)
+	if got := manager.(*StrataManager).Metrics().StrataRecovery; got != "recovered" {
+		t.Errorf("recovery report = %q, want recovered", got)
+	}
+	// A second persistent unload before a stable serving interval exhausts this incident's retry.
+	live.Store(&failed)
+	awaitStrata(t, ctx, "failed recovery does not settle out of rotation", func() bool {
+		return manager.State() == "failed" && !manager.APIReady() && manager.TargetURL() == ""
+	})
+	select {
+	case <-launches:
+		t.Fatal("restarted after exhausting recovery")
+	default:
+	}
+}
+
+func TestREQRUN027StrataCancelsUnloadedRecoveryDuringWithdrawal(t *testing.T) {
+	manager, live, launches, port, model := startStrataLiveFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := manager.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	publishStrataReadyFixture(t, waitForStrataLaunch(t, ctx, launches), port, model)
+	awaitStrata(t, ctx, "first launch not ready", manager.APIReady)
+	failed := *live.Load()
+	failed.empty, failed.loaded = true, false
+	live.Store(&failed)
+	awaitStrata(t, ctx, "engine not withdrawn", func() bool {
+		return !manager.APIReady() && manager.TargetURL() == ""
+	})
+	manager.(*StrataManager).PauseForReconcile("draining")
+	select {
+	case <-launches:
+		t.Fatal("withdrawing assignment unexpectedly launched a replacement")
+	case <-time.After(4 * time.Second):
+	}
+	if err := manager.Stop(ctx); err != nil {
+		t.Fatal(err)
 	}
 }
