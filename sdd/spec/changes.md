@@ -1,5 +1,9 @@
 # Changes
 
+## 2026-12-13
+
+- Managed native Qwen4 setup keeps the standalone Strata engine when Control 0.1.79 would otherwise convert the model for its main engine. This preserves Mesh's native parallel-slot launch path. ([REQ-NODE-018](node-agent.md#req-node-018-strata-native-provisioning))
+
 ## 2026-12-12
 
 - The node agent attempts bounded recovery when a ready Strata engine unloads, with recovery shown separately from readiness in the machine drawer and status API. New Compact profiles and explicit KV resets use `int8` without rewriting existing choices. ([REQ-RUN-028](runtime-profiles.md#req-run-028-bounded-strata-engine-recovery), [REQ-OBS-015](observability.md#req-obs-015-strata-recovery-diagnostics), [REQ-RUN-029](runtime-profiles.md#req-run-029-compact-kv-defaults))
