@@ -200,16 +200,20 @@ describe('long-context speed test', () => {
     expect(admissions).toEqual([{ method: 'PUT', id: expect.any(String) }, { method: 'DELETE', id: admissions[0]?.id }])
   })
 
-  it('REQ-API-009 omits zero-interval generation rates but retains upstream rates', async () => {
+  it('REQ-API-009 reports upstream generation throughput without a router text span', async () => {
     const clock = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000)
     try {
-      for (const evidence of [{}, { generationRate: 42 }] as const) {
-        const { test } = await fixture(262144, true, false, true, evidence)
+      for (const { evidence, rate } of [
+        { evidence: {}, rate: undefined },
+        { evidence: { generationRate: 42 }, rate: 42 },
+        { evidence: { timingFrames: [{ predicted_ms: 200 }] }, rate: 120 }
+      ]) {
+        const { test } = await fixture(262144, true, false, true, { ...evidence, completion: 24 })
         const body = await (await test({ promptChars: 8192, streams: 1 })).json() as { results: unknown[] }
-        expect(body.results[0]).toMatchObject({ complete: true, elapsedMs: 0, firstContentMs: 0, lastContentMs: 0 })
+        expect(body.results[0]).toMatchObject({ complete: true, elapsedMs: 0, firstContentMs: 0, lastContentMs: 0, tokens: { completion: 24, completionEstimated: false } })
         expect(body.results[0]).not.toHaveProperty('timingsMs.generation')
-        if ('generationRate' in evidence) expect(body.results[0]).toHaveProperty('throughput.generationTokensPerSecond', 42)
-        else expect(body.results[0]).not.toHaveProperty('throughput.generationTokensPerSecond')
+        if (rate === undefined) expect(body.results[0]).not.toHaveProperty('throughput.generationTokensPerSecond')
+        else expect(body.results[0]).toHaveProperty('throughput.generationTokensPerSecond', rate)
       }
     } finally {
       clock.mockRestore()
@@ -218,14 +222,15 @@ describe('long-context speed test', () => {
 
   it('REQ-API-009 measures content and reasoning spans without delayed termination', async () => {
     for (const evidence of [{ singleContent: true }, {}, { reasoningOnly: true }]) {
-      const { test } = await fixture(262144, true, false, true, { ...evidence, finalizationDelayMs: 40 })
+      const completion = evidence.reasoningOnly ? 24 : 512
+      const { test } = await fixture(262144, true, false, true, { ...evidence, completion, finalizationDelayMs: 40 })
       const { results: [row] } = await (await test({ promptChars: 8192, streams: 1 })).json() as {
         results: [{ complete: boolean; elapsedMs: number; firstContentMs: number; lastContentMs: number }]
       }
       expect(row.complete).toBe(true)
       expect(row.elapsedMs - row.lastContentMs).toBeGreaterThanOrEqual(20)
       const span = row.lastContentMs - row.firstContentMs
-      expect(row).toMatchObject({ tokens: { completion: 512, completionEstimated: false } })
+      expect(row).toMatchObject({ tokens: { completion, completionEstimated: false } })
       if (evidence.singleContent) {
         expect(span).toBe(0)
         expect(row).not.toHaveProperty('timingsMs.generation')
@@ -233,7 +238,7 @@ describe('long-context speed test', () => {
       } else {
         expect(span).toBeGreaterThan(0)
         expect(row).toHaveProperty('timingsMs.generation', span)
-        expect(row).toHaveProperty('throughput.generationTokensPerSecond', Math.round(512 * 10000 / span) / 10)
+        expect(row).toHaveProperty('throughput.generationTokensPerSecond', Math.round(completion * 10000 / span) / 10)
       }
     }
   })
