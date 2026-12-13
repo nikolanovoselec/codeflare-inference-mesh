@@ -37,3 +37,15 @@ func TestREQOBS018TimingRejectsConflictingPhasesWithoutRoundingBounds(t *testing
 		t.Fatal("an attribution gap must still invalidate the whole timeline")
 	}
 }
+
+func TestREQOBS018TimingRejectsMalformedQueueEvidence(t *testing.T) {
+	start := time.Unix(1_700_000_000, 0)
+	timing := strataBatchTiming{since: start, capacity: 2}
+	var snapshot strataTimingSnapshot
+	if err := json.Unmarshal([]byte(`{"activity":{"last_seq":2,"events":[{"seq":1,"request_id":"aabbccddeeff","event":"queued","at":1700000000.001},{"seq":2,"request_id":"ffeeddccbbaa","event":"queued","at":"bad"}]}}`), &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if timing.observe(snapshot, start.Add(time.Second)) {
+		t.Fatal("an invalid required queue timestamp must invalidate the timeline")
+	}
+}

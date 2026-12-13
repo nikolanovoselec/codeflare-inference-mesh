@@ -1520,7 +1520,7 @@ func TestREQAPI009StrataProxyVerifiesLiveAssignmentAndIdle(t *testing.T) {
 			t.Fatalf("expected only projected phases and observed slot: %s", response.Body.String())
 		}
 		conflict := sample
-		conflict.batchTelemetry = strings.Replace(conflict.batchTelemetry, `"slot":0,"prompt":"not exposed"}`, `"slot":0},{"id":"1234abcd5678","slot":1}`, 1)
+		conflict.batchTelemetry = strings.Replace(conflict.batchTelemetry, `"slot":0,"prompt":"not exposed"}`, `"slot":0},{"id":"1234abcd5678","slot":"bad"},{"id":"1234abcd5678","slot":1}`, 1)
 		live.Store(&conflict)
 		awaitStrata(t, ctx, "conflicting slot should be omitted", func() bool {
 			response = request(http.MethodGet, batch, true)
@@ -1537,7 +1537,7 @@ func TestREQAPI009StrataProxyVerifiesLiveAssignmentAndIdle(t *testing.T) {
 		proxy.ServeHTTP(deadlineRecorder{httptest.NewRecorder()}, makeBatchRequest(ctx, http.MethodPost, "/v1/chat/completions", batch))
 		later := float64(time.Now().UnixNano()) / 1e9
 		mixed := sample
-		mixed.batchTelemetry = fmt.Sprintf(`{"instance":{"id":%q,"state":"ready"},"activity":{"last_seq":16,"events":[{"seq":14,"request_id":"1234abcd5678","event":"first_token","at":%.9f},{"seq":15,"request_id":"fedcba654321","event":"queued","at":%.9f},{"seq":16,"request_id":"fedcba654321","event":"first_token","at":%.9f}]},"work":{"requests":[{"id":"fedcba654321","slot":"bad"}]}}`, initial.instanceID, later, later, later)
+		mixed.batchTelemetry = fmt.Sprintf(`{"instance":{"id":%q,"state":"ready"},"activity":{"last_seq":17,"events":[{"seq":14,"request_id":"1234abcd5678","event":"first_token","at":%.9f},{"seq":15,"request_id":"fedcba654321","event":"queued","at":%.9f},{"seq":16,"request_id":"fedcba654321","event":"reading","at":"bad"},{"seq":17,"request_id":"fedcba654321","event":"first_token","at":%.9f}]},"work":{"requests":[{"id":"1234abcd5678","slot":"bad"},{"id":"fedcba654321","slot":2}]}}`, initial.instanceID, later, later, later)
 		live.Store(&mixed)
 		awaitStrata(t, ctx, "independent phase evidence should survive", func() bool {
 			response = request(http.MethodGet, batch, true)
@@ -1565,8 +1565,9 @@ func TestREQAPI009StrataProxyVerifiesLiveAssignmentAndIdle(t *testing.T) {
 		_, hasReading := rows[0]["readingMs"]
 		_, hasConflict := rows[0]["firstTokenMs"]
 		_, hasSecondToken := rows[1]["firstTokenMs"]
-		_, hasBadSlot := rows[1]["slot"]
-		if !hasReading || hasConflict || !hasSecondToken || hasBadSlot || rows[1]["order"] != 2 {
+		_, hasBadSlot := rows[0]["slot"]
+		_, hasBadReading := rows[1]["readingMs"]
+		if !hasReading || hasConflict || !hasSecondToken || hasBadSlot || hasBadReading || rows[1]["slot"] != 2 || rows[1]["order"] != 2 {
 			t.Fatalf("independent release evidence was lost or misstated: %s", response.Body.String())
 		}
 	})

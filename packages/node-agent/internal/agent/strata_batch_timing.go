@@ -12,17 +12,14 @@ type strataTimingSnapshot struct {
 	Activity struct {
 		LastSeq *uint64 `json:"last_seq"`
 		Events  []struct {
-			Seq   uint64  `json:"seq"`
-			ID    string  `json:"request_id"`
-			Phase string  `json:"event"`
-			At    float64 `json:"at"`
+			Seq   uint64          `json:"seq"`
+			ID    string          `json:"request_id"`
+			Phase string          `json:"event"`
+			At    json.RawMessage `json:"at"`
 		} `json:"events"`
 	} `json:"activity"`
 	Work struct {
-		Requests []struct {
-			ID   string `json:"id"`
-			Slot *int   `json:"slot"`
-		} `json:"requests"`
+		Requests []json.RawMessage `json:"requests"`
 	} `json:"work"`
 }
 
@@ -90,20 +87,23 @@ func (t *strataBatchTiming) observe(s strataTimingSnapshot, now time.Time) bool 
 		if e.Phase != "queued" && e.Phase != "reading" && e.Phase != "first_token" {
 			continue
 		}
+		// Decode the timestamp locally; only a queue event requires it for attribution.
+		var timestamp float64
+		validTime := json.Unmarshal(e.At, &timestamp) == nil && timestamp > 0
 		// Compare on the same clock before quantizing the public offset.
 		index := t.index(e.ID)
-		if e.At > 0 && e.At < origin && index < 0 {
+		if validTime && timestamp < origin && index < 0 {
 			continue // between the cached baseline and verified admission
 		}
-		inWindow := e.At >= origin && e.At <= observedAt
+		inWindow := validTime && timestamp >= origin && timestamp <= observedAt
 		if e.Phase == "queued" {
 			if !inWindow || len(e.ID) != 12 || index >= 0 || len(t.rows) == t.capacity {
 				t.invalid = true
 				return false
 			}
 			t.ids = append(t.ids, e.ID)
-			t.phases[len(t.rows)][0] = e.At
-			t.rows = append(t.rows, strataTimingRow{Order: len(t.rows) + 1, QueuedMS: int64((e.At - origin) * 1000)})
+			t.phases[len(t.rows)][0] = timestamp
+			t.rows = append(t.rows, strataTimingRow{Order: len(t.rows) + 1, QueuedMS: int64((timestamp - origin) * 1000)})
 			continue
 		}
 		if index < 0 {
@@ -119,12 +119,12 @@ func (t *strataBatchTiming) observe(s strataTimingSnapshot, now time.Time) bool 
 		if conflicts[phase] {
 			continue
 		}
-		if !inWindow || e.At < phases[0] || (phases[phase] != 0 && phases[phase] != e.At) {
+		if !inWindow || timestamp < phases[0] || (phases[phase] != 0 && phases[phase] != timestamp) {
 			conflicts[phase], *field = true, nil
 			continue
 		}
-		offset := int64((e.At - origin) * 1000)
-		phases[phase], *field = e.At, &offset
+		offset := int64((timestamp - origin) * 1000)
+		phases[phase], *field = timestamp, &offset
 		if row.ReadingMS != nil && row.FirstTokenMS != nil && phases[1] > phases[2] {
 			conflicts[1], conflicts[2] = true, true
 			row.ReadingMS, row.FirstTokenMS = nil, nil
@@ -137,7 +137,14 @@ func (t *strataBatchTiming) observe(s strataTimingSnapshot, now time.Time) bool 
 	if len(s.Work.Requests) > 50 {
 		return len(t.rows) > 0 // Slot observations have an independent bound.
 	}
-	for _, request := range s.Work.Requests {
+	for _, raw := range s.Work.Requests {
+		var request struct {
+			ID   string `json:"id"`
+			Slot *int   `json:"slot"`
+		}
+		if json.Unmarshal(raw, &request) != nil {
+			continue
+		}
 		if index := t.index(request.ID); index >= 0 && request.Slot != nil && *request.Slot >= 0 && *request.Slot < 4 {
 			row := &t.rows[index]
 			if row.Slot != nil && *row.Slot != *request.Slot {
