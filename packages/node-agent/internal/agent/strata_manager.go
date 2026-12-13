@@ -384,6 +384,10 @@ func (m *StrataManager) serveStrata(ctx context.Context,run *strataLifetime,p Mo
     }else{
      if !hasReady{check.Stop();hasReady=true}
      run.served = true
+     // A later poll must not hide an attribution error from an active lease.
+     if sample:=observations.timing; sample!=nil && sample.invalidAt.IsZero() {
+      if prior:=run.timing.Load(); prior!=nil {sample.invalidAt=prior.invalidAt}
+     }
      run.timing.Store(observations.timing)
      unloadSamples=0
      if readySince.IsZero() {readySince=time.Now()}
@@ -520,10 +524,18 @@ func (m *StrataManager) pollStrataLive(ctx context.Context,target,instance strin
  if telemetry.Instance.State!="ready"{return fail("telemetry instance state is not ready")}
  if nativePackName!="" && p.Strata.Parallel==4 {
   sample:=&strataTimingSample{at:time.Now()}
-  if json.Unmarshal(telemetry.Activity,&sample.snapshot.Activity)==nil && sample.snapshot.Activity.LastSeq!=nil {
-   if len(telemetry.Work)!=0 && json.Unmarshal(telemetry.Work,&sample.snapshot.Work)!=nil {sample.snapshot.Work.Requests=nil}
-   observations.timing=sample
+  if len(telemetry.Activity)!=0 {
+   if err:=json.Unmarshal(telemetry.Activity,&sample.snapshot.Activity); err!=nil || sample.snapshot.Activity.LastSeq==nil {
+    sample.invalidAt=sample.at
+    sample.snapshot.Activity.LastSeq=nil
+   } else {
+    for _, event:=range sample.snapshot.Activity.Events {
+     if event.Seq==0 {sample.invalidAt=sample.at;sample.snapshot.Activity.LastSeq=nil;break}
+    }
+    if len(telemetry.Work)!=0 && json.Unmarshal(telemetry.Work,&sample.snapshot.Work)!=nil {sample.snapshot.Work.Requests=nil}
+   }
   }
+  observations.timing=sample
  }
  if metrics.Engine.Model!=p.UpstreamModel && (nativePackName=="" || metrics.Engine.Model!=nativePackName){return fail("engine model name does not match the profile or its launched native pack")}
  draft:=metrics.Engine.Drafting

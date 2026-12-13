@@ -1570,5 +1570,57 @@ func TestREQAPI009StrataProxyVerifiesLiveAssignmentAndIdle(t *testing.T) {
 		if !hasReading || hasConflict || !hasSecondToken || hasBadSlot || hasBadReading || rows[1]["slot"] != 2 || rows[1]["order"] != 2 {
 			t.Fatalf("independent release evidence was lost or misstated: %s", response.Body.String())
 		}
+
+		for i, badActivity := range []string{
+			`{"last_seq":18,"events":[{"seq":null,"request_id":"aabbccddeeff","event":"queued","at":"bad"}]}`,
+			`{"last_seq":"bad"}`,
+		} {
+			lease := fmt.Sprintf("%032x", i+1)
+			admitted := request(http.MethodPut, lease, true)
+			if admitted.Code != http.StatusNoContent || admitted.Header().Get("x-inference-mesh-batch-timing") != "1" {
+				t.Fatalf("expected timing admission: %d", admitted.Code)
+			}
+			chat := makeBatchRequest(ctx, http.MethodPost, "/v1/chat/completions", lease)
+			w := httptest.NewRecorder()
+			proxy.ServeHTTP(deadlineRecorder{w}, chat)
+			if w.Code != http.StatusNotFound { // fixture's native inference response
+				t.Fatalf("inference did not reach the runtime: %d", w.Code)
+			}
+			seq := 18 + i
+			good := snapshot
+			good.batchTelemetry = fmt.Sprintf(`{"instance":{"id":%q,"state":"ready"},"activity":{"last_seq":%d,"events":[{"seq":%d,"request_id":"aabbccddeeff","event":"queued","at":%.9f}]}}`, initial.instanceID, seq, seq, float64(time.Now().UnixNano())/1e9)
+			live.Store(&good)
+			awaitStrata(t, ctx, "expected initial valid timing", func() bool {
+				return request(http.MethodGet, lease, true).Code == http.StatusOK
+			})
+
+			bad := snapshot
+			bad.batchTelemetry = fmt.Sprintf(`{"instance":{"id":%q,"state":"ready"},"activity":%s}`, initial.instanceID, badActivity)
+			live.Store(&bad)
+			awaitStrata(t, ctx, "required attribution error should suppress captured timing", func() bool {
+				return request(http.MethodGet, lease, true).Code == http.StatusConflict
+			})
+			if got := request(http.MethodDelete, lease, true); got.Code != http.StatusNoContent || got.Body.Len() != 0 {
+				t.Fatalf("release returned invalidated timing: %d %s", got.Code, got.Body.String())
+			}
+			live.Store(&good)
+			awaitStrata(t, ctx, "ordinary traffic should resume", func() bool {
+				w := httptest.NewRecorder()
+				proxy.ServeHTTP(w, makeBatchRequest(ctx, http.MethodPost, "/v1/chat/completions", ""))
+				return w.Code == http.StatusNotFound && manager.APIReady()
+			})
+			// Confirm the next lease will start from the restored sample through
+			// the readiness probe, not the malformed one just exercised.
+			if i == 0 {
+				awaitStrata(t, ctx, "expected restored timing baseline", func() bool {
+					const probe = "dddddddddddddddddddddddddddddddd"
+					got := request(http.MethodPut, probe, true)
+					if got.Code == http.StatusNoContent {
+						request(http.MethodDelete, probe, true)
+					}
+					return got.Code == http.StatusNoContent && got.Header().Get("x-inference-mesh-batch-timing") == "1"
+				})
+			}
+		}
 	})
 }

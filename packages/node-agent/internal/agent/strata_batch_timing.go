@@ -24,8 +24,9 @@ type strataTimingSnapshot struct {
 }
 
 type strataTimingSample struct {
-	at       time.Time
-	snapshot strataTimingSnapshot
+	at        time.Time
+	invalidAt time.Time // Most recent malformed required metadata for this instance.
+	snapshot  strataTimingSnapshot
 }
 
 const strataTimingFreshness = 3 * time.Second
@@ -36,7 +37,7 @@ func freshBatchSample(target LongContextTarget, now time.Time) *strataTimingSamp
 		return nil
 	}
 	sample := target.Timing()
-	if sample == nil || sample.at.After(now) || now.Sub(sample.at) > strataTimingFreshness {
+	if sample == nil || sample.snapshot.Activity.LastSeq == nil || sample.at.After(now) || now.Sub(sample.at) > strataTimingFreshness {
 		return nil
 	}
 	return sample
@@ -76,6 +77,10 @@ func (t *strataBatchTiming) observe(s strataTimingSnapshot, now time.Time) bool 
 		return false
 	}
 	for _, e := range s.Activity.Events {
+		if e.Seq == 0 {
+			t.invalid = true
+			return false
+		}
 		if e.Seq <= t.seq {
 			continue
 		}
@@ -179,8 +184,12 @@ func (b *proxyBatch) timingRows(now time.Time) ([]strataTimingRow, bool) {
 	if b.timing == nil || !b.started || b.ctx.Err() != nil {
 		return nil, false
 	}
-	if sample := freshBatchSample(b.target, now); sample != nil {
-		b.timing.observe(sample.snapshot, sample.at)
+	if sample := b.target.Timing(); sample != nil {
+		if !sample.invalidAt.IsZero() && !sample.invalidAt.Before(b.timing.since) {
+			b.timing.invalid = true
+		} else if sample.snapshot.Activity.LastSeq != nil && !sample.at.After(now) && now.Sub(sample.at) <= strataTimingFreshness {
+			b.timing.observe(sample.snapshot, sample.at)
+		}
 	}
 	if b.timing.invalid {
 		return nil, true

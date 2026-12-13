@@ -203,8 +203,9 @@ func serveProxyBatch(w http.ResponseWriter, r *http.Request, g *activeRequestGen
 		return
 	}
 	b.ready = true
-	if sample := freshBatchSample(target, time.Now()); r.Header.Get(proxyBatchTimingHeader) == "1" && sample != nil {
-		b.timing = &strataBatchTiming{since: time.Now(), seq: *sample.snapshot.Activity.LastSeq, capacity: streams}
+	baseline := time.Now()
+	if sample := freshBatchSample(target, baseline); r.Header.Get(proxyBatchTimingHeader) == "1" && sample != nil {
+		b.timing = &strataBatchTiming{since: baseline, seq: *sample.snapshot.Activity.LastSeq, capacity: streams}
 		w.Header().Set(proxyBatchTimingHeader, "1")
 	}
 	w.Header().Set(proxyBatchHeader+"-verified", id)
