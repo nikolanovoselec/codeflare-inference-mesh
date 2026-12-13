@@ -1,7 +1,7 @@
 import { InvalidJsonBodyError } from './errors'
 import type { RouterEnv, Store } from './types'
 
-export type AgentVersionsEnv = Pick<Partial<RouterEnv>, 'GITHUB_REPOSITORY'>
+export type AgentVersionsEnv = Pick<Partial<RouterEnv>, 'GITHUB_REPOSITORY' | 'AGENT_RELEASE_TAG'>
 
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' }
 const AGENT_VERSIONS_CACHE_KEY = 'agent_versions_cache'
@@ -16,14 +16,16 @@ interface AgentVersionsCache {
 }
 
 export async function handleAgentVersionsList(request: Request, store: Store, env: AgentVersionsEnv, fetcher: typeof fetch = globalThis.fetch): Promise<Response> {
-  void request
+  const refresh = new URL(request.url).searchParams.get('refresh') === '1'
   const now = Date.now()
   const desired = await desiredAgentVersion(store)
   const cached = await store.getConfig<AgentVersionsCache>(AGENT_VERSIONS_CACHE_KEY)
-  const fresh = isCacheFresh(cached, now) ? cached : await refreshCache(store, env, fetcher, now)
+  const fresh = !refresh && isCacheFresh(cached, now) ? cached : await refreshCache(store, env, fetcher, now)
   const served = fresh ?? cached
-  if (!served) return json({ tags: [], stale: true, error: 'releases_fetch_failed', desired }, 200)
-  return json({ tags: served.tags, fetchedAt: served.fetchedAt, stale: !fresh, desired }, 200)
+  const tags = served?.tags ?? []
+  const deployed = deployedAgentTag(env)
+  const available = deployed && !tags.includes(deployed) ? [deployed, ...tags] : tags
+  return json({ tags: available, fetchedAt: served?.fetchedAt, stale: !fresh, ...(!served ? { error: 'releases_fetch_failed' } : {}), desired }, 200)
 }
 
 export async function handleAgentVersionSelect(request: Request, store: Store, env: AgentVersionsEnv, fetcher: typeof fetch = globalThis.fetch, actor = 'admin'): Promise<Response> {
@@ -38,16 +40,25 @@ export async function handleAgentVersionSelect(request: Request, store: Store, e
   const version = typeof body?.version === 'string' ? body.version : ''
   if (!version) return json({ error: 'invalid_version' }, 400)
   const now = Date.now()
-  const cached = await store.getConfig<AgentVersionsCache>(AGENT_VERSIONS_CACHE_KEY)
-  const cacheFresh = isCacheFresh(cached, now)
-  let current = cacheFresh ? cached : (await refreshCache(store, env, fetcher, now)) ?? cached
-  if (cacheFresh && current && !current.tags.includes(version)) {
-    current = await refreshCache(store, env, fetcher, now) ?? current
+  if (version !== deployedAgentTag(env)) {
+    const cached = await store.getConfig<AgentVersionsCache>(AGENT_VERSIONS_CACHE_KEY)
+    const cacheFresh = isCacheFresh(cached, now)
+    let current = cacheFresh ? cached : (await refreshCache(store, env, fetcher, now)) ?? cached
+    if (cacheFresh && current && !current.tags.includes(version)) {
+      current = await refreshCache(store, env, fetcher, now) ?? current
+    }
+    if (!current || !current.tags.includes(version)) return json({ error: 'unknown_version', version }, 400)
   }
-  if (!current || !current.tags.includes(version)) return json({ error: 'unknown_version', version }, 400)
   await store.putConfig(DESIRED_AGENT_VERSION_KEY, version)
   await store.appendAudit({ id: crypto.randomUUID(), type: 'agent_version_selected', at: now, actor, target: version, detail: { version } })
   return json({ ok: true, desired: version }, 200)
+}
+
+// The Deploy workflow publishes this exact installer release before deploying
+// the Worker. Neither the local placeholder nor the `latest` alias proves a release.
+function deployedAgentTag(env: AgentVersionsEnv): string | undefined {
+  const tag = env.AGENT_RELEASE_TAG
+  return tag && /^v\d+\.\d+\.\d+(?:-dev\.\d+)?$/.test(tag) ? tag : undefined
 }
 
 export function desiredAgentVersion(store: Store): Promise<string | undefined> {
@@ -78,7 +89,8 @@ async function fetchReleaseTags(env: AgentVersionsEnv, fetcher: typeof fetch): P
   const repository = env.GITHUB_REPOSITORY ?? DEFAULT_REPOSITORY
   try {
     const response = await fetcher(`https://api.github.com/repos/${repository}/releases?per_page=100`, {
-      headers: { accept: 'application/vnd.github+json', 'user-agent': GITHUB_USER_AGENT }
+      headers: { accept: 'application/vnd.github+json', 'user-agent': GITHUB_USER_AGENT },
+      cache: 'no-store'
     })
     if (!response.ok) return undefined
     return extractReleaseTags(await response.json())

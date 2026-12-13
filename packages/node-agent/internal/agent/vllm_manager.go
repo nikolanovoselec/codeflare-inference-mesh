@@ -134,10 +134,15 @@ func (m *VllmManager) Start(ctx context.Context) error {
 		return fmt.Errorf("%w: %s", ErrRuntimeDependencyMissing, m.input.BinaryPath)
 	}
 	args := RenderVllmArgs(m.input)
+	env := vllmRuntimeEnvFor(os.Environ(), m.input.BinaryPath, m.input.DataDir)
+	if err := authorizeRuntimeLaunch(ctx); err != nil {
+		m.mu.Unlock()
+		return err
+	}
 	processCtx, cancel := context.WithCancel(context.Background())
 	m.state = "starting"
 	m.lastError = ""
-	proc, err := m.launch(processCtx, m.input.BinaryPath, args, vllmRuntimeEnvFor(os.Environ(), m.input.BinaryPath, m.input.DataDir), m.stderrLog)
+	proc, err := m.launch(processCtx, m.input.BinaryPath, args, env, m.stderrLog)
 	if err != nil {
 		cancel()
 		m.state = "failed"

@@ -1,5 +1,19 @@
 # Changes
 
+## 2026-12-12
+
+- The node agent attempts bounded recovery when a ready Strata engine unloads, with recovery shown separately from readiness in the machine drawer and status API. New Compact profiles and explicit KV resets use `int8` without rewriting existing choices. ([REQ-RUN-028](runtime-profiles.md#req-run-028-bounded-strata-engine-recovery), [REQ-OBS-015](observability.md#req-obs-015-strata-recovery-diagnostics), [REQ-RUN-029](runtime-profiles.md#req-run-029-compact-kv-defaults))
+- Native Strata CPU vision can pass readiness when the supervised engine reports an active image reader but Control advertises text only. ([REQ-RUN-027](runtime-profiles.md#req-run-027-managed-native-strata-lifecycle))
+- Native Strata packs can become ready when engine metrics report the exact launched pack filename rather than the public model name. The Speed Test distinguishes no ready machine from a generic router error. ([REQ-RUN-027](runtime-profiles.md#req-run-027-managed-native-strata-lifecycle), [REQ-ADM-019](setup-admin.md#req-adm-019-console-error-affordances))
+- Strata deployment errors appear beside the affected model with the reporting machine’s name. Projector errors explain what to select, and setup errors give the reported cause or direct operators to the agent service log. ([REQ-OBS-012](observability.md#req-obs-012-runtime-status-detail-surface), [REQ-NODE-018](node-agent.md#req-node-018-strata-native-provisioning))
+- The Strata machine drawer shows effective context and omits unsupported direct-runtime context, slot, and cache rows. ([REQ-RUN-026](runtime-profiles.md#req-run-026-direct-strata-profiles))
+- Add Model accepts a Hugging Face revision for custom Strata sources. A full commit SHA lets operators save the inactive profile without a revision lookup. ([REQ-RUN-026](runtime-profiles.md#req-run-026-direct-strata-profiles))
+- The Linux service now uses compatible private storage for Strata when its normal state directory is blocked by Strata Control. ([REQ-NODE-018](node-agent.md#req-node-018-strata-native-provisioning))
+- Select signed Strata bundles under Runtime binaries. Load available versions rechecks the node-agent releases without changing the fleet selection. ([REQ-ADM-033](setup-admin.md#req-adm-033-runtime-binary-version-and-install-visibility), [REQ-ADM-008](setup-admin.md#req-adm-008-agent-version-management))
+
+- Strata joins the standard node agent as a direct runtime. Manage a supported catalog or custom GGUF model from the existing console and API; the agent verifies native packages and prepares the selected model automatically. Existing Gateway routing stays unchanged. ([REQ-RUN-026](runtime-profiles.md#req-run-026-direct-strata-profiles), [REQ-RUN-027](runtime-profiles.md#req-run-027-managed-native-strata-lifecycle), [REQ-NODE-018](node-agent.md#req-node-018-strata-native-provisioning))
+- A newer Force Reload replaces the outstanding request. Delivery pauses for deactivated nodes and resumes on reactivation. Acknowledgement means the agent accepted the restart, not that the model is ready. ([REQ-ADM-032](setup-admin.md#req-adm-032-node-force-reload), [REQ-NODE-012](node-agent.md#req-node-012-on-demand-runtime-reload))
+
 ## 2026-11-16
 
 - Manual deployment now requires the latest eligible checks for the exact immutable commit; checkout and release metadata use that verified commit. Integration resolves only its own configured origin, never a generic production URL. ([REQ-REL-002](release-ci.md#req-rel-002-deploy-workflow-gating), [REQ-REL-003](release-ci.md#req-rel-003-node-agent-release-artifacts), [REQ-REL-005](release-ci.md#req-rel-005-deploy-execution-safety))

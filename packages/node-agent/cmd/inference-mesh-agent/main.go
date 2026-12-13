@@ -123,6 +123,7 @@ func runService(args []string) error {
 	var stateMu sync.RWMutex
 	telemetry := &runtimeTelemetry{}
 	loop := &serviceLoop{
+		serviceCtx:     serviceCtx,
 		configPath:     agent.ConfigPath(),
 		stateMu:        &stateMu,
 		cfg:            &cfg,
@@ -154,19 +155,23 @@ func runService(args []string) error {
 	// a hanging binary download or a wedged mesh-llm start previously blocked the FIRST
 	// heartbeat forever, leaving the node permanently offline with no control-plane
 	// trace. The initial runtime starts in the background and lands via setManager.
-	go heartbeatLoop(serviceCtx, loop)
-	if profile, ok := agent.SelectedProfile(cfg); ok {
-		provisionMeshPeerFirewall(serviceCtx, execCommandRunner, runtime.GOOS, warpIface, profile)
-		loadState.SetStarting(profile)
-		launchInitialRuntime(serviceCtx, loop, cfg, profile, claimBootstrap, startRuntimeForProfile)
-	}
-	dashboardControllers := []agent.RuntimeController{&currentRuntimeController{loop: loop}}
-	proxy, err := agent.ProxyHandler(runtimeTargetFunc(func() string {
-		if current := loop.currentManager(); current != nil {
-			return current.TargetURL()
-		}
-		return ""
-	}), cfg.UpstreamToken, activeRequests)
+	profile, hasProfile := agent.SelectedProfile(cfg)
+ if hasProfile && profile.Runtime=="strata" {
+  // Start schedules native provisioning and returns immediately. Publish the
+  // owner before accepting desired-state changes or running the proxy.
+  loadState.SetStarting(profile)
+  if manager, installError, err := startRuntimeForProfile(serviceCtx,cfg,profile,nil); err==nil {
+   loop.setManager(manager,installError)
+  }
+ }
+ go heartbeatLoop(serviceCtx, loop)
+ if hasProfile && profile.Runtime!="strata" {
+  provisionMeshPeerFirewall(serviceCtx, execCommandRunner, runtime.GOOS, warpIface, profile)
+  loadState.SetStarting(profile)
+  launchInitialRuntime(serviceCtx, loop, cfg, profile, claimBootstrap, startRuntimeForProfile)
+ }
+ dashboardControllers := []agent.RuntimeController{&currentRuntimeController{loop: loop}}
+ proxy, err := agent.ProxyHandler(runtimeTargetFunc(loop.runtimeTarget), cfg.UpstreamToken, activeRequests)
 	if err != nil {
 		return err
 	}

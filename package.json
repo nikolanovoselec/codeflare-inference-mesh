@@ -19,11 +19,12 @@
   },
   "devDependencies": {
     "knip": "6.45.1",
-    "oxlint": "1.79.0"
+    "oxlint": "1.93.0"
   },
   "overrides": {
     "miniflare@5.20261116.0-beta": {
-      "undici": "7.30.2"
+      "undici": "7.30.2",
+      "ws": "8.23.2"
     }
   }
 }

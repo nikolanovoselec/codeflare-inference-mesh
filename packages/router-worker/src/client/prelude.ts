@@ -56,6 +56,8 @@ export const CLIENT_PRELUDE = `\
     const requestId = error && error.body && error.body.requestId ? ' (request ' + error.body.requestId + ')' : '';
     if (action === 'first-run-setup' && error.status === config.setupLockedFeedback.status) return 'Setup is already complete for this router. Sign in with the existing admin token instead.';
     if (error.status === 401) return 'Admin token missing or invalid. Sign in again, then retry this action.' + requestId;
+    if (error.body && error.body.error === 'strata_revision_unavailable') return 'Could not resolve the Hugging Face revision. Check the repository and revision, or enter the full commit SHA.' + requestId;
+    if (action === config.playground.speedAction && error.status === 503 && error.body && error.body.error === 'no_healthy_node') return 'No machine is ready for this model. Check its deployment status and open the machine drawer for details.' + requestId;
     if (error.status >= 500) return 'The router hit a temporary error. Give it a moment and try again.' + requestId;
     return ((error.body && error.body.error) || error.message || 'Request failed') + requestId;
   };
@@ -102,13 +104,15 @@ export const CLIENT_PRELUDE = `\
   const setHealth = (state, label) => { const pill = byId('health-pill'); if (!pill) return; pill.dataset.health = state; pill.textContent = label; };
   // Map a failed playground status to an actionable next step. The raw status alone
   // ('failed (401)') tells an operator nothing about what to fix.
-  const playgroundHint = (status) => {
+  const playgroundHint = (status, direct) => {
     if (status === 400) return ' The Gateway rejected the request. Re-sync the Gateway so its route matches the current model alias.';
     if (status === 401 || status === 403) return ' Paste the router provider token into the AI Gateway custom provider key.';
     if (status === 404) return ' No serving profile for this model yet. Add and activate a model.';
     if (status === 409) return ' Connect an AI Gateway in Routing first.';
     if (status === 502) return ' The selected node was unreachable over the mesh. Confirm the node is connected on WARP.';
-    if (status === 503) return ' No ready node, or the upstream/Gateway token is not configured. Enroll and activate a node, or re-sync the Gateway.';
+    if (status === 503) return direct
+      ? ' Check model deployment status and open the machine drawer for readiness details.'
+      : ' No ready node, or the upstream/Gateway token is not configured. Enroll and activate a node, or re-sync the Gateway.';
     return '';
   };
 

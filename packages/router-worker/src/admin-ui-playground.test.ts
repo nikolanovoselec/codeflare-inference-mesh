@@ -116,6 +116,16 @@ describe('dashboard throughput trace and playground contracts', () => {
   })
 
 
+  it('REQ-ADM-019 explains when the direct speed test cannot find a ready machine', async () => {
+    const requestId = 'speed-no-ready-machine'
+    const harness = await dashboardHarness({ respond: (path) => path === ADMIN_UI_PLAYGROUND.speedPath
+      ? Response.json({ error: 'no_healthy_node', requestId }, { status: 503 }) : undefined })
+    await harness.clickAction(ADMIN_UI_PLAYGROUND.speedAction, { out: ADMIN_UI_PLAYGROUND.speedOutputId })
+    const feedback = harness.byId(ADMIN_UI_PLAYGROUND.speedOutputId).textContent
+    expect(feedback).toMatch(/no machine is ready.*deployment status.*machine drawer/i)
+    expect(feedback).toContain(requestId)
+  })
+
   it('REQ-ADM-034 runs a direct router speed test from the playground', async () => {
     const result = {
       model: 'qwen3.6:35b-a3b',
@@ -292,8 +302,10 @@ describe('dashboard throughput trace and playground contracts', () => {
 
   it('REQ-ADM-016 appends a status-specific actionable hint when a playground request fails', async () => {
     const bareLen = (status: number) => ('Playground request failed (' + status + ').').length
-    const outputFor = async (status: number): Promise<string> => {
-      const harness = await dashboardHarness({ respond: (path) => path === '/admin/playground/direct-chat' ? new Response('{"error":"x"}', { status }) : undefined })
+    const outputFor = async (status: number, target: string = ADMIN_UI_PLAYGROUND.directValue): Promise<string> => {
+      const expectedPath = target === ADMIN_UI_PLAYGROUND.directValue ? ADMIN_UI_PLAYGROUND.directPath : ADMIN_UI_PLAYGROUND.gatewayPath
+      const harness = await dashboardHarness({ respond: (path) => path === expectedPath ? new Response('{"error":"x"}', { status }) : undefined })
+      harness.byId(ADMIN_UI_PLAYGROUND.targetSelectId).value = target
       harness.byId(ADMIN_UI_PLAYGROUND.promptId).value = 'hi'
       const send = harness.clickAction(ADMIN_UI_PLAYGROUND.sendAction, { out: ADMIN_UI_PLAYGROUND.outputId })
       await harness.flush(10)
@@ -323,6 +335,9 @@ describe('dashboard throughput trace and playground contracts', () => {
     expect(out503.length).toBeGreaterThan(bareLen(503))
     expect(out404).not.toBe(out502)
     expect(out502).not.toBe(out503)
+    expect(out503).toMatch(/model deployment status.*machine drawer/i)
+    expect(out503).not.toMatch(/gateway|token|re-sync/i)
+    expect(await outputFor(503, 'test-gateway')).toMatch(/gateway token.*re-sync the gateway/i)
   })
 
 

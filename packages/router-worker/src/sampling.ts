@@ -3,8 +3,7 @@
  * parameters from stored overrides layered over a mode preset, and the data
  * plane injects the effective values into each forwarded chat completion the
  * caller left unset. Injection at the router is the single wiring point for
- * all three runtimes: mesh-llm, llama.cpp, and vLLM all read these parameters
- * from the request, so no launch-argument rendering is involved.
+ * every runtime: each reads these parameters from the request, so no launch-argument rendering is involved.
  */
 import type { ModelProfile, SamplingSettings } from './types'
 
@@ -27,6 +26,7 @@ type EffectiveSampling = { readonly mode: SamplingMode } & { readonly [K in Excl
 function samplingMode(profile: ModelProfile): SamplingMode {
   const stored = profile.sampling?.mode
   if (stored) return stored
+  if (profile.runtime === 'strata') return profile.strata?.effort && profile.strata.effort !== 'off' ? 'thinking' : 'instruct'
   const reasoning = profile.llamacpp?.reasoning ?? profile.meshllm?.reasoning
   return reasoning?.enabled === true ? 'thinking' : 'instruct'
 }

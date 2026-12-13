@@ -1,6 +1,6 @@
 /** The fleet picture the console and the automation API both read, and the settings that shape it. */
 import { desiredAgentVersion } from '../agent-versions'
-import { desiredRuntimeVersions } from '../runtime-versions'
+import { desiredRuntimeVersions, type RuntimeBinaryVersions } from '../runtime-versions'
 import { desiredRuntimeVersionsPayload } from './node-protocol'
 import { json, readJson } from '../http'
 import { listMeshes } from '../meshes'
@@ -12,6 +12,7 @@ import { nodeMeshId, profileMeshId } from '../profiles'
 import { redactSecrets } from '../auth'
 import type { RouterDeps } from '../deps'
 import { toApiModel } from './models'
+import { isDirectEligible } from '../scheduler'
 import { type ConsoleRole } from '../auth-gates'
 
 // DEFAULT_OFFLINE_PRUNE_SECONDS removes a node that has been offline this long (30 days).
@@ -62,7 +63,7 @@ export async function handleAdminStatus(deps: RouterDeps, requestId: string, now
   const runtimeVersions = await desiredRuntimeVersions(deps.store)
   const lastSpeedTests = await storedSpeedTests(deps.store)
   const lastSpeedTest = newestSpeedTest(lastSpeedTests)
-  const statusNodes = nodes.map((node) => ({ ...node, displayStatus: nodeDisplayStatus(node), runtimeInstall: runtimeBinaryStatus(node, runtimeVersions) }))
+  const statusNodes = nodes.map((node) => ({ ...node, displayStatus: nodeDisplayStatus(node, { profiles, now, env: deps.env }), runtimeInstall: runtimeBinaryStatus(node, runtimeVersions) }))
   // The read-only user role sees the live operational picture (nodes, profiles,
   // mesh health, throughput) but never configuration state or the admin action log:
   // those carry gateway/domain internals and operator emails and stay admin-only,
@@ -77,7 +78,7 @@ export async function handleAdminStatus(deps: RouterDeps, requestId: string, now
         audit: await deps.store.listAudit(20)
       }
     : {}
-  const redacted = redactSecrets({ nodes: statusNodes, profiles, profileReadiness: profileReadiness(profiles, nodes), ...(lastSpeedTest ? { lastSpeedTest, lastSpeedTests } : {}), ...adminOnly, generatedAt: now }) as Record<string, unknown>
+  const redacted = redactSecrets({ nodes: statusNodes, profiles, profileReadiness: profileReadiness(profiles, nodes, now, deps.env), ...(lastSpeedTest ? { lastSpeedTest, lastSpeedTests } : {}), ...adminOnly, generatedAt: now }) as Record<string, unknown>
   // meshHealth is composed after redaction: its contract carries token presence/age/count
   // fields (never values), which the key-name redactor would otherwise blank out.
   // Machine groups are visible to both console roles (the nodes table and drawers
@@ -96,7 +97,9 @@ export async function handleAdminStatus(deps: RouterDeps, requestId: string, now
 // Serving, Preparing, Disconnected, Offline, Error (plus the Deactivated/Removed/Draining
 // lifecycle labels) — derived once here so the console and the automation API can never
 // disagree about what a machine is doing (REQ-ADM-020 / REQ-API-004).
-function nodeDisplayStatus(node: NodeRecord): string {
+type NodeReadiness = { profiles: readonly ModelProfile[]; now: number; env: RouterDeps['env'] }
+
+function nodeDisplayStatus(node: NodeRecord, readiness?: NodeReadiness): string {
   if (node.status === 'offline') return 'Offline'
   if (node.status === 'revoked') return 'Removed'
   if (node.status === 'draining') return 'Draining'
@@ -107,20 +110,22 @@ function nodeDisplayStatus(node: NodeRecord): string {
   // Ready models alone are not serving: an api-client mesh-llm still advertises the
   // mesh's models on its local catalog while holding no stage, so a ready/running
   // runtime or an actual split-stage assignment must corroborate the claim.
-  const serving = ((metrics?.readyModels?.length ?? 0) > 0 && (runtimeState === 'ready' || runtimeState === 'running'))
+  const serving = node.runtime === 'strata'
+    ? readiness !== undefined && readiness.profiles.some((profile) => profile.runtime === 'strata' && profile.id === metrics?.loadedProfileId && nodeReadyForProfile(node, profile, readiness.now, readiness.env))
+    : ((metrics?.readyModels?.length ?? 0) > 0 && (runtimeState === 'ready' || runtimeState === 'running'))
     || ((metrics?.stageCount ?? 0) > 0 && metrics?.apiReady === true && metrics?.consoleReady === true)
   if (serving) return 'Serving'
   if (runtimeState === 'downloading' || runtimeState === 'starting' || runtimeState === 'loading' || metrics?.apiReady === true || metrics?.consoleReady === true) return 'Preparing'
   return 'Disconnected'
 }
 
-function runtimeBinaryStatus(node: NodeRecord, desired: { readonly meshllm: string; readonly llamacpp: string; readonly vllm: string }) {
+function runtimeBinaryStatus(node: NodeRecord, desired: RuntimeBinaryVersions) {
   const metrics = node.metrics ?? { runtimeState: 'unknown', activeRequests: 0 }
-  const runtime = (metrics.runtimeKind === 'llamacpp' || node.runtime === 'llamacpp')
-    ? 'llamacpp'
+  const runtime = (metrics.runtimeKind === 'strata' || node.runtime === 'strata') ? 'strata'
+    : (metrics.runtimeKind === 'llamacpp' || node.runtime === 'llamacpp') ? 'llamacpp'
     : (metrics.runtimeKind === 'vllm' || node.runtime === 'vllm') ? 'vllm' : 'meshllm'
   const desiredVersion = desired[runtime]
-  const installedVersion = runtime === 'llamacpp' ? metrics.llamacppVersion : runtime === 'vllm' ? metrics.vllmVersion : metrics.meshllmVersion
+  const installedVersion = runtime === 'strata' ? metrics.strataReleaseVersion : runtime === 'llamacpp' ? metrics.llamacppVersion : runtime === 'vllm' ? metrics.vllmVersion : metrics.meshllmVersion
   // An install failure is what the agent reports as dependency-missing (its installer
   // wraps every failure into that state). Startup stderr chatter on a runtime that has
   // not reported its version yet is not an install failure — that node stays pending.
@@ -137,12 +142,12 @@ function runtimeBinaryStatus(node: NodeRecord, desired: { readonly meshllm: stri
   }
 }
 
-function profileReadiness(profiles: readonly ModelProfile[], nodes: readonly NodeRecord[]): Array<{ profileId: string; version: number; ready: number; downloading: number; failed: number }> {
+function profileReadiness(profiles: readonly ModelProfile[], nodes: readonly NodeRecord[], now: number, env: RouterDeps['env']): Array<{ profileId: string; version: number; ready: number; downloading: number; failed: number }> {
   return profiles.map((profile) => {
     // Readiness counts only same-group machines (REQ-SCH-006): a reassigned node
     // still self-reporting the profile id must not count toward another mesh.
     const matching = nodes.filter((node) => nodeMeshId(node) === profileMeshId(profile) && node.activeProfileIds.includes(profile.id))
-    const readyNodes = matching.filter((node) => nodeReadyForProfile(node, profile))
+    const readyNodes = matching.filter((node) => nodeReadyForProfile(node, profile, now, env))
     const ready = readyNodes.length
     const readyIds = new Set(readyNodes.map((node) => node.id))
     const downloading = matching.filter((node) => !readyIds.has(node.id) && (node.metrics?.runtimeState === 'downloading' || node.metrics?.runtimeState === 'starting')).length
@@ -154,7 +159,8 @@ function profileReadiness(profiles: readonly ModelProfile[], nodes: readonly Nod
   })
 }
 
-function nodeReadyForProfile(node: NodeRecord, profile: ModelProfile): boolean {
+function nodeReadyForProfile(node: NodeRecord, profile: ModelProfile, now: number, env: RouterDeps['env']): boolean {
+  if (profile.runtime === 'strata') return profile.publicAliases.some((alias) => isDirectEligible(node, profile, alias, now, env))
   if (node.status !== 'online' || node.deactivated === true) return false
   const runtimeState = node.metrics?.runtimeState
   if (runtimeState === 'failed' || runtimeState === 'dependency-missing' || runtimeState === 'stopped') return false
@@ -182,9 +188,9 @@ export async function handleApiStatus(request: Request, deps: RouterDeps, reques
     runtimeInstalls,
     ...(detailed ? {
       details: {
-        nodes: nodes.map((node) => toApiNode(node, runtimeVersions)),
+        nodes: nodes.map((node) => toApiNode(node, runtimeVersions, { profiles, now, env: deps.env })),
         profiles: profiles.map(toApiModel),
-        profileReadiness: profileReadiness(profiles, nodes),
+        profileReadiness: profileReadiness(profiles, nodes, now, deps.env),
         meshHealth: await meshHealth(deps.store, deps.env, profiles, nodes, now)
       }
     } : {}),
@@ -193,12 +199,12 @@ export async function handleApiStatus(request: Request, deps: RouterDeps, reques
 }
 
 /** Machine-facing node projection: identity, state, and metrics — never token verifiers or internal ports. */
-export function toApiNode(node: NodeRecord, runtimeVersions?: { readonly meshllm: string; readonly llamacpp: string; readonly vllm: string }) {
+export function toApiNode(node: NodeRecord, runtimeVersions?: RuntimeBinaryVersions, readiness?: NodeReadiness) {
   return {
     id: node.id,
     displayName: node.displayName,
     status: node.status,
-    displayStatus: nodeDisplayStatus(node),
+    displayStatus: nodeDisplayStatus(node, readiness),
     meshIp: node.meshIp,
     publicModels: node.publicModels,
     activeProfileIds: node.activeProfileIds,

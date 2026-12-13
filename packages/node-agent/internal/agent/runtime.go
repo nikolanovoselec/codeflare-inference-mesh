@@ -5,9 +5,8 @@ import (
 	"errors"
 )
 
-// ModelProfile mirrors the router's profile wire shape. MeshLLM owns model
-// acquisition, so the profile carries only the model reference and mesh
-// transport values inside MeshLLM; there are no per-file download fields.
+// ModelProfile mirrors the router's profile wire shape. Model acquisition
+// options belong to the selected runtime's typed settings block.
 type ModelProfile struct {
 	ID             string            `json:"id"`
 	PublicAliases  []string          `json:"publicAliases"`
@@ -18,6 +17,7 @@ type ModelProfile struct {
 	MeshLLM        MeshLLMSettings   `json:"meshllm"`
 	LlamaCpp       LlamaCppSettings  `json:"llamacpp"`
 	Vllm           VllmSettings      `json:"vllm"`
+	Strata         *StrataSettings    `json:"strata,omitempty"`
 	Version        int               `json:"version"`
 	RolloutPercent int               `json:"rolloutPercent"`
 	Active         bool              `json:"active"`
@@ -133,13 +133,13 @@ type RuntimeController interface {
 func SelectedProfile(cfg Config) (ModelProfile, bool) {
 	for _, activeID := range cfg.ActiveProfileIDs {
 		for _, profile := range cfg.Profiles {
-			if profile.ID == activeID {
+			if profile.ID == activeID && (profile.Runtime != "strata" || profile.Active) {
 				return profile, true
 			}
 		}
 	}
 	for _, profile := range cfg.Profiles {
-		if profile.UpstreamModel == cfg.RuntimeModel {
+		if profile.Runtime != "strata" && profile.UpstreamModel == cfg.RuntimeModel {
 			return profile, true
 		}
 	}

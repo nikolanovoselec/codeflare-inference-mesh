@@ -33,6 +33,15 @@ type NodeMetrics struct {
 	MeshLLMVersion            string   `json:"meshllmVersion,omitempty"`
 	LlamaCppVersion           string   `json:"llamacppVersion,omitempty"`
 	VllmVersion               string   `json:"vllmVersion,omitempty"`
+ StrataReleaseVersion string `json:"strataReleaseVersion,omitempty"`
+ StrataControlVersion string `json:"strataControlVersion,omitempty"`
+ StrataRecovery string `json:"strataRecovery,omitempty"`
+ StrataEngineVersion string `json:"strataEngineVersion,omitempty"`
+ StrataContextWindow int `json:"strataContextWindow,omitempty"`
+ StrataDrafting string `json:"strataDrafting,omitempty"`
+ StrataVision string `json:"strataVision,omitempty"`
+ StrataFailedProfileID string `json:"strataFailedProfileId,omitempty"`
+ StrataFailedProfileVersion int `json:"strataFailedProfileVersion,omitempty"`
 	// Observed host capabilities (REQ-NODE-016 / REQ-OBS-014): reported only when
 	// actually probed, so the scheduler's capability gate can fail closed on
 	// absence. CudaAvailable is a pointer because an observed false is a real

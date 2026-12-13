@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { createTokenRecord, hashToken } from './auth'
 import { createRouter } from './router'
+import { mintKey, routerFixture } from './router-test-support'
 import { StoreScheduler } from './scheduler'
 import { MemoryStore, nodeFixture } from './test-helpers'
 import { activeMeshllmRepository, DEFAULT_LLAMACPP_VERSION, DEFAULT_MESHLLM_VERSION, DEFAULT_VLLM_VERSION, desiredRuntimeVersions, handleRuntimeVersionsList, handleRuntimeVersionsSelect } from './runtime-versions'
@@ -27,6 +28,41 @@ function bearer(token: string): Record<string, string> {
 }
 
 describe('runtime binary version management', () => {
+  it.each([
+    { path: '/admin/runtime-versions', method: 'POST' },
+    { path: '/api/v1/runtime-versions', method: 'PUT' }
+  ])('lists the vetted Strata baseline at $path when the publisher is unavailable', async ({ path, method }) => {
+    const { router } = routerFixture({ releasesFetcher: async () => new Response(null, { status: 503 }) })
+    const token = method === 'POST' ? 'admin-secret' : (await mintKey(router)).token
+    const response = await router(new Request(`https://router.test${path}`, { headers: bearer(token) }))
+
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({ strata: { tags: ['v0.2.29'], desired: 'v0.2.29' } })
+  })
+
+  it.each([
+    { path: '/admin/runtime-versions', method: 'POST' },
+    { path: '/api/v1/runtime-versions', method: 'PUT' }
+  ])('rejects an unknown Strata tag at $path without persisting sibling selections', async ({ path, method }) => {
+    const { router } = routerFixture({ releasesFetcher: releasesFetcher(['b9900']) })
+    const token = method === 'POST' ? 'admin-secret' : (await mintKey(router)).token
+    const url = `https://router.test${path}`
+    const getVersions = async () => {
+      const response = await router(new Request(url, { headers: bearer(token) }))
+      expect(response.status).toBe(200)
+      return await response.json() as { llamacpp: { desired: string }; strata: { desired: string } }
+    }
+    const initial = await getVersions()
+    const response = await router(new Request(url, {
+      method,
+      headers: { ...bearer(token), 'content-type': 'application/json' },
+      body: JSON.stringify({ llamacpp: 'b9900', strata: 'v9.9.9' })
+    }))
+    const current = await getVersions()
+    expect(response.status).toBe(400)
+    expect(current.llamacpp.desired).toBe(initial.llamacpp.desired)
+    expect(current.strata.desired).toBe('v0.2.29')
+  })
   it('REQ-ADM-033 lists MeshLLM and llama.cpp release tags with defaults selected', async () => {
     const store = new MemoryStore()
     const response = await handleRuntimeVersionsList(new Request('https://router.test/admin/runtime-versions'), store, releasesFetcher(['v0.73.0', 'b9912']))
@@ -50,8 +86,8 @@ describe('runtime binary version management', () => {
     const body = await response.json() as { ok: boolean; desired: { meshllm: string; llamacpp: string } }
 
     expect(response.status).toBe(200)
-    expect(body).toEqual({ ok: true, desired: { meshllm: 'v0.73.0', llamacpp: 'b9900', vllm: DEFAULT_VLLM_VERSION } })
-    expect(await desiredRuntimeVersions(store)).toEqual({ meshllm: 'v0.73.0', llamacpp: 'b9900', vllm: DEFAULT_VLLM_VERSION })
+    expect(body).toEqual({ ok: true, desired: { meshllm: 'v0.73.0', llamacpp: 'b9900', vllm: DEFAULT_VLLM_VERSION, strata: 'v0.2.29' } })
+    expect(await desiredRuntimeVersions(store)).toEqual({ meshllm: 'v0.73.0', llamacpp: 'b9900', vllm: DEFAULT_VLLM_VERSION, strata: 'v0.2.29' })
     expect(store.audit.find((event) => event.type === 'runtime_versions_selected')).toMatchObject({ actor: 'admin:test', detail: { meshllm: 'v0.73.0', llamacpp: 'b9900' } })
   })
 
@@ -73,7 +109,7 @@ describe('runtime binary version management', () => {
     const response = await handleRuntimeVersionsSelect(selectRequest({ meshllm: 'v9.9.9' }), store, releasesFetcher([]))
 
     expect(response.status).toBe(400)
-    expect(await desiredRuntimeVersions(store)).toEqual({ meshllm: DEFAULT_MESHLLM_VERSION, llamacpp: DEFAULT_LLAMACPP_VERSION, vllm: DEFAULT_VLLM_VERSION })
+    expect(await desiredRuntimeVersions(store)).toEqual({ meshllm: DEFAULT_MESHLLM_VERSION, llamacpp: DEFAULT_LLAMACPP_VERSION, vllm: DEFAULT_VLLM_VERSION, strata: 'v0.2.29' })
     expect(store.audit.some((event) => event.type === 'runtime_versions_selected')).toBe(false)
   })
 
@@ -98,7 +134,7 @@ describe('runtime binary version management', () => {
 
     expect(response.status).toBe(200)
     expect(body.ok).toBe(true)
-    expect(body.desiredRuntimeVersions).toEqual({ meshllm: 'v0.73.0', llamacpp: 'b9900', vllm: DEFAULT_VLLM_VERSION })
+    expect(body.desiredRuntimeVersions).toEqual({ meshllm: 'v0.73.0', llamacpp: 'b9900', vllm: DEFAULT_VLLM_VERSION, strata: 'v0.2.29' })
   })
 
   it('REQ-NODE-014 defaults the active source to the fork when configured, upstream when not', async () => {
@@ -167,7 +203,7 @@ describe('runtime binary version management', () => {
 
     expect(listed.status).toBe(200)
     expect(updated.status).toBe(200)
-    expect(await desiredRuntimeVersions(store)).toEqual({ meshllm: 'v0.73.0', llamacpp: 'b9900', vllm: 'v0.28.0' })
+    expect(await desiredRuntimeVersions(store)).toEqual({ meshllm: 'v0.73.0', llamacpp: 'b9900', vllm: 'v0.28.0', strata: 'v0.2.29' })
     expect(store.audit.find((event) => event.type === 'runtime_versions_selected')?.actor).toMatch(/^automation:/)
   })
 })

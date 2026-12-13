@@ -7,7 +7,7 @@
 import { ADMIN_UI_AGENT_VERSION, ADMIN_UI_RUNTIME_VERSION, adminUiHtml } from './admin-ui'
 import { dashboardHarness, resetDashboardEnvironment, statusFixture } from './admin-ui-test-support'
 import { descendants } from './admin-ui-harness'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 describe('settings, API keys and version control contracts', () => {
   afterEach(resetDashboardEnvironment)
@@ -112,6 +112,237 @@ describe('settings, API keys and version control contracts', () => {
     const call = harness.fetchCalls.find((entry) => entry.path === '/admin/runtime-versions' && entry.init?.method === 'POST')
     expect(call, 'saving runtime versions posts the vllm selection too').toBeDefined()
     expect(JSON.parse(String(call?.init?.body))).toMatchObject({ vllm: 'v0.27.0' })
+  })
+
+  it('REQ-ADM-033 renders Strata bundle tags and applies the selection with the other runtime versions', async () => {
+    const harness = await dashboardHarness({ respond: (path, init) => {
+      if (path !== '/admin/runtime-versions') return undefined
+      if (init?.method === 'POST') return Response.json({ ok: true })
+      return Response.json({
+        meshllm: { tags: ['v0.73.0'], desired: 'v0.73.0', stale: false },
+        llamacpp: { tags: ['b9912'], desired: 'b9912', stale: false },
+        vllm: { tags: ['v0.27.1'], desired: 'v0.27.1', stale: false },
+        strata: { tags: ['v0.2.29', 'v0.2.28'], desired: 'v0.2.29', stale: false, freshForMs: 600_000 }
+      })
+    } })
+
+    const select = harness.byId('runtime-strata-version-select')
+    expect(select.disabled).toBe(false)
+    expect(select.children.filter((option) => option.tagName === 'option').map((option) => option.value)).toEqual(['v0.2.29', 'v0.2.28'])
+    expect(select.value).toBe('v0.2.29')
+    select.value = 'v0.2.28'
+    await harness.clickAction('runtime-versions-set', { out: 'runtime-version-output' })
+    await harness.flush(3)
+
+    const call = harness.fetchCalls.find((entry) => entry.path === '/admin/runtime-versions' && entry.init?.method === 'POST')
+    expect(call, 'the existing apply action saves all four selections').toBeDefined()
+    expect(JSON.parse(String(call?.init?.body))).toEqual({ meshllm: 'v0.73.0', llamacpp: 'b9912', vllm: 'v0.27.1', strata: 'v0.2.28' })
+  })
+
+  it('REQ-ADM-033 shows an unavailable desired Strata release without applying a fallback', async () => {
+    const harness = await dashboardHarness({ respond: (path, init) => {
+      if (path !== '/admin/runtime-versions') return undefined
+      if (init?.method === 'POST') return Response.json({ ok: true })
+      return Response.json({
+        meshllm: { tags: ['v0.73.0'], desired: 'v0.73.0', stale: false },
+        llamacpp: { tags: ['b9912'], desired: 'b9912', stale: false },
+        vllm: { tags: ['v0.27.1'], desired: 'v0.27.1', stale: false },
+        strata: { tags: ['v0.2.29'], desired: 'v0.2.28', stale: true }
+      })
+    } })
+    const select = harness.byId(ADMIN_UI_RUNTIME_VERSION.strataSelectId)
+    expect(select.children.find((option) => option.value === select.value)?.textContent).toBe('v0.2.28 (unavailable)')
+    await harness.clickAction('runtime-versions-set', { out: 'runtime-version-output' })
+    const saved = harness.fetchCalls.find((entry) => entry.path === '/admin/runtime-versions' && entry.init?.method === 'POST')
+    expect(JSON.parse(String(saved?.init?.body))).not.toHaveProperty('strata')
+  })
+
+  it('REQ-ADM-033 keeps stale Strata alternatives visible without applying them', async () => {
+    const baseline = 'v0.2.29'
+    const desired = 'v0.2.28'
+    const alternate = 'v0.2.27'
+    const harness = await dashboardHarness({ respond: (path, init) => {
+      if (path !== '/admin/runtime-versions') return undefined
+      if (init?.method === 'POST') {
+        const body = JSON.parse(String(init.body))
+        return body.strata === undefined || body.strata === baseline
+          ? Response.json({ ok: true }) : Response.json({ error: 'unknown_strata_version' }, { status: 400 })
+      }
+      return Response.json({
+        llamacpp: { tags: ['b9912', 'b9900'], desired: 'b9912', stale: false },
+        strata: { tags: [baseline, desired, alternate], desired, stale: true }
+      })
+    } })
+    const select = harness.byId(ADMIN_UI_RUNTIME_VERSION.strataSelectId)
+    const selected = select.children.find((option) => option.value === select.value)
+    expect.soft(selected?.textContent).toContain(desired)
+    expect.soft(selected?.disabled).toBe(true)
+    expect.soft(select.children.find((option) => option.textContent.includes(alternate))?.disabled).toBe(true)
+    expect.soft(select.children.find((option) => option.value === baseline)?.disabled).toBe(false)
+    expect.soft(select.disabled).toBe(false)
+
+    harness.byId(ADMIN_UI_RUNTIME_VERSION.llamacppSelectId).value = 'b9900'
+    await harness.clickAction('runtime-versions-set', { out: 'runtime-version-output' })
+    expect.soft(harness.byId('runtime-version-output').textContent).toBe('Runtime versions saved.')
+    select.value = baseline
+    await harness.clickAction('runtime-versions-set', { out: 'runtime-version-output' })
+    const writes = harness.fetchCalls.filter((entry) => entry.path === '/admin/runtime-versions' && entry.init?.method === 'POST')
+    expect(writes.map((entry) => JSON.parse(String(entry.init?.body)))).toEqual([
+      { llamacpp: 'b9900' }, { llamacpp: 'b9900', strata: baseline }
+    ])
+  })
+
+  it.each([
+    { offset: 0, rollback: 0, sleep: 0 }, { offset: -60_000, rollback: 0, sleep: 0 },
+    { offset: 60_000, rollback: 0, sleep: 0 }, { offset: 0, rollback: 500, sleep: 0 },
+    { offset: 0, rollback: 3_000, sleep: 4_000 }
+  ])('REQ-ADM-033 omits an expired Strata choice across repeated applies (offset $offset ms, rollback $rollback ms, sleep $sleep ms)', async ({ offset, rollback, sleep }) => {
+    const baseline = 'v0.2.29'
+    const alternate = 'v0.2.28'
+    const fetchedAt = Date.UTC(2026, 11, 6)
+    const expiresAt = fetchedAt + 10 * 60 * 1000
+    const requestedAt = expiresAt - 1_000 - sleep
+    let workerTime = requestedAt
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(workerTime + offset)
+    const monotonic = vi.spyOn(performance, 'now').mockReturnValue(0)
+    let savedStrata = baseline
+    const harness = await dashboardHarness({ respond: (path, init) => {
+      if (path !== '/admin/runtime-versions') return undefined
+      if (init?.method === 'POST') {
+        const body = JSON.parse(String(init.body))
+        if (body.strata === alternate && workerTime >= expiresAt) return Response.json({ error: 'unknown_strata_version' }, { status: 400 })
+        if (body.strata) savedStrata = body.strata
+        return Response.json({ ok: true, desired: { strata: savedStrata } })
+      }
+      const response = Response.json({
+        llamacpp: { tags: ['b9912', 'b9900'], desired: 'b9912', stale: false },
+        strata: { tags: [baseline, alternate], desired: savedStrata, fetchedAt, freshForMs: Math.max(0, expiresAt - workerTime), stale: workerTime >= expiresAt }
+      })
+      // Sleep after the Worker generated its response but before the picker renders.
+      if (sleep && workerTime === requestedAt) {
+        workerTime += sleep
+        clock.mockReturnValue(workerTime + offset)
+      }
+      return response
+    } })
+    const strata = harness.byId(ADMIN_UI_RUNTIME_VERSION.strataSelectId)
+    const llama = harness.byId(ADMIN_UI_RUNTIME_VERSION.llamacppSelectId)
+    const apply = () => harness.clickAction('runtime-versions-set', { out: 'runtime-version-output' })
+    expect(strata.value).toBe(baseline)
+    expect.soft(strata.children.find((option) => option.value === alternate)?.disabled).toBe(false)
+    strata.value = alternate
+    await apply()
+    expect(savedStrata).toBe(alternate)
+
+    await harness.click(harness.query('[data-nav="settings"]'))
+    llama.value = 'b9900'
+    await harness.click(harness.query('[data-nav="overview"]'))
+    expect(harness.byId('settings').dataset.active).toBe('false')
+    workerTime = expiresAt
+    clock.mockReturnValue(workerTime + offset - rollback)
+    monotonic.mockReturnValue(1_000)
+    await harness.click(harness.query('[data-nav="settings"]'))
+    expect(harness.byId('settings').dataset.active).toBe('true')
+    const expectExpiredSelection = () => {
+      const selected = strata.children.find((option) => option.value === strata.value)
+      expect.soft(selected?.textContent).toContain(alternate)
+      expect.soft(selected?.disabled).toBe(true)
+    }
+    await apply()
+    expectExpiredSelection()
+    expect.soft(strata.children.find((option) => option.value === baseline)?.disabled).toBe(false)
+    expect.soft(harness.byId('runtime-version-output').textContent).toContain('Runtime versions saved.')
+    llama.value = 'b9912'
+    await apply()
+    expectExpiredSelection()
+    expect.soft(savedStrata).toBe(alternate)
+    strata.value = baseline
+    await apply()
+    const writes = harness.fetchCalls.filter((entry) => entry.path === '/admin/runtime-versions' && entry.init?.method === 'POST')
+    expect(writes.map((entry) => JSON.parse(String(entry.init?.body)))).toEqual([
+      { llamacpp: 'b9912', strata: alternate }, { llamacpp: 'b9900' }, { llamacpp: 'b9912' }, { llamacpp: 'b9912', strata: baseline }
+    ])
+  })
+
+  it('REQ-ADM-033 preserves a baseline chosen before leaving Settings across expiry', async () => {
+    const baseline = 'v0.2.29'
+    const alternate = 'v0.2.28'
+    const now = Date.UTC(2026, 11, 6)
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+    // The monotonic clock can pause during device sleep.
+    vi.spyOn(performance, 'now').mockReturnValue(0)
+    const harness = await dashboardHarness({ respond: (path, init) => {
+      if (path !== '/admin/runtime-versions') return undefined
+      if (init?.method === 'POST') return Response.json({ ok: true })
+      return Response.json({
+        llamacpp: { tags: ['b9912', 'b9900'], desired: 'b9912', stale: false },
+        strata: { tags: [baseline, alternate], desired: alternate, stale: false, freshForMs: 1_000 }
+      })
+    } })
+    const strata = harness.byId(ADMIN_UI_RUNTIME_VERSION.strataSelectId)
+    expect(strata.value).toBe(alternate)
+    await harness.click(harness.query('[data-nav="settings"]'))
+    strata.value = baseline
+    harness.byId(ADMIN_UI_RUNTIME_VERSION.llamacppSelectId).value = 'b9900'
+    await harness.click(harness.query('[data-nav="overview"]'))
+    expect(harness.byId('settings').dataset.active).toBe('false')
+    clock.mockReturnValue(now + 1_000)
+    await harness.click(harness.query('[data-nav="settings"]'))
+    expect(harness.byId('settings').dataset.active).toBe('true')
+    await harness.clickAction('runtime-versions-set', { out: 'runtime-version-output' })
+    expect(strata.value).toBe(baseline)
+    expect(strata.children.find((option) => option.value === alternate)?.disabled).toBe(true)
+    const write = harness.fetchCalls.find((entry) => entry.path === '/admin/runtime-versions' && entry.init?.method === 'POST')
+    expect(JSON.parse(String(write?.init?.body))).toEqual({ llamacpp: 'b9900', strata: baseline })
+  })
+
+  it('REQ-ADM-033 does not send an empty runtime update on repeated Apply', async () => {
+    const fetchedAt = Date.UTC(2026, 11, 6)
+    const expiresAt = fetchedAt + 10 * 60 * 1000
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(expiresAt - 1)
+    const harness = await dashboardHarness({ respond: (path, init) => {
+      if (path !== '/admin/runtime-versions') return undefined
+      if (init?.method === 'POST') return Response.json({ error: 'invalid_runtime_versions' }, { status: 400 })
+      return Response.json({ strata: { tags: ['v0.2.29', 'v0.2.28'], desired: 'v0.2.28', fetchedAt, freshForMs: 1, stale: false } })
+    } })
+    clock.mockReturnValue(expiresAt)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await harness.clickAction('runtime-versions-set', { out: 'runtime-version-output' })
+      expect.soft(harness.byId('runtime-version-output').textContent).toContain('No runtime versions changed.')
+    }
+    expect(harness.fetchCalls.some((entry) => entry.path === '/admin/runtime-versions' && entry.init?.method === 'POST')).toBe(false)
+  })
+
+  it('REQ-ADM-033 shows off-page desired legacy versions and applies Strata without submitting them', async () => {
+    const harness = await dashboardHarness({ respond: (path, init) => {
+      if (path !== '/admin/runtime-versions') return undefined
+      if (init?.method === 'POST') return Response.json({ ok: true })
+      return Response.json({
+        meshllm: { tags: ['v0.73.0'], desired: 'v0.70.0', stale: false },
+        llamacpp: { tags: ['b9912'], desired: 'b9800', stale: false },
+        vllm: { tags: ['v0.27.1'], desired: 'v0.26.0', stale: false },
+        strata: { tags: ['v0.2.29', 'v0.2.28'], desired: 'v0.2.29', stale: false, freshForMs: 600_000 }
+      })
+    } })
+    const legacy = [
+      [ADMIN_UI_RUNTIME_VERSION.meshllmSelectId, 'v0.70.0'],
+      [ADMIN_UI_RUNTIME_VERSION.llamacppSelectId, 'b9800'],
+      [ADMIN_UI_RUNTIME_VERSION.vllmSelectId, 'v0.26.0']
+    ] as const
+    const selectedLabel = (id: string) => {
+      const select = harness.byId(id)
+      return select.children.find((option) => option.tagName === 'option' && option.value === select.value)?.textContent
+    }
+    for (const [id, desired] of legacy) expect.soft(selectedLabel(id) ?? '').toContain(desired)
+
+    harness.byId(ADMIN_UI_RUNTIME_VERSION.strataSelectId).value = 'v0.2.28'
+    await harness.clickAction('runtime-versions-set', { out: 'runtime-version-output' })
+    await harness.flush(3)
+
+    const saved = harness.fetchCalls.find((entry) => entry.path === '/admin/runtime-versions' && entry.init?.method === 'POST')
+    expect(saved).toBeDefined()
+    expect.soft(JSON.parse(String(saved?.init?.body))).toEqual({ strata: 'v0.2.28' })
+    expect(harness.byId('runtime-version-output').textContent).toBe('Runtime versions saved.')
   })
 
   it('REQ-NODE-014 renders the MeshLLM binary source selector and switches source on change', async () => {

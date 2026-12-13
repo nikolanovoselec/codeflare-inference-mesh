@@ -68,24 +68,35 @@ export const CLIENT_EVENTS = `\
   document.addEventListener('input', (event) => {
     const search = event.target.closest('[data-node-search]');
     if (search) applyNodeSearch(search.value);
+    if (event.target.id === 'model-add-ref') applyModelAddContext();
   });
   // Contextual model guidance: single serving shows GGUF files, split shows layer
   // packages + the prepare guide, and the vLLM runtime shows plain-repository
   // guidance (CSS keys off the dataset). The reference example follows the same
   // context so the placeholder never demonstrates a format the server rejects.
   // REQ-ADM-025.
+  let modelAddReference = readInput('model-add-ref');
   function applyModelAddContext() {
     const mode = byId('model-add-mode');
     const runtime = byId('model-add-runtime');
     const split = !!mode && mode.value === 'split';
-    const key = split ? 'split' : (runtime && runtime.value === 'vllm' ? 'vllm' : 'single');
+    const key = split ? 'split' : (runtime && ['vllm', 'strata'].includes(runtime.value) ? runtime.value : 'single');
     const sources = byId('model-add-sources');
     if (sources) sources.dataset.modelSources = key;
     const ref = byId('model-add-ref');
-    if (ref) ref.placeholder = key === 'vllm' ? 'e.g. Qwen/Qwen3.8-27B-FP8' : 'e.g. unsloth/Qwen3-14B-GGUF:Q4_K_M';
+    if (ref) ref.placeholder = key === 'vllm' ? 'e.g. Qwen/Qwen3.8-27B-FP8' : key === 'strata' ? 'e.g. qwen4-35b-a3b:UD-IQ4_XS' : 'e.g. unsloth/Qwen3-14B-GGUF:Q4_K_M';
+    const reference = readInput('model-add-ref');
+    if (reference !== modelAddReference) {
+      const input = byId('model-add-revision');
+      if (input) input.value = '';
+      modelAddReference = reference;
+    }
+    const revision = byId('model-add-revision-field');
+    if (revision) revision.hidden = key !== 'strata' || !reference.includes('/');
   }
 
   document.addEventListener('change', (event) => {
+    if (event.target.id === 'model-add-ref') { applyModelAddContext(); return; }
     const search = event.target.closest('[data-node-search]');
     if (search) { applyNodeSearch(search.value); return; }
     const installer = event.target.closest('[data-installer-platform]');

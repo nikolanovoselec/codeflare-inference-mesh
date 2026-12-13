@@ -52,6 +52,7 @@ var runtimeSpecs = map[string]runtimeSpec{
 	"meshllm":  {start: startMeshRuntimeManager, restart: restartMeshRuntime},
 	"llamacpp": {start: startLlamaCppRuntime, restart: restartLlamaCppRuntime},
 	"vllm":     {start: startVllmRuntime, restart: restartVllmRuntime},
+ "strata": {start: startStrataRuntime, restart: restartStrataRuntime},
 }
 
 // effectiveRuntimeKind resolves a profile's runtime kind the way launch dispatch
@@ -74,8 +75,8 @@ func startRuntimeForProfile(ctx context.Context, cfg agent.Config, profile agent
 }
 
 func startLlamaCppRuntime(ctx context.Context, cfg agent.Config, profile agent.ModelProfile, _ *agent.MeshBootstrap) (agent.RuntimeManager, string, error) {
-	binaryPath, backend, installError := llamaCppBinaryPath(cfg)
-	manager := agent.NewLlamaCppManager(llamaCppInput(profile, binaryPath, cfg.DataDir, backend))
+	input, installError := llamaCppInput(profile, cfg)
+	manager := agent.NewLlamaCppManager(input)
 	if err := manager.Start(ctx); err != nil && !errors.Is(err, agent.ErrRuntimeDependencyMissing) {
 		return nil, installError, err
 	}
@@ -107,7 +108,11 @@ func vllmBinaryPath(ctx context.Context, cfg agent.Config) (string, string) {
 }
 
 func startMeshRuntimeManager(ctx context.Context, cfg agent.Config, profile agent.ModelProfile, bootstrap *agent.MeshBootstrap) (agent.RuntimeManager, string, error) {
-	return startMeshRuntime(ctx, cfg, profile, bootstrap)
+	manager, installError, err := startMeshRuntime(ctx, cfg, profile, bootstrap)
+	if err != nil {
+		return nil, installError, err
+	}
+	return manager, installError, nil
 }
 
 // startMeshRuntime provisions the selected mesh-llm binary and starts the
@@ -115,12 +120,8 @@ func startMeshRuntimeManager(ctx context.Context, cfg agent.Config, profile agen
 // never eligible: the manager reports dependency-missing and the install
 // error rides heartbeat metrics as the last error.
 func startMeshRuntime(ctx context.Context, cfg agent.Config, profile agent.ModelProfile, bootstrap *agent.MeshBootstrap) (*agent.MeshLLMManager, string, error) {
-	binaryPath, installErr := agent.EnsureMeshLLMVersion(cfg.DataDir, cfg.MeshLLMFlavor, cfg.MeshLLMAllowUnpinned, cfg.RuntimeVersions.MeshLLM, agent.WithMeshLLMRepository(cfg.RuntimeVersions.MeshLLMRepository))
-	installError := ""
-	if installErr != nil {
-		installError = installErr.Error()
-	}
-	manager := agent.NewMeshLLMManager(meshRenderInput(profile, cfg), profile.ContextWindow, cfg.DataDir, binaryPath)
+	input, binaryPath, installError := provisionMeshRuntime(profile, cfg)
+	manager := agent.NewMeshLLMManager(input, profile.ContextWindow, cfg.DataDir, binaryPath)
 	manager.ApplyBootstrap(bootstrap)
 	if err := manager.Start(ctx); err != nil && !errors.Is(err, agent.ErrRuntimeDependencyMissing) {
 		return nil, installError, err
@@ -128,20 +129,31 @@ func startMeshRuntime(ctx context.Context, cfg agent.Config, profile agent.Model
 	return manager, installError, nil
 }
 
-func llamaCppInput(profile agent.ModelProfile, binaryPath string, dataDir string, backend string) agent.LlamaCppInput {
-	return agent.LlamaCppInput{ProfileID: profile.ID, ProfileVersion: profile.Version, UpstreamModel: profile.UpstreamModel, Settings: profile.LlamaCpp, BinaryPath: binaryPath, Backend: backend, DataDir: dataDir}
+func provisionMeshRuntime(profile agent.ModelProfile, cfg agent.Config) (agent.MeshLLMRenderInput, string, string) {
+	binaryPath, installedVersion, err := agent.ProvisionMeshLLM(cfg.DataDir, cfg.MeshLLMFlavor, cfg.MeshLLMAllowUnpinned, cfg.RuntimeVersions.MeshLLM, agent.WithMeshLLMRepository(cfg.RuntimeVersions.MeshLLMRepository))
+	input := meshRenderInput(profile, cfg)
+	if err != nil {
+		return input, binaryPath, err.Error()
+	}
+	input.InstalledVersion = installedVersion
+	return input, binaryPath, ""
 }
 
-func llamaCppBinaryPath(cfg agent.Config) (string, string, string) {
+func llamaCppInput(profile agent.ModelProfile, cfg agent.Config) (agent.LlamaCppInput, string) {
+	binaryPath, backend, installedVersion, installError := llamaCppBinaryPath(cfg)
+	return agent.LlamaCppInput{ProfileID: profile.ID, ProfileVersion: profile.Version, UpstreamModel: profile.UpstreamModel, Settings: profile.LlamaCpp, BinaryPath: binaryPath, Backend: backend, DataDir: cfg.DataDir, InstalledVersion: installedVersion}, installError
+}
+
+func llamaCppBinaryPath(cfg agent.Config) (binaryPath, backend, installedVersion, installError string) {
 	if override := strings.TrimSpace(cfg.LlamaCppBinaryPath); override != "" {
-		return override, "unknown", ""
+		return override, "unknown", "", ""
 	}
-	binaryPath, installErr := agent.EnsureLlamaCpp(cfg.DataDir, cfg.RuntimeVersions.LlamaCpp)
-	backend := managedLlamaCppBackend(cfg.DataDir, binaryPath)
-	if installErr != nil {
-		return binaryPath, backend, installErr.Error()
+	binaryPath, installedVersion, err := agent.ProvisionLlamaCpp(cfg.DataDir, cfg.RuntimeVersions.LlamaCpp)
+	backend = managedLlamaCppBackend(cfg.DataDir, binaryPath)
+	if err != nil {
+		return binaryPath, backend, "", err.Error()
 	}
-	return binaryPath, backend, ""
+	return binaryPath, backend, installedVersion, ""
 }
 
 func managedLlamaCppBackend(dataDir string, binaryPath string) string {
@@ -221,4 +233,17 @@ func meshFlavorFlag(cfg agent.Config) string {
 		return "cuda"
 	}
 	return flavor
+}
+
+func startStrataRuntime(ctx context.Context, cfg agent.Config, profile agent.ModelProfile, _ *agent.MeshBootstrap) (agent.RuntimeManager, string, error) {
+ manager := agent.NewStrataManagerForRelease(profile, cfg.DataDir, cfg.RuntimeVersions.Strata)
+ if err := manager.Start(ctx); err != nil { return nil, "", err }
+ return manager, "", nil
+}
+
+func restartStrataRuntime(ctx context.Context, cfg agent.Config, profile agent.ModelProfile, manager agent.RuntimeManager) (string, error) {
+ direct, ok := manager.(*agent.StrataManager)
+ if !ok { return "", fmt.Errorf("no restart path for Strata manager") }
+ if !direct.MatchesRelease(cfg.RuntimeVersions.Strata) { return "", fmt.Errorf("Strata release change requires a replacement manager") }
+ return "", direct.RestartWithProfile(ctx, profile)
 }

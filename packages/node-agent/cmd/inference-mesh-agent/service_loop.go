@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nikolanovoselec/codeflare-inference-mesh/packages/node-agent/internal/agent"
@@ -45,9 +46,13 @@ type agentUpdater interface {
 // metrics assembly, the heartbeat exchange, desired-profile and mesh
 // bootstrap reconciliation, and the router-driven self-update.
 type serviceLoop struct {
-	configPath string
-	stateMu    *sync.RWMutex
-	cfg        *agent.Config
+	serviceCtx          context.Context
+	strataDeactivated   atomic.Bool
+	configPath          string
+	stateMu             *sync.RWMutex
+	cfg                 *agent.Config
+	assignmentEpoch     uint64 // guarded by stateMu; invalidates pending Strata restarts
+	restoredStrataEpoch uint64 // guarded by stateMu; protects an in-place recovery from stale cleanup
 	// manager is the CURRENT runtime manager. Runtime-mode switches replace it, so
 	// every consumer (dashboard, proxy, controls, shutdown) must go through
 	// currentManager()/setManager — a startup-captured copy goes stale and reports
@@ -72,10 +77,12 @@ type serviceLoop struct {
 	// cudaAvailable capability field; nil means the real probe. REQ-NODE-016.
 	cudaProbe func() bool
 
-	restartMu      sync.Mutex
-	restartPending bool
-	updateMu       sync.Mutex
-	updateError    string
+	restartMu              sync.Mutex
+	restartPending         bool
+	pendingRuntimeVersions runtimeVersionChanges // guarded by restartMu
+
+	updateMu    sync.Mutex
+	updateError string
 
 	// A failing heartbeat is the node's lifeline going dark: it is recorded for the
 	// local dashboard and logged to errLog on every change, never swallowed. errLog
@@ -84,8 +91,11 @@ type serviceLoop struct {
 	lastHeartbeatError string
 	errLog             io.Writer
 
-	lastReloadNonce string
-	lastMetrics     agent.NodeMetrics
+	// Heartbeat-owned Force Reload survives a busy slot until an eligible
+	// restart accepts it.
+	pendingReloadNonce string
+	lastReloadNonce    string
+	lastMetrics        agent.NodeMetrics
 
 	meshWaitSelfHealKey   string
 	meshWaitSelfHealTicks int
@@ -144,7 +154,8 @@ func (s *serviceLoop) setManager(manager agent.RuntimeManager, installError stri
 func (s *serviceLoop) dashboardStatus(version string) agent.DashboardStatus {
 	current := s.currentConfig()
 	manager, installError := s.managerSnapshot()
-	metrics := s.telemetry.Snapshot(runtimeMetrics(manager, s.loadState, current, s.activeRequests.Value(), installError))
+	metrics := runtimeMetrics(manager, s.loadState, current, s.activeRequests.Value(), installError)
+ if metrics.RuntimeKind != "strata" { metrics=s.telemetry.Snapshot(metrics) }
 	return agent.DashboardStatus{Config: current, Metrics: metrics, RuntimeState: metrics.RuntimeState, Version: version, LastHeartbeatError: s.currentHeartbeatError()}
 }
 
@@ -153,10 +164,7 @@ func (s *serviceLoop) dashboardStatus(version string) agent.DashboardStatus {
 type currentRuntimeController struct{ loop *serviceLoop }
 
 func (c *currentRuntimeController) Start(ctx context.Context) error {
-	if m := c.loop.currentManager(); m != nil {
-		return m.Start(ctx)
-	}
-	return nil
+	return c.loop.startCurrentRuntime(ctx, c.loop.currentManager())
 }
 
 func (c *currentRuntimeController) Stop(ctx context.Context) error {
@@ -167,10 +175,84 @@ func (c *currentRuntimeController) Stop(ctx context.Context) error {
 }
 
 func (c *currentRuntimeController) Restart(ctx context.Context) error {
-	if m := c.loop.currentManager(); m != nil {
+	m := c.loop.currentManager()
+	if m == nil {
+		return nil
+	}
+	direct, ok := m.(*agent.StrataManager)
+	if !ok {
 		return m.Restart(ctx)
 	}
-	return nil
+	return c.loop.restartStrataFromDashboard(ctx, direct)
+}
+
+func (s *serviceLoop) restartStrataFromDashboard(requestCtx context.Context, m *agent.StrataManager) error {
+	// Claim the same ownership as heartbeat replacement before touching the
+	// outgoing lifetime. A profile match alone is not enough during a reload.
+	s.stateMu.RLock()
+	if err := requestCtx.Err(); err != nil {
+		s.stateMu.RUnlock()
+		return err
+	}
+	if err := s.serviceCtx.Err(); err != nil {
+		s.stateMu.RUnlock()
+		return err
+	}
+	if !s.strataControlAllowedLocked(m) || !beginRestart(&s.restartMu, &s.restartPending) {
+		s.stateMu.RUnlock()
+		return nil
+	}
+	epoch := s.assignmentEpoch
+	m.SetState("stopping")
+	s.stateMu.RUnlock()
+	defer finishRestart(&s.restartMu, &s.restartPending)
+
+	// Once accepted, the restart belongs to the service, not the HTTP
+	// request. Heartbeats may still supersede it while drain and Stop run.
+	ctx, cancel := s.restartCtx(s.serviceCtx)
+	defer cancel()
+	if err := waitForDrain(ctx, s.activeRequests, m, s.drainTimeout); err != nil && ctx.Err() != nil {
+		return err
+	}
+	s.stateMu.RLock()
+	releaseOwned := m.MatchesRelease(s.cfg.RuntimeVersions.Strata)
+	s.stateMu.RUnlock()
+	if !releaseOwned {
+		return nil // The fleet reconciliation now owns teardown of this release.
+	}
+	stopCtx, stopCancel := context.WithTimeout(ctx, 10*time.Second)
+	err := m.Stop(stopCtx)
+	stopCancel()
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	if epoch != s.assignmentEpoch {
+		s.clearStaleStrataTargetLocked(m)
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	if !s.strataControlAllowedLocked(m) {
+		return nil
+	}
+	return m.Start(ctx)
+}
+
+func (s *serviceLoop) startCurrentRuntime(ctx context.Context, m agent.RuntimeManager) error {
+	if m == nil {
+		return nil
+	}
+	if direct, ok := m.(*agent.StrataManager); ok {
+		// When both locks are needed, acquire stateMu before restartMu.
+		s.stateMu.RLock()
+		defer s.stateMu.RUnlock()
+		s.restartMu.Lock()
+		defer s.restartMu.Unlock()
+		if s.restartPending || !s.strataControlAllowedLocked(direct) {
+			return nil
+		}
+	}
+	return m.Start(ctx)
 }
 
 func (s *serviceLoop) tick(ctx context.Context) {
@@ -218,4 +300,26 @@ func (s *serviceLoop) currentHeartbeatError() string {
 // host GPU tool. Tests inject a fake runner instead.
 func execCommandRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
 	return exec.CommandContext(ctx, name, args...).Output()
+}
+
+func (s *serviceLoop) runtimeTarget() string {
+ manager := s.currentManager()
+ if manager == nil { return "" }
+ if !s.strataControlAllowed(manager) {return ""}
+ return manager.TargetURL()
+}
+
+func (s *serviceLoop) strataControlAllowed(manager agent.RuntimeManager) bool {
+	direct, ok := manager.(*agent.StrataManager)
+	if !ok {
+		return true
+	}
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	return s.strataControlAllowedLocked(direct)
+}
+
+func (s *serviceLoop) strataControlAllowedLocked(manager *agent.StrataManager) bool {
+	profile, selected := agent.SelectedProfile(*s.cfg)
+	return !s.strataDeactivated.Load() && s.currentManager() == manager && selected && manager.MatchesRelease(s.cfg.RuntimeVersions.Strata) && manager.MatchesProfile(profile)
 }

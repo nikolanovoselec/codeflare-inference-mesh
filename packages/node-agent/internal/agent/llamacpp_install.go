@@ -105,6 +105,13 @@ func WithLlamaCppHostCandidates(paths ...string) LlamaCppInstallOption {
 }
 
 func EnsureLlamaCpp(dataDir, version string, opts ...LlamaCppInstallOption) (string, error) {
+	path, _, err := ProvisionLlamaCpp(dataDir, version, opts...)
+	return path, err
+}
+
+// ProvisionLlamaCpp also returns the verified release, if the selected binary
+// matches it. A usable but mismatched host GPU binary has no verified release.
+func ProvisionLlamaCpp(dataDir, version string, opts ...LlamaCppInstallOption) (path, installedVersion string, err error) {
 	if version == "" {
 		version = LlamaCppDefaultVersion
 	}
@@ -123,8 +130,8 @@ func EnsureLlamaCpp(dataDir, version string, opts ...LlamaCppInstallOption) (str
 	}
 
 	binaryName := llamaCppBinaryName(options.goos)
-	if pathBinary, ok := findUsableLlamaCppHostBinary(binaryName, version, options); ok {
-		return pathBinary, nil
+	if pathBinary, confirmed := findUsableLlamaCppHostBinary(binaryName, version, options); pathBinary != "" {
+		return pathBinary, confirmed, nil
 	}
 
 	// The install directory is named after the backend the release archive
@@ -135,7 +142,7 @@ func EnsureLlamaCpp(dataDir, version string, opts ...LlamaCppInstallOption) (str
 	target := llamaCppManagedTarget(dataDir, binaryName, resolved)
 	if _, err := os.Stat(target); err == nil {
 		if out, versionErr := options.queryVersion(target); versionErr == nil && llamaCppVersionMatches(out, version) {
-			return target, nil
+			return target, version, nil
 		}
 	}
 	// Migrate a verified install the agent used to name after the requested
@@ -149,7 +156,7 @@ func EnsureLlamaCpp(dataDir, version string, opts ...LlamaCppInstallOption) (str
 				// and the target directory must not pre-exist for the rename.
 				if err := os.MkdirAll(filepath.Dir(filepath.Dir(target)), 0o700); err == nil {
 					if err := os.Rename(filepath.Dir(legacy), filepath.Dir(target)); err == nil {
-						return target, nil
+						return target, version, nil
 					}
 				}
 			}
@@ -162,24 +169,24 @@ func EnsureLlamaCpp(dataDir, version string, opts ...LlamaCppInstallOption) (str
 	} else {
 		resolved, err := LlamaCppAssetForBackend(version, options.goos, options.goarch, options.backend, options.fetchRelease)
 		if err != nil {
-			return "", fmt.Errorf("%w: %v", ErrRuntimeDependencyMissing, err)
+			return "", "", fmt.Errorf("%w: %v", ErrRuntimeDependencyMissing, err)
 		}
 		asset = resolved
 	}
 	data, err := options.download(asset.URL)
 	if err != nil {
-		return "", fmt.Errorf("%w: download %s: %v", ErrRuntimeDependencyMissing, asset.AssetName, err)
+		return "", "", fmt.Errorf("%w: download %s: %v", ErrRuntimeDependencyMissing, asset.AssetName, err)
 	}
 	if !VerifyBytesSHA256(data, asset.SHA256) {
-		return "", fmt.Errorf("%w: checksum mismatch for %s", ErrRuntimeDependencyMissing, asset.AssetName)
+		return "", "", fmt.Errorf("%w: checksum mismatch for %s", ErrRuntimeDependencyMissing, asset.AssetName)
 	}
 	runtimeFiles, err := extractLlamaCppRuntime(data, asset.AssetName, binaryName)
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrRuntimeDependencyMissing, err)
+		return "", "", fmt.Errorf("%w: %v", ErrRuntimeDependencyMissing, err)
 	}
 	binDir := filepath.Dir(target)
 	if err := os.MkdirAll(binDir, 0o700); err != nil {
-		return "", fmt.Errorf("%w: create bin dir: %v", ErrRuntimeDependencyMissing, err)
+		return "", "", fmt.Errorf("%w: create bin dir: %v", ErrRuntimeDependencyMissing, err)
 	}
 	for name, file := range runtimeFiles {
 		safeName, err := safeArchiveEntryBase(name)
@@ -187,7 +194,7 @@ func EnsureLlamaCpp(dataDir, version string, opts ...LlamaCppInstallOption) (str
 			if err == nil {
 				err = fmt.Errorf("path changed during sanitization")
 			}
-			return "", fmt.Errorf("%w: unsafe llama.cpp runtime file %s: %v", ErrRuntimeDependencyMissing, name, err)
+			return "", "", fmt.Errorf("%w: unsafe llama.cpp runtime file %s: %v", ErrRuntimeDependencyMissing, name, err)
 		}
 		mode := os.FileMode(0o600)
 		if safeName == binaryName {
@@ -195,21 +202,21 @@ func EnsureLlamaCpp(dataDir, version string, opts ...LlamaCppInstallOption) (str
 		}
 		dest, err := safeRuntimeFilePath(binDir, safeName)
 		if err != nil {
-			return "", fmt.Errorf("%w: unsafe llama.cpp runtime file %s: %v", ErrRuntimeDependencyMissing, safeName, err)
+			return "", "", fmt.Errorf("%w: unsafe llama.cpp runtime file %s: %v", ErrRuntimeDependencyMissing, safeName, err)
 		}
 		tmp, err := safeRuntimeFilePath(binDir, safeName+".tmp")
 		if err != nil {
-			return "", fmt.Errorf("%w: unsafe llama.cpp runtime stage file %s: %v", ErrRuntimeDependencyMissing, safeName, err)
+			return "", "", fmt.Errorf("%w: unsafe llama.cpp runtime stage file %s: %v", ErrRuntimeDependencyMissing, safeName, err)
 		}
 		if err := os.WriteFile(tmp, file, mode); err != nil {
-			return "", fmt.Errorf("%w: stage llama.cpp runtime file %s: %v", ErrRuntimeDependencyMissing, safeName, err)
+			return "", "", fmt.Errorf("%w: stage llama.cpp runtime file %s: %v", ErrRuntimeDependencyMissing, safeName, err)
 		}
 		if err := os.Rename(tmp, dest); err != nil {
 			_ = os.Remove(tmp)
-			return "", fmt.Errorf("%w: install llama.cpp runtime file %s: %v", ErrRuntimeDependencyMissing, safeName, err)
+			return "", "", fmt.Errorf("%w: install llama.cpp runtime file %s: %v", ErrRuntimeDependencyMissing, safeName, err)
 		}
 	}
-	return target, nil
+	return target, version, nil
 }
 
 func LlamaCppAssetFor(version, goos, goarch string, fetchRelease func(version string) ([]LlamaCppReleaseAsset, error)) (LlamaCppAsset, error) {
@@ -339,7 +346,7 @@ func ResolvedLlamaCppBackend(goos, goarch, requested string) string {
 	}
 }
 
-func findUsableLlamaCppHostBinary(binaryName string, version string, options llamaCppInstallOptions) (string, bool) {
+func findUsableLlamaCppHostBinary(binaryName string, version string, options llamaCppInstallOptions) (path, installedVersion string) {
 	seen := map[string]bool{}
 	usableFallback := ""
 	try := func(candidate string) (string, bool) {
@@ -362,18 +369,18 @@ func findUsableLlamaCppHostBinary(binaryName string, version string, options lla
 	}
 	if pathBinary, err := options.lookPath(binaryName); err == nil {
 		if candidate, ok := try(pathBinary); ok {
-			return candidate, true
+			return candidate, version
 		}
 	}
 	for _, candidate := range options.hostCandidates {
 		if candidate, ok := try(candidate); ok {
-			return candidate, true
+			return candidate, version
 		}
 	}
 	if usableFallback != "" && shouldPreferUsableHostLlama(options.backend) {
-		return usableFallback, true
+		return usableFallback, ""
 	}
-	return "", false
+	return "", ""
 }
 
 func shouldPreferUsableHostLlama(backend string) bool {

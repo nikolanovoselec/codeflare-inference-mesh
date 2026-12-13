@@ -16,6 +16,7 @@
 - [Runtime exits with `libcudart.so.<N>: cannot open shared object file`](#runtime-exits-with-libcudartson-cannot-open-shared-object-file)
 - [Peer count stays at one](#peer-count-stays-at-one)
 - [Model never appears in ready models](#model-never-appears-in-ready-models)
+- [Strata model deployment fails](#strata-model-deployment-fails)
 - [Direct llama.cpp model fails to load (`failed to load model`)](#direct-llamacpp-model-fails-to-load-failed-to-load-model)
 - [vLLM model never schedules or reports dependency-missing](#vllm-model-never-schedules-or-reports-dependency-missing)
 - [Requests fail briefly after mesh rotation](#requests-fail-briefly-after-mesh-rotation)
@@ -25,7 +26,7 @@
 - [AI Gateway sync fails with an actionable message](#ai-gateway-sync-fails-with-an-actionable-message)
 - [Clients get "Model execution failed" from the dynamic route while the playground works](#clients-get-model-execution-failed-from-the-dynamic-route-while-the-playground-works)
 - [Requests return 429 rate_limited](#requests-return-429-rate_limited)
-- [Update staging checksum mismatch](#update-staging-checksum-mismatch)
+- [Agent update checksum mismatch](#agent-update-checksum-mismatch)
 - [Source anchors and specification backlinks](#source-anchors-and-specification-backlinks)
 
 ## AI Gateway returns authentication errors
@@ -76,6 +77,8 @@
 
 **Fix:** Use the request ID to inspect admin status, then start another compatible node, reactivate a deactivated one (see [Node stays orange and serves nothing](#node-stays-orange-and-serves-nothing)), or switch the public alias to a ready fallback profile. A `502 node_unreachable` instead points at WARP reachability; see [Worker cannot reach node](#worker-cannot-reach-node). ([REQ-SCH-005](../../sdd/spec/state-scheduling.md)) ([REQ-RUN-004](../../sdd/spec/runtime-profiles.md)) ([REQ-SCH-002](../../sdd/spec/state-scheduling.md))
 
+If the console **Speed Test** reports that no machine is ready, check the selected model’s deployment status, then open the machine drawer. Keep the request ID shown with the error. For Strata, see [Strata model deployment fails](#strata-model-deployment-fails). ([REQ-ADM-019](../../sdd/spec/setup-admin.md#req-adm-019-console-error-affordances))
+
 ## Node stays orange and serves nothing
 
 **Symptom:** A node shows online and heartbeats normally, but its status reads deactivated (orange/yellow), it runs no `mesh-llm` process, and it is never selected for inference.
@@ -112,9 +115,9 @@
 
 **Symptom:** Admin status shows a node with runtime state `dependency-missing`, and the node is not selected for requests.
 
-**Cause:** The agent could not install or find the pinned `mesh-llm` release: the downloaded asset's SHA-256 did not match the embedded pin (the install is refused), no pinned asset exists for the detected OS/architecture/flavor, or egress to `github.com` release downloads is blocked.
+**Cause:** The agent could not install or find the selected `mesh-llm` release. The asset may fail checksum verification or be unavailable for the node’s OS, architecture, and flavor. Release downloads also fail if HTTPS to the initial GitHub URL or its asset redirect is blocked.
 
-**Fix:** Check the agent log for the `runtime dependency missing` cause, confirm the flavor configuration matches the node hardware, allow GitHub egress from the node, then restart the agent service. ([REQ-NODE-006](../../sdd/spec/node-agent.md#req-node-006-meshllm-binary-install-and-update)) ([REQ-RUN-010](../../sdd/spec/runtime-profiles.md#req-run-010-meshllm-process-lifecycle)) ([REQ-SCH-003](../../sdd/spec/state-scheduling.md))
+**Fix:** Check the agent log for the `runtime dependency missing` cause, confirm the flavor configuration matches the node hardware, allow HTTPS to GitHub and its release-asset redirect destinations, then restart the agent service. ([REQ-NODE-006](../../sdd/spec/node-agent.md#req-node-006-meshllm-binary-install-and-update)) ([REQ-RUN-010](../../sdd/spec/runtime-profiles.md#req-run-010-meshllm-process-lifecycle)) ([REQ-SCH-003](../../sdd/spec/state-scheduling.md))
 
 ## Runtime exits with `libcudart.so.<N>: cannot open shared object file`
 
@@ -139,6 +142,16 @@
 **Cause:** A split profile's stages are incomplete — not every serving node needed for the layer split is online — the model download is still in progress, peer discovery is stuck, or MeshLLM's split planner rejected the available budgets. In the capacity case the peers can be connected and the API/console can be up while `/v1/models` stays empty; the key signal is a split-readiness blocker such as `split_capacity_shortfall` with participant planner capacity and shortfall bytes.
 
 **Fix:** Compare `stageAssignments` / `stageCount` and `splitReadiness` in node metrics or `/api/v1/status?detail=full` against the online serving nodes for the profile, and check the node drawer's Mesh VRAM limit row. If the desired limit differs from the running launch budget, wait for the updated agent to restart from the current profile config. If a split runtime keeps reporting `waiting_for_peers` on consecutive heartbeats, or reports `mesh-llm readiness deadline exceeded`, the agent relaunches it automatically for the current mesh bootstrap/profile key. Use Force Reload from the node's Manage drawer or `POST /api/v1/nodes/{id}/reload` only if repeated heartbeats do not self-heal the stalled runtime. ([REQ-RUN-007](../../sdd/spec/runtime-profiles.md#req-run-007-split-serving-via-layer-packages)) ([REQ-RUN-005](../../sdd/spec/runtime-profiles.md#req-run-005-runtime-readiness-and-status-reporting)) ([REQ-ADM-032](../../sdd/spec/setup-admin.md#req-adm-032-node-force-reload))
+
+## Strata model deployment fails
+
+In **Mesh & Models**, the active Strata model counts a failure from an online, unpaused, assigned machine in the same mesh only when the attempted profile ID and version both match. For older or unattributed errors, open the machine drawer. On an offline, paused or draining machine, look for **Last reported runtime error**. ([REQ-OBS-012](../../sdd/spec/observability.md#req-obs-012-runtime-status-detail-surface))
+
+The error can identify model selection, download, or setup. For setup, MTP conversion or DFlash2 fetch without a structured error, check `journalctl -u inference-mesh-agent`; raw setup stderr stays on the node. ([REQ-NODE-018](../../sdd/spec/node-agent.md#req-node-018-strata-native-provisioning))
+
+If automatic CPU vision selection finds multiple projectors, check the candidates listed in the error. Even a single candidate is rejected if its publisher size or SHA-256 is missing. In **Vision projector GGUF**, enter the exact repository-relative path of a compatible, verifiable file in the pinned revision. To use text-only mode instead, set **Vision reader → Off** and clear **Vision projector GGUF** and **Max image tokens** if set. See [custom GGUF vision settings](configuration.md#native-strata-profiles). ([REQ-NODE-018](../../sdd/spec/node-agent.md#req-node-018-strata-native-provisioning))
+
+When **Engine recovery** reports failure, unchanged heartbeats do not retry an exhausted recovery. Inspect the machine drawer's runtime error, use **Force Reload** when appropriate, and check **Inference readiness** separately; reload acknowledgement does not mean the model is serving. ([REQ-RUN-028](../../sdd/spec/runtime-profiles.md#req-run-028-bounded-strata-engine-recovery))
 
 ## Direct llama.cpp model fails to load (`failed to load model`)
 
@@ -233,13 +246,13 @@ srv  llama_server: exiting due to model loading error
 
 **Fix:** Wait the `Retry-After` interval and retry. If legitimate traffic is being limited, raise the affected bucket's `limit` in `wrangler.toml` (values are per Cloudflare location per 60s) and redeploy. Confirm production inference flows through the AI Gateway so it uses the high provider-token bucket rather than the low anonymous one. <!-- @impl: packages/router-worker/src/rate-limit.ts::isRateLimited -->
 
-## Update staging checksum mismatch
+## Agent update checksum mismatch
 
-**Symptom:** Update staging refuses an agent archive.
+**Symptom:** An agent self-update is rejected before it is applied.
 
-**Cause:** The downloaded archive hash does not match the expected SHA-256.
+**Cause:** Either the downloaded archive fails its `checksums.txt` check before extraction, or the binary bytes written to staging do not match the digest computed from the extracted binary.
 
-**Fix:** Re-download the artifact and `checksums.txt` from the same release tag, then stage the update again. ([REQ-NODE-005](../../sdd/spec/node-agent.md))
+**Fix:** Check the node’s reported `metrics.lastError` when no runtime error takes precedence. `checksum mismatch for <archive>` identifies archive verification; check the platform archive against `checksums.txt` from the same release tag. `stage update: checksum mismatch` identifies the write to staging. Either failure leaves the running version in place. The agent retries on a heartbeat after one hour for the same desired version, or sooner if the desired version changes. ([REQ-NODE-005](../../sdd/spec/node-agent.md#req-node-005-agent-update-staging), [REQ-NODE-009](../../sdd/spec/node-agent.md))
 
 ## Source anchors and specification backlinks
 

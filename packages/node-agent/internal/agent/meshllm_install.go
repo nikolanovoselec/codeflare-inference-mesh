@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -251,14 +253,21 @@ func EnsureMeshLLM(dataDir, flavorOverride string, allowUnpinned bool, opts ...M
 }
 
 // EnsureMeshLLMVersion returns the path of a MeshLLM binary matching the
-// operator-selected release, installing it when necessary. A mesh-llm binary on
-// PATH is accepted only when its version output matches the selected version
-// (allowUnpinned accepts it regardless); otherwise the selected release asset is
-// downloaded from GitHub releases into <dataDir>/bin, SHA-256 verified, extracted,
-// and installed by atomic rename. The agent supervises the binary itself and
-// never installs MeshLLM's upstream service units. Any failure wraps
+// operator-selected release, installing it when necessary. A host binary on
+// PATH is accepted with allowUnpinned, or for the upstream source when its
+// version matches the selection. Managed binaries require repository and release
+// provenance from a SHA-256-verified install under <dataDir>/bin. The agent
+// supervises the binary itself and never installs MeshLLM's upstream service
+// units. Any failure wraps
 // ErrRuntimeDependencyMissing so the node stays up but never eligible.
 func EnsureMeshLLMVersion(dataDir, flavorOverride string, allowUnpinned bool, version string, opts ...MeshLLMInstallOption) (string, error) {
+	path, _, err := ProvisionMeshLLM(dataDir, flavorOverride, allowUnpinned, version, opts...)
+	return path, err
+}
+
+// ProvisionMeshLLM also returns the version established by the managed release
+// or the host version check. An unchecked host override returns no version.
+func ProvisionMeshLLM(dataDir, flavorOverride string, allowUnpinned bool, version string, opts ...MeshLLMInstallOption) (path, installedVersion string, err error) {
 	if version == "" {
 		version = MeshLLMPinnedVersion
 	}
@@ -274,23 +283,26 @@ func EnsureMeshLLMVersion(dataDir, flavorOverride string, allowUnpinned bool, ve
 		opt(&options)
 	}
 
-	if pathBinary, err := options.lookPath("mesh-llm"); err == nil {
+	repository := options.repository
+	upstream := repository == "" || strings.EqualFold(repository, defaultMeshLLMRepository)
+	if upstream {
+		repository = defaultMeshLLMRepository
+	}
+	binDir := filepath.Join(dataDir, "bin")
+	if pathBinary, err := options.lookPath("mesh-llm"); err == nil && !meshLLMManagedPath(binDir, pathBinary) {
 		if allowUnpinned {
-			return pathBinary, nil
+			return pathBinary, "", nil
 		}
-		if output, versionErr := options.queryVersion(pathBinary); versionErr == nil && meshLLMVersionMatches(output, version) {
-			return pathBinary, nil
+		// A version string supports legacy upstream host installs but cannot
+		// establish that a host binary came from a selected fork.
+		if upstream {
+			if output, versionErr := options.queryVersion(pathBinary); versionErr == nil && meshLLMVersionMatches(output, version) {
+				return pathBinary, version, nil
+			}
 		}
 	}
 
 	binaryName := meshLLMBinaryName(options.goos)
-	target := filepath.Join(dataDir, "bin", binaryName)
-	if _, err := os.Stat(target); err == nil {
-		if output, versionErr := options.queryVersion(target); versionErr == nil && meshLLMVersionMatches(output, version) {
-			return target, nil
-		}
-	}
-
 	asset := MeshLLMAsset{}
 	if options.asset != nil {
 		asset = *options.asset
@@ -304,46 +316,131 @@ func EnsureMeshLLMVersion(dataDir, flavorOverride string, allowUnpinned bool, ve
 		}
 		resolved, err := MeshLLMAssetForVersion(options.goos, options.goarch, flavor, version)
 		if err != nil {
-			return "", fmt.Errorf("%w: %v", ErrRuntimeDependencyMissing, err)
+			return "", "", fmt.Errorf("%w: %v", ErrRuntimeDependencyMissing, err)
 		}
 		asset = resolved
+		// The embedded digests pin upstream archives only. A fork may have
+		// different bytes at the same tag and must use its own checksum.
+		if !upstream {
+			asset.SHA256 = ""
+		}
 	}
 
-	assetURL := meshLLMReleaseBaseURLFor(version, options.repository) + "/" + asset.AssetName
+	assetURL := meshLLMReleaseBaseURLFor(version, repository) + "/" + asset.AssetName
+	// The URL identifies the source, tag, and platform artifact. An embedded
+	// pin change also invalidates the previously installed artifact.
+	key := fmt.Sprintf("%x", sha256.Sum256([]byte(assetURL+"\n"+asset.SHA256)))
+	target := filepath.Join(binDir, "mesh-llm-"+key, binaryName)
+	if meshLLMVerifiedInstall(target, key) {
+		if output, versionErr := options.queryVersion(target); versionErr == nil && meshLLMVersionMatches(output, version) {
+			return target, version, nil
+		}
+	}
+
 	data, err := options.download(assetURL)
 	if err != nil {
-		return "", fmt.Errorf("%w: download %s: %v", ErrRuntimeDependencyMissing, asset.AssetName, err)
+		return "", "", fmt.Errorf("%w: download %s: %v", ErrRuntimeDependencyMissing, asset.AssetName, err)
 	}
 	sha := asset.SHA256
 	if sha == "" {
 		checksum, checksumErr := options.download(assetURL + ".sha256")
 		if checksumErr != nil {
-			return "", fmt.Errorf("%w: download %s.sha256: %v", ErrRuntimeDependencyMissing, asset.AssetName, checksumErr)
+			return "", "", fmt.Errorf("%w: download %s.sha256: %v", ErrRuntimeDependencyMissing, asset.AssetName, checksumErr)
 		}
 		sha = parseSHA256File(checksum)
 		if sha == "" {
-			return "", fmt.Errorf("%w: invalid checksum file for %s", ErrRuntimeDependencyMissing, asset.AssetName)
+			return "", "", fmt.Errorf("%w: invalid checksum file for %s", ErrRuntimeDependencyMissing, asset.AssetName)
 		}
 	}
 	if !VerifyBytesSHA256(data, sha) {
-		return "", fmt.Errorf("%w: checksum mismatch for %s", ErrRuntimeDependencyMissing, asset.AssetName)
+		return "", "", fmt.Errorf("%w: checksum mismatch for %s", ErrRuntimeDependencyMissing, asset.AssetName)
 	}
 	binary, err := extractMeshLLMBinary(data, asset.AssetName, binaryName)
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrRuntimeDependencyMissing, err)
+		return "", "", fmt.Errorf("%w: %v", ErrRuntimeDependencyMissing, err)
 	}
 	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
-		return "", fmt.Errorf("%w: create bin dir: %v", ErrRuntimeDependencyMissing, err)
+		return "", "", fmt.Errorf("%w: create bin dir: %v", ErrRuntimeDependencyMissing, err)
 	}
-	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, binary, 0o700); err != nil {
-		return "", fmt.Errorf("%w: stage mesh-llm binary: %v", ErrRuntimeDependencyMissing, err)
+	if err := writeMeshLLMInstallFile(target, binary, 0o700); err != nil {
+		return "", "", fmt.Errorf("%w: install mesh-llm binary: %v", ErrRuntimeDependencyMissing, err)
 	}
-	if err := os.Rename(tmp, target); err != nil {
-		_ = os.Remove(tmp)
-		return "", fmt.Errorf("%w: install mesh-llm binary: %v", ErrRuntimeDependencyMissing, err)
+	// Only record proof after verification and publication. If interrupted
+	// between renames, the missing or mismatched proof makes reuse fail closed.
+	proof := fmt.Appendf(nil, "%s %x", key, sha256.Sum256(binary))
+	if err := writeMeshLLMInstallFile(target+".provenance", proof, 0o600); err != nil {
+		return "", "", fmt.Errorf("%w: record mesh-llm install proof: %v", ErrRuntimeDependencyMissing, err)
 	}
-	return target, nil
+	return target, version, nil
+}
+
+// meshLLMManagedPath keeps legacy and current installs out of the host policy,
+// including when a PATH entry links to an executable under the managed bin dir.
+func meshLLMManagedPath(binDir, binaryPath string) bool {
+	root, rootErr := filepath.Abs(binDir)
+	candidate, candidateErr := filepath.Abs(binaryPath)
+	if rootErr != nil || candidateErr != nil {
+		return true
+	}
+	within := func(root, candidate string) bool {
+		relative, err := filepath.Rel(root, candidate)
+		return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(os.PathSeparator))
+	}
+	if within(root, candidate) {
+		return true
+	}
+	resolvedRoot, rootErr := filepath.EvalSymlinks(root)
+	resolvedCandidate, candidateErr := filepath.EvalSymlinks(candidate)
+	return rootErr == nil && candidateErr == nil && within(resolvedRoot, resolvedCandidate)
+}
+
+func meshLLMVerifiedInstall(target, key string) bool {
+	proofPath := target + ".provenance"
+	info, err := os.Lstat(proofPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(key)+1+sha256.Size*2) {
+		return false
+	}
+	proof, err := os.ReadFile(proofPath)
+	if err != nil {
+		return false
+	}
+	source, digest, ok := strings.Cut(string(proof), " ")
+	if !ok || source != key {
+		return false
+	}
+	info, err = os.Lstat(target)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	file, err := os.Open(target)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	hash := sha256.New()
+	_, err = io.Copy(hash, file)
+	return err == nil && hex.EncodeToString(hash.Sum(nil)) == digest
+}
+
+func writeMeshLLMInstallFile(target string, data []byte, mode os.FileMode) error {
+	file, err := os.CreateTemp(filepath.Dir(target), ".mesh-llm-*")
+	if err != nil {
+		return err
+	}
+	tmp := file.Name()
+	defer os.Remove(tmp)
+	if _, err := file.Write(data); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Chmod(mode); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, target)
 }
 
 func meshLLMBinaryName(goos string) string {
@@ -504,4 +601,4 @@ func queryMeshLLMVersion(binaryPath string) (string, error) {
 	return strings.TrimSpace(string(output)), nil
 }
 
-const MeshLLMInstallAnchors = "REQ-NODE-006"
+const MeshLLMInstallAnchors = "REQ-NODE-006 REQ-NODE-014"

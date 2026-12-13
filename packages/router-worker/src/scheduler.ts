@@ -1,4 +1,5 @@
 import { nodeMeshId, profileMeshId } from './profiles'
+import { STRATA_MIN_CONTEXT_WINDOW } from './strata-profile'
 import { DIRECT_RUNTIMES } from './types'
 import type { EntrySelection, EntrySelectionRequest, ModelProfile, NodeRecord, RouterEnv, Scheduler, Store } from './types'
 
@@ -59,6 +60,7 @@ export function isDirectEligible(node: NodeRecord, profile: ModelProfile, public
   // vLLM runs only on Linux + NVIDIA CUDA. Fail closed: old agents report no
   // capability fields at all, and absence must mean ineligible. REQ-SCH-003.
   if (profile.runtime === 'vllm' && !(node.metrics?.platform === 'linux' && node.metrics?.cudaAvailable === true)) return false
+  if (profile.runtime === 'strata' && !strataRuntimeReady(node, profile)) return false
   if (!node.publicModels.includes(publicModel)) return false
   if (!node.activeProfileIds.includes(profile.id)) return false
   const runtimeState = node.metrics?.runtimeState
@@ -66,6 +68,18 @@ export function isDirectEligible(node: NodeRecord, profile: ModelProfile, public
   if (node.metrics?.apiReady !== true) return false
   if (node.metrics?.readyModels?.includes(profile.upstreamModel) !== true) return false
   if (!isSafeMeshTarget(node.meshIp, node.inferencePort, env)) return false
+  return true
+}
+
+function strataRuntimeReady(node: NodeRecord, profile: ModelProfile): boolean {
+  const metrics = node.metrics
+  const settings = profile.strata
+  if (!profile.active || !settings || metrics?.runtimeKind !== 'strata' || metrics.platform !== 'linux' || metrics.cudaAvailable !== true) return false
+  if (metrics.loadedProfileId !== profile.id || metrics.loadedProfileVersion !== profile.version) return false
+  const context = metrics.strataContextWindow
+  if (context === undefined || context < Math.max(STRATA_MIN_CONTEXT_WINDOW, profile.contextWindow)) return false
+  if (settings.drafting && settings.drafting !== 'auto' && settings.drafting !== metrics.strataDrafting) return false
+  if (settings.vision && settings.vision !== 'auto' && settings.vision !== metrics.strataVision) return false
   return true
 }
 

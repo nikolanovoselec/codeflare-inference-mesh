@@ -137,6 +137,7 @@ export const CLIENT_PLAYGROUND = `\
     // mesh's models while holding no stage, so a ready/running runtime or an actual
     // split-stage assignment must corroborate the claim.
     const metrics = node.metrics || {};
+    if (profile.runtime === 'strata') return node.displayStatus === 'Serving' && node.runtime === 'strata' && metrics.loadedProfileId === profile.id;
     const corroborated = metrics.runtimeState === 'ready' || metrics.runtimeState === 'running' || (metrics.stageCount || 0) > 0;
     return node.status === 'online' && !node.deactivated
       && Array.isArray(node.activeProfileIds) && node.activeProfileIds.indexOf(profile.id) >= 0
@@ -154,7 +155,7 @@ export const CLIENT_PLAYGROUND = `\
   // the DOM (structure), and the CSS tone tokens colour it (style). Both the models list and
   // the Manage drawer compose the same pills, so a vocabulary change is a single edit here.
   const PROFILE_PILLS = {
-    runtime: { llamacpp: { tone: 'red', label: 'llama.cpp' }, meshllm: { tone: 'green', label: 'meshllm' }, vllm: { tone: 'teal', label: 'vLLM' } },
+    runtime: { llamacpp: { tone: 'red', label: 'llama.cpp' }, meshllm: { tone: 'green', label: 'meshllm' }, vllm: { tone: 'teal', label: 'vLLM' }, strata: { tone: 'teal', label: 'Strata' } },
     mode: { split: { tone: 'orange', label: 'sharded model' }, single: { tone: 'blue', label: 'singular model' } },
     mesh: { tone: 'purple' }
   };
@@ -194,15 +195,34 @@ export const CLIENT_PLAYGROUND = `\
       // Fixed pill vocabulary: provider (llama.cpp = red, meshllm = green, vLLM = teal),
       // serving mode (singular = blue, sharded = orange), and mesh assignment (purple).
       // Combinations read side by side — e.g. a singular model on meshllm is green + blue.
-      const direct = profile.runtime === 'llamacpp' || profile.runtime === 'vllm';
+      const direct = profile.runtime === 'llamacpp' || profile.runtime === 'vllm' || profile.runtime === 'strata';
       const split = Boolean(profile.meshllm && profile.meshllm.split);
       nameRow.append(name, ...profilePills(profile, direct, split));
       const detail = document.createElement('small');
       const ready = readiness.find((item) => item.profileId === profile.id);
       const serving = servingCount(profile);
+      const isStrata = profile.runtime === 'strata';
+      const failures = isStrata && profile.active ? allStatusNodes().filter((node) => {
+        const metrics = node.metrics || {};
+        return node.status === 'online' && !node.deactivated && node.runtime === 'strata'
+          && (node.meshId || 'default') === (profile.meshId || 'default')
+          && Array.isArray(node.activeProfileIds) && node.activeProfileIds.includes(profile.id)
+          && metrics.strataFailedProfileId === profile.id && Number.isSafeInteger(metrics.strataFailedProfileVersion)
+          && metrics.strataFailedProfileVersion === profile.version
+          && (metrics.runtimeState === 'failed' || metrics.runtimeState === 'dependency-missing')
+          && typeof metrics.lastError === 'string' && metrics.lastError.trim() !== '';
+      }) : [];
+      const failedCount = isStrata ? failures.length : ready && ready.failed;
       row.setAttribute('data-serving', String(serving));
-      detail.textContent = 'Alias: ' + (callName(profile) || '—') + ' · ' + serving + ' machine' + (serving === 1 ? '' : 's') + ' serving' + (ready && ready.failed ? ' · ' + ready.failed + ' failed' : '');
+      detail.textContent = 'Alias: ' + (callName(profile) || '—') + ' · ' + serving + ' machine' + (serving === 1 ? '' : 's') + ' serving' + (failedCount ? ' · ' + failedCount + ' failed' : '');
       body.append(nameRow, detail);
+      if (failures.length) {
+        const failed = failures[0];
+        const blocker = document.createElement('div');
+        blocker.className = 'mesh-card-note';
+        blocker.textContent = nodeDisplayName(failed) + ': ' + failed.metrics.lastError;
+        body.appendChild(blocker);
+      }
       row.appendChild(body);
       const toggle = document.createElement('button');
       toggle.type = 'button';

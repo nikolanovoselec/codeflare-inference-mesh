@@ -166,9 +166,9 @@ export const CLIENT_NODE_STATE = `\
   function runtimeInstallInfo(node) {
     if (node.runtimeInstall && !node.deactivated) return { ...node.runtimeInstall, error: node.runtimeInstall.state === 'failed' ? node.runtimeInstall.error : null };
     const metrics = node.metrics || {};
-    const runtime = metrics.runtimeKind === 'llamacpp' || node.runtime === 'llamacpp' ? 'llamacpp' : (metrics.runtimeKind === 'vllm' || node.runtime === 'vllm' ? 'vllm' : 'meshllm');
+    const runtime = metrics.runtimeKind === 'strata' || node.runtime === 'strata' ? 'strata' : metrics.runtimeKind === 'llamacpp' || node.runtime === 'llamacpp' ? 'llamacpp' : (metrics.runtimeKind === 'vllm' || node.runtime === 'vllm' ? 'vllm' : 'meshllm');
     const desired = lastStatus && lastStatus.desiredRuntimeVersions ? lastStatus.desiredRuntimeVersions[runtime] : '';
-    const installed = node.runtimeInstall && node.runtimeInstall.installedVersion ? node.runtimeInstall.installedVersion : (runtime === 'llamacpp' ? metrics.llamacppVersion : (runtime === 'vllm' ? metrics.vllmVersion : metrics.meshllmVersion));
+    const installed = node.runtimeInstall && node.runtimeInstall.installedVersion ? node.runtimeInstall.installedVersion : (runtime === 'strata' ? metrics.strataReleaseVersion : runtime === 'llamacpp' ? metrics.llamacppVersion : (runtime === 'vllm' ? metrics.vllmVersion : metrics.meshllmVersion));
     if (node.deactivated) return { runtime: runtime, desiredVersion: desired || '', installedVersion: installed || null, state: 'paused', error: null };
     const error = currentRuntimeError(metrics);
     // Install failure = the agent's dependency-missing state; startup stderr chatter on a
@@ -176,19 +176,19 @@ export const CLIENT_NODE_STATE = `\
     const state = metrics.runtimeState === 'downloading' ? 'installing' : (metrics.runtimeState === 'dependency-missing' ? 'failed' : (installed ? 'installed' : 'pending'));
     return { runtime: runtime, desiredVersion: desired || '', installedVersion: installed || null, state: state, error: state === 'failed' ? (error || null) : null };
   }
-  const runtimeInstallLabel = (info) => info.runtime === 'llamacpp' ? 'llama.cpp' : (info.runtime === 'vllm' ? 'vLLM' : 'meshllm');
+  const runtimeInstallLabel = (info) => info.runtime === 'llamacpp' ? 'llama.cpp' : (info.runtime === 'vllm' ? 'vLLM' : info.runtime === 'strata' ? 'Strata' : 'meshllm');
   const runtimeInstallTone = (info) => info.state === 'failed' ? 'danger' : (info.state === 'installed' ? 'ok' : 'warn');
   // Chip text always leads with the runtime's name ("llama.cpp b9928", "meshllm 0.72.2"),
   // never a bare version an operator has to guess the runtime for.
   const runtimeInstallText = (node) => {
     const info = runtimeInstallInfo(node);
     const label = runtimeInstallLabel(info);
-    const desired = info.desiredVersion || 'selected';
+    const desired = info.desiredVersion || (info.runtime === 'strata' ? '' : 'selected');
     if (info.state === 'paused') return info.installedVersion ? (label + ' ' + info.installedVersion + ' · paused') : (label + ' paused');
-    if (info.state === 'installing') return label + ' installing ' + desired;
+    if (info.state === 'installing') return label + ' installing' + (desired ? ' ' + desired : '');
     if (info.state === 'failed') return label + ' install failed';
     if (info.installedVersion) return label + ' ' + info.installedVersion + (versionsMatch(info.installedVersion, desired) || !desired ? '' : ' → ' + desired);
-    return label + ' pending ' + desired;
+    return label + ' pending' + (desired ? ' ' + desired : '');
   };
   // State first, copy second. The data attributes carry these tokens, so a test asserts
   // which state a node is in rather than how the state is worded, and rewording a label
@@ -221,6 +221,7 @@ export const CLIENT_NODE_STATE = `\
     return token ? (WORK_STATE_LABELS[token] || humanizeKey(token)) : '';
   }
   function nodeServingCapacity(node) {
+    if (node.runtime === 'strata') return node.displayStatus === 'Serving';
     if (node.status !== 'online' || node.deactivated) return false;
     const metrics = node.metrics || {};
     if (splitReadinessBlocksRuntime(metrics.splitReadiness, metrics)) return false;

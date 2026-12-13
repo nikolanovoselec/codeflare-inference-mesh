@@ -106,6 +106,43 @@ describe('agent version management behavioral contracts', () => {
     expect(body.stale).toBe(false)
   })
 
+  it('REQ-ADM-008 explicitly refreshes a warm list without applying a fleet update', async () => {
+    const store = new MemoryStore()
+    await store.putConfig(CACHE_KEY, warmCache(['v0.1.0-dev.136']))
+    await store.putConfig(DESIRED_KEY, 'v0.1.0-dev.136')
+    const request = new Request('https://router.test/admin/agent-versions?refresh=1')
+    const response = await handleAgentVersionsList(request, store, emptyEnv, releasesFetcher(['v0.1.0-dev.150', 'v0.1.0-dev.136']))
+    expect(await response.json()).toMatchObject({ tags: ['v0.1.0-dev.150', 'v0.1.0-dev.136'], stale: false, desired: 'v0.1.0-dev.136' })
+    expect(await desiredAgentVersion(store)).toBe('v0.1.0-dev.136')
+  })
+
+  it.each(['cold', 'warm', 'expired'] as const)('REQ-ADM-008 offers and accepts the deployed installer tag when upstream is unavailable (%s cache)', async (state) => {
+    const store = new MemoryStore()
+    const old = 'v0.1.0-dev.136'
+    const deployed = 'v0.1.0-dev.150'
+    await store.putConfig(DESIRED_KEY, old)
+    if (state !== 'cold') await store.putConfig(CACHE_KEY, (state === 'warm' ? warmCache : expiredCache)([old]))
+    const env = { AGENT_RELEASE_TAG: deployed } as RouterEnv
+    const list = await handleAgentVersionsList(listRequest(), store, env, rateLimitedFetcher())
+    expect(await list.json()).toMatchObject({ tags: state === 'cold' ? [deployed] : [deployed, old], stale: state !== 'warm', desired: old })
+    expect(await desiredAgentVersion(store)).toBe(old)
+    const selected = await handleAgentVersionSelect(selectRequest({ version: deployed }), store, env, rateLimitedFetcher())
+    expect(selected.status).toBe(200)
+    expect(await selected.json()).toMatchObject({ desired: deployed })
+    expect(await desiredAgentVersion(store)).toBe(deployed)
+    expect(store.audit.some((event) => event.type === 'agent_version_selected' && event.target === deployed)).toBe(true)
+  })
+
+  it.each(['latest', 'agent-release-tag-placeholder'])('REQ-ADM-008 does not treat the non-release value %s as a deployed tag', async (value) => {
+    const store = new MemoryStore()
+    const env = { AGENT_RELEASE_TAG: value } as RouterEnv
+    const list = await handleAgentVersionsList(listRequest(), store, env, rateLimitedFetcher())
+    expect(await list.json()).toMatchObject({ tags: [], stale: true })
+    const selected = await handleAgentVersionSelect(selectRequest({ version: value }), store, env, rateLimitedFetcher())
+    expect(selected.status).toBe(400)
+    expect(await desiredAgentVersion(store)).toBeUndefined()
+  })
+
   it('REQ-ADM-008 refetches the release list after the cache TTL expires', async () => {
     const store = new MemoryStore()
     await store.putConfig(CACHE_KEY, expiredCache(['v1.0.0']))

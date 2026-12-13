@@ -302,6 +302,7 @@ func newLoopForTest(t *testing.T, cfg agent.Config, counter *agent.ActiveCounter
 		exit = func() {}
 	}
 	return &serviceLoop{
+		serviceCtx:     context.Background(),
 		configPath:     filepath.Join(t.TempDir(), "config.json"),
 		stateMu:        &sync.RWMutex{},
 		cfg:            &cfgCopy,

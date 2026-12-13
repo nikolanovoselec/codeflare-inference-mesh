@@ -75,6 +75,12 @@ func NewMeshLLMManager(in MeshLLMRenderInput, contextWindow int, dataDir string,
 
 func (m *MeshLLMManager) Runtime() string { return "meshllm" }
 
+func (m *MeshLLMManager) InstalledVersion() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.input.InstalledVersion
+}
+
 func (m *MeshLLMManager) MaxVramGb() float64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -119,6 +125,10 @@ func (m *MeshLLMManager) Start(ctx context.Context) error {
 	}
 	args := RenderMeshLLMArgs(input)
 	env := MeshLLMEnv(os.Environ(), input.Tunables.ToolEmulation, meshLLMNativeRuntimeManifestURL(input.MeshLLMVersion, input.MeshLLMRepository))
+	if err := authorizeRuntimeLaunch(ctx); err != nil {
+		m.mu.Unlock()
+		return err
+	}
 	processCtx, cancel := context.WithCancel(context.Background())
 	m.state = "starting"
 	m.lastError = ""

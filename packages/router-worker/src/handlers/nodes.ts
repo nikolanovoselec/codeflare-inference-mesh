@@ -1,10 +1,10 @@
 /** Operating individual agents: revoke, deactivate, reload, reconfigure, decommission. */
 import { desiredRuntimeVersions } from '../runtime-versions'
-import { INVALID_MAX_VRAM, INVALID_NODE_NAME, nodeWithConfig, type NodeConfigBody } from '../profile-config'
+import { INVALID_MAX_VRAM, INVALID_NODE_NAME, nodeConfigPatch, type NodeConfigBody } from '../profile-config'
 import { json, readJson } from '../http'
 import { listMeshes } from '../meshes'
 import { nodeMeshId } from '../profiles'
-import type { NodeRecord } from '../types'
+import { membershipGeneration, type NodeRecord } from '../types'
 import { removeNodeMeshTokens } from '../mesh-state'
 import type { RouterDeps } from '../deps'
 import { toApiNode } from './status'
@@ -20,34 +20,27 @@ export async function handleNodeRevoke(deps: RouterDeps, url: URL, requestId: st
   // revoked and strips its verifier, and the heartbeat/unregister handlers reject a revoked
   // node with 403 before any token check (the status gate is the primary stop). Then revoke
   // tokens, clear mesh tokens, and delete the row so the node also disappears from the console.
-  await deps.store.revokeNode(nodeId, now)
+  const revoked = await deps.store.revokeNode(nodeId, now)
   const nodeTokens = await deps.store.listTokens('node')
   await Promise.all(nodeTokens.filter((token) => token.nodeId === nodeId && token.active).map((token) => deps.store.revokeToken('node', token.id, now)))
-  await removeNodeMeshTokens(deps.store, deps.env, nodeId, now)
+  await removeNodeMeshTokens(deps.store, deps.env, nodeId, now, { generation: revoked?.[membershipGeneration] })
   await deps.store.deleteNode(nodeId)
   await deps.store.appendAudit({ id: requestId, type: 'node_revoked', at: now, actor, target: nodeId, detail: {} })
   return json({ ok: true }, 200, requestId)
 }
 
 export async function setNodeDeactivated(deps: RouterDeps, nodeId: string, deactivated: boolean, actor: string, requestId: string, now: number): Promise<Response> {
-  const node = await deps.store.getNode(nodeId)
-  if (!node || node.status === 'revoked') return json({ error: 'unknown_node', requestId }, 404, requestId)
-  await deps.store.upsertNode({ ...node, deactivated })
-  // Deactivation stops mesh-llm, so drop the node's now-dead invite token from every mesh; on
-  // reactivation the node re-adds its token through heartbeats once mesh-llm relaunches.
-  if (deactivated) await removeNodeMeshTokens(deps.store, deps.env, nodeId, now)
-  await deps.store.appendAudit({ id: requestId, type: deactivated ? 'node_deactivated' : 'node_activated', at: now, actor, target: nodeId, detail: {} })
+  const updated = await changeNodeDeactivation(deps, nodeId, deactivated, actor, now)
+  if (!updated) return json({ error: 'unknown_node', requestId }, 404, requestId)
   return json({ ok: true, deactivated }, 200, requestId)
 }
 
-// Force Reload stamps a one-shot nonce on the node. The node applies it once (draining and
-// restarting mesh-llm) and echoes it back on the next heartbeat, when the router retires it. It is
-// reversible (a stale nonce is harmless) and never decommissions the node. REQ-NODE-012.
+// Force Reload records the latest one-shot request for the selected managed
+// runtime. Delivery pauses while deactivated; the node echoes acceptance, not
+// completion, so the router can retire the matching nonce. REQ-NODE-012.
 export async function requestNodeReload(deps: RouterDeps, nodeId: string, actor: string, requestId: string, now: number): Promise<Response> {
-  const node = await deps.store.getNode(nodeId)
-  if (!node || node.status === 'revoked') return json({ error: 'unknown_node', requestId }, 404, requestId)
-  const reloadNonce = String(now)
-  await deps.store.upsertNode({ ...node, reloadNonce })
+  const reloadNonce = crypto.randomUUID()
+  if (!await deps.store.patchNodeOperator(nodeId, { reloadNonce }, { actor, at: now })) return json({ error: 'unknown_node', requestId }, 404, requestId)
   await deps.store.appendAudit({ id: requestId, type: 'node_reload_requested', at: now, actor, target: nodeId, detail: { reloadNonce } })
   return json({ ok: true, reloadNonce }, 200, requestId)
 }
@@ -70,27 +63,20 @@ export async function handleNodeConfig(request: Request, deps: RouterDeps, url: 
 // profiles (its running process is foreign there now — the next heartbeat's mesh gate
 // keeps the token from being re-added), and is audited with the from/to groups.
 async function reconfigureNode(deps: RouterDeps, node: NodeRecord, body: NodeConfigBody | undefined, actor: string, requestId: string, now: number): Promise<NodeRecord | Response> {
-  let updated = nodeWithConfig(node, body)
-  if (updated === INVALID_MAX_VRAM) return json({ error: 'invalid_max_vram', requestId }, 400, requestId)
-  if (updated === INVALID_NODE_NAME) return json({ error: 'invalid_display_name', requestId }, 400, requestId)
-  const fromMesh = nodeMeshId(node)
-  let meshChanged = false
+  let patch = nodeConfigPatch(body)
+  if (patch === INVALID_MAX_VRAM) return json({ error: 'invalid_max_vram', requestId }, 400, requestId)
+  if (patch === INVALID_NODE_NAME) return json({ error: 'invalid_display_name', requestId }, 400, requestId)
   if (body?.meshId !== undefined) {
     if (typeof body.meshId !== 'string' || !(await listMeshes(deps.store)).some((mesh) => mesh.id === body.meshId)) {
       return json({ error: 'unknown_mesh', requestId }, 400, requestId)
     }
-    if (body.meshId !== fromMesh) {
-      updated = { ...updated, meshId: body.meshId }
-      meshChanged = true
-    }
+    patch = { ...patch, meshId: body.meshId }
   }
-  await deps.store.upsertNode(updated)
-  if (meshChanged) {
-    await removeNodeMeshTokens(deps.store, deps.env, node.id, now)
-    await deps.store.appendAudit({ id: crypto.randomUUID(), type: 'node_mesh_assigned', at: now, actor, target: node.id, detail: { from: fromMesh, to: nodeMeshId(updated) } })
-  }
-  await deps.store.appendAudit({ id: requestId, type: 'node_reconfigured', at: now, actor, target: node.id, detail: { displayName: updated.displayName, maxVramGbOverride: updated.maxVramGbOverride ?? null, meshId: nodeMeshId(updated) } })
-  return updated
+  const committed = await deps.store.patchNodeOperator(node.id, patch, { actor, at: now })
+  if (!committed) return json({ error: 'unknown_node', requestId }, 404, requestId)
+  if (patch.meshId !== undefined) await finishMeshDepartures(deps, node.id, now)
+  await deps.store.appendAudit({ id: requestId, type: 'node_reconfigured', at: now, actor, target: node.id, detail: { displayName: committed.displayName, maxVramGbOverride: committed.maxVramGbOverride ?? null, meshId: nodeMeshId(committed) } })
+  return committed
 }
 
 export async function handleApiNodeList(deps: RouterDeps, url: URL, requestId: string, now: number): Promise<Response> {
@@ -106,14 +92,21 @@ export async function handleApiNodeList(deps: RouterDeps, url: URL, requestId: s
   const page = nodes.slice(0, limit)
   const nextCursor = nodes.length > limit ? page[page.length - 1]!.id : null
   const runtimeVersions = await desiredRuntimeVersions(deps.store)
-  return json({ nodes: page.map((node) => toApiNode(node, runtimeVersions)), nextCursor }, 200, requestId)
+  const readiness = page.some((node) => node.runtime === 'strata') ? { profiles: await deps.store.listProfiles(), now, env: deps.env } : undefined
+  return json({ nodes: page.map((node) => toApiNode(node, runtimeVersions, readiness)), nextCursor }, 200, requestId)
 }
 
 export async function handleApiNodeGet(deps: RouterDeps, url: URL, requestId: string, now: number): Promise<Response> {
   const nodeId = decodeURIComponent(url.pathname.split('/')[4] ?? '')
   const node = (await deps.store.listNodes(now)).find((candidate) => candidate.id === nodeId)
   if (!node) return json({ error: 'not_found', requestId }, 404, requestId)
-  return json({ node: toApiNode(node, await desiredRuntimeVersions(deps.store)) }, 200, requestId)
+  return json({ node: await apiNodeWithReadiness(deps, node, now) }, 200, requestId)
+}
+
+async function apiNodeWithReadiness(deps: RouterDeps, node: NodeRecord, now: number) {
+  const runtimeVersions = await desiredRuntimeVersions(deps.store)
+  const readiness = node.runtime === 'strata' ? { profiles: await deps.store.listProfiles(), now, env: deps.env } : undefined
+  return toApiNode(node, runtimeVersions, readiness)
 }
 
 /** Decommission a node: revoke it and its node/mesh tokens so it must re-enroll. */
@@ -126,7 +119,7 @@ export async function handleApiNodeReconfigure(request: Request, deps: RouterDep
   const body = await readJson<NodeConfigBody>(request)
   const result = await reconfigureNode(deps, node, body, actor, requestId, now)
   if (result instanceof Response) return result
-  return json({ ok: true, node: toApiNode(result, await desiredRuntimeVersions(deps.store)) }, 200, requestId)
+  return json({ ok: true, node: await apiNodeWithReadiness(deps, result, now) }, 200, requestId)
 }
 
 export async function handleApiNodeDecommission(deps: RouterDeps, url: URL, requestId: string, now: number, actor: string): Promise<Response> {
@@ -138,10 +131,10 @@ export async function handleApiNodeDecommission(deps: RouterDeps, url: URL, requ
   if (!node) return json({ error: 'not_found', requestId }, 404, requestId)
   // Neutralize the credential first (fail-closed), then revoke tokens, clear mesh tokens,
   // and delete the node record so it also disappears from the fleet.
-  await deps.store.revokeNode(nodeId, now)
+  const revoked = await deps.store.revokeNode(nodeId, now)
   const nodeTokens = await deps.store.listTokens('node')
   await Promise.all(nodeTokens.filter((token) => token.nodeId === nodeId && token.active).map((token) => deps.store.revokeToken('node', token.id, now)))
-  await removeNodeMeshTokens(deps.store, deps.env, nodeId, now)
+  await removeNodeMeshTokens(deps.store, deps.env, nodeId, now, { generation: revoked?.[membershipGeneration] })
   await deps.store.deleteNode(nodeId)
   await deps.store.appendAudit({ id: requestId, type: 'node_revoked', at: now, actor: actor, target: nodeId, detail: {} })
   return json({ ok: true, id: nodeId }, 200, requestId)
@@ -150,11 +143,23 @@ export async function handleApiNodeDecommission(deps: RouterDeps, url: URL, requ
 // The automation twin of setNodeDeactivated. Same state change, different response contract:
 // this one returns the machine-facing node projection the /api/v1 surface promises.
 export async function apiSetNodeDeactivated(deps: RouterDeps, nodeId: string, deactivated: boolean, requestId: string, now: number, actor: string): Promise<Response> {
-  const node = await deps.store.getNode(nodeId)
-  if (!node || node.status === 'revoked') return json({ error: 'unknown_node', requestId }, 404, requestId)
-  const updated = { ...node, deactivated }
-  await deps.store.upsertNode(updated)
-  if (deactivated) await removeNodeMeshTokens(deps.store, deps.env, nodeId, now)
-  await deps.store.appendAudit({ id: requestId, type: deactivated ? 'node_deactivated' : 'node_activated', at: now, actor: actor, target: nodeId, detail: {} })
-  return json({ ok: true, node: toApiNode(updated, await desiredRuntimeVersions(deps.store)) }, 200, requestId)
+  const updated = await changeNodeDeactivation(deps, nodeId, deactivated, actor, now)
+  if (!updated) return json({ error: 'unknown_node', requestId }, 404, requestId)
+  return json({ ok: true, node: await apiNodeWithReadiness(deps, updated, now) }, 200, requestId)
+}
+
+
+async function changeNodeDeactivation(deps: RouterDeps, nodeId: string, deactivated: boolean, actor: string, now: number): Promise<NodeRecord | undefined> {
+  const node = await deps.store.patchNodeOperator(nodeId, { deactivated }, { actor, at: now })
+  if (node) await finishMeshDepartures(deps, nodeId, now)
+  return node
+}
+
+// A retry (including a no-op) picks up the committed departure, not the current
+// membership. CAS and the departed generation make competing retries harmless.
+async function finishMeshDepartures(deps: RouterDeps, nodeId: string, now: number): Promise<void> {
+  for (const departure of await deps.store.listMeshDepartures(nodeId)) {
+    if (!await removeNodeMeshTokens(deps.store, deps.env, nodeId, now, departure)) return
+    await deps.store.completeMeshDeparture(nodeId, departure.id)
+  }
 }

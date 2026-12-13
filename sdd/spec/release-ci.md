@@ -86,7 +86,7 @@ This domain covers GitHub Actions checks, deploy gating, release packaging, arti
 
 ### REQ-REL-003: Node-agent release artifacts
 
-**Intent:** The node-agent installer and updater require trusted platform artifacts, so deploy must publish checksummed and signed release assets when fleet behavior changes.
+**Intent:** The node-agent installer and updater require verifiable platform artifacts. Deploy publishes release checksums and, when signing is configured, a signature for out-of-band verification.
 
 **Applies To:** Node Operator
 
