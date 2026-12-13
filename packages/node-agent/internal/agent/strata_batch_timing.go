@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -31,7 +32,8 @@ func (s strataTimingSnapshot) validActivity(observedAt float64) bool {
 	}
 	var previous uint64
 	for _, event := range s.Activity.Events {
-		if event.Seq <= previous || event.Seq > *s.Activity.LastSeq || event.Phase == "" {
+		if event.Seq == 0 || event.Seq > *s.Activity.LastSeq ||
+			(previous != 0 && event.Seq-1 != previous) || strings.TrimSpace(event.Phase) == "" {
 			return false
 		}
 		previous = event.Seq

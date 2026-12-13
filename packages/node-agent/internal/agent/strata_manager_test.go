@@ -1578,7 +1578,9 @@ func TestREQAPI009StrataProxyVerifiesLiveAssignmentAndIdle(t *testing.T) {
 			{`$next`, `{"seq":$above,"request_id":"aabbccddeeff","event":"finished"}`},
 			{`$next`, `{"seq":$next,"request_id":"aabbccddeeff","event":"finished"},{"seq":$next,"request_id":"fedcba654321","event":"finished"}`},
 			{`$next`, `{"seq":$next,"request_id":"aabbccddeeff","event":null}`},
-			{}, // A later lease can use the recovered samples.
+			{`$last`, `{"seq":$next,"request_id":"aabbccddeeff","event":"finished"},{"seq":$last,"request_id":"aabbccddeeff","event":"finished"}`},
+			{`$next`, `{"seq":$next,"request_id":"aabbccddeeff","event":" \t"}`},
+			{}, // A later lease can publish timing even if optional activity disappears.
 		} {
 			lease := fmt.Sprintf("%032x", i+1)
 			admitted := request(http.MethodPut, lease, true)
@@ -1596,12 +1598,13 @@ func TestREQAPI009StrataProxyVerifiesLiveAssignmentAndIdle(t *testing.T) {
 			good.batchTelemetry = fmt.Sprintf(`{"instance":{"id":%q,"state":"ready"},"activity":{"last_seq":%d,"events":[{"seq":%d,"request_id":"aabbccddeeff","event":"queued","at":%.9f}]}}`, initial.instanceID, seq, seq, float64(time.Now().UnixNano())/1e9)
 			live.Store(&good)
 			awaitStrata(t, ctx, "expected initial valid timing", func() bool {
-				return request(http.MethodGet, lease, true).Code == http.StatusOK
+				response = request(http.MethodGet, lease, true)
+				return response.Code == http.StatusOK
 			})
 
 			want := http.StatusOK
 			if malformed.watermark != "" {
-				sequences := strings.NewReplacer("$next", fmt.Sprint(seq+1), "$above", fmt.Sprint(seq+2))
+				sequences := strings.NewReplacer("$next", fmt.Sprint(seq+1), "$above", fmt.Sprint(seq+2), "$last", fmt.Sprint(seq+3))
 				bad := snapshot
 				bad.batchTelemetry = fmt.Sprintf(`{"instance":{"id":%q,"state":"ready"},"activity":{"last_seq":%s,"events":[%s]}}`, initial.instanceID, sequences.Replace(malformed.watermark), sequences.Replace(malformed.events))
 				// Use the published context to synchronize readiness polls without
@@ -1617,9 +1620,22 @@ func TestREQAPI009StrataProxyVerifiesLiveAssignmentAndIdle(t *testing.T) {
 					return manager.Metrics().StrataContextWindow == 280576 && manager.APIReady()
 				})
 				want = http.StatusNoContent
+			} else {
+				unavailable := snapshot
+				unavailable.batchTelemetry = fmt.Sprintf(`{"instance":{"id":%q,"state":"ready"}}`, initial.instanceID)
+				unavailable.modelContext++
+				unavailable.batchStatus = strings.Replace(unavailable.batchStatus, "280576", "280577", 1)
+				live.Store(&unavailable)
+				awaitStrata(t, ctx, "expected ready poll without activity before release", func() bool {
+					return manager.Metrics().StrataContextWindow == 280577 && manager.APIReady()
+				})
 			}
-			if got := request(http.MethodDelete, lease, true); got.Code != want || (want == http.StatusNoContent && got.Body.Len() != 0) {
-				t.Fatalf("release after sample replacement: got %d %s, want %d", got.Code, got.Body.String(), want)
+			wantBody := ""
+			if want == http.StatusOK {
+				wantBody = response.Body.String()
+			}
+			if got := request(http.MethodDelete, lease, true); got.Code != want || got.Body.String() != wantBody {
+				t.Fatalf("release after sample replacement: got %d %s, want %d %s", got.Code, got.Body.String(), want, wantBody)
 			}
 			awaitStrata(t, ctx, "ordinary traffic should resume", func() bool {
 				w := httptest.NewRecorder()

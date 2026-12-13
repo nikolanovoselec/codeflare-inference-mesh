@@ -55,7 +55,7 @@ func TestREQOBS018TimingAcceptsRollingReplay(t *testing.T) {
 	timing := strataBatchTiming{since: start, capacity: 1}
 	for _, activity := range []string{
 		`{"last_seq":1,"events":[{"seq":1,"request_id":"aabbccddeeff","event":"queued","at":1700000000.001}]}`,
-		`{"last_seq":2,"events":[{"seq":1,"request_id":"aabbccddeeff","event":"queued","at":1700000000.001},{"seq":2,"request_id":"aabbccddeeff","event":"first_token","at":1700000000.011}]}`,
+		`{"last_seq":3,"events":[{"seq":1,"request_id":"aabbccddeeff","event":"queued","at":1700000000.001},{"seq":2,"request_id":"aabbccddeeff","event":"admitted"},{"seq":3,"request_id":"aabbccddeeff","event":"first_token","at":1700000000.011}]}`,
 	} {
 		var snapshot strataTimingSnapshot
 		if err := json.Unmarshal([]byte(`{"activity":`+activity+`}`), &snapshot); err != nil {
