@@ -40,14 +40,14 @@ async function readStrataTiming(response: Response, streams: number): Promise<{ 
     for (const raw of parsed.requests) {
       if (!raw || typeof raw !== 'object') return
       const { order, slot, queuedMs, readingMs, firstTokenMs } = raw as Record<string, unknown>
-      if (order !== requests.length + 1 || !uint(queuedMs, 0, DEADLINE_MS) ||
-        (slot !== undefined && !uint(slot, 0, 3)) ||
-        (readingMs !== undefined && !uint(readingMs, queuedMs, DEADLINE_MS)) ||
-        (firstTokenMs !== undefined && !uint(firstTokenMs, readingMs ?? queuedMs, DEADLINE_MS))) return
+      if (order !== requests.length + 1 || !uint(queuedMs, 0, DEADLINE_MS)) return
+      const reading = uint(readingMs, queuedMs, DEADLINE_MS) ? readingMs : undefined
+      const firstToken = uint(firstTokenMs, queuedMs, DEADLINE_MS) ? firstTokenMs : undefined
+      const ordered = reading === undefined || firstToken === undefined || reading <= firstToken
       requests.push({ order, queuedMs,
-        ...(slot === undefined ? {} : { slot }),
-        ...(readingMs === undefined ? {} : { readingMs }),
-        ...(firstTokenMs === undefined ? {} : { firstTokenMs }) })
+        ...(uint(slot, 0, 3) ? { slot } : {}),
+        ...(ordered && reading !== undefined ? { readingMs: reading } : {}),
+        ...(ordered && firstToken !== undefined ? { firstTokenMs: firstToken } : {}) })
     }
     return { requests }
   } finally {

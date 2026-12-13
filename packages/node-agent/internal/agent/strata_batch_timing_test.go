@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 )
@@ -22,7 +23,17 @@ func TestREQOBS018TimingRejectsConflictingPhasesWithoutRoundingBounds(t *testing
 	if err := json.Unmarshal([]byte(`{"activity":{"last_seq":3,"events":[{"seq":3,"request_id":"aabbccddeeff","event":"first_token","at":1700000000.0126}]}}`), &snapshot); err != nil {
 		t.Fatal(err)
 	}
-	if timing.observe(snapshot, at.Add(2*time.Millisecond)) {
-		t.Fatal("conflicting first-token times yielded a usable observation")
+	if err := json.Unmarshal([]byte(`{"work":{"requests":[{"id":"aabbccddeeff","slot":0}]}}`), &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	snapshot.Work.Requests = slices.Repeat(snapshot.Work.Requests, 51)
+	if !timing.observe(snapshot, at.Add(2*time.Millisecond)) || len(timing.rows) != 1 || timing.rows[0].QueuedMS != 0 || timing.rows[0].FirstTokenMS != nil || timing.rows[0].Slot != nil {
+		t.Fatalf("expected queue evidence without conflicting first-token time or oversized slot data: %+v", timing.rows)
+	}
+	if err := json.Unmarshal([]byte(`{"activity":{"last_seq":5,"events":[{"seq":5,"request_id":"aabbccddeeff","event":"reading","at":1700000000.013}]}}`), &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if timing.observe(snapshot, at.Add(3*time.Millisecond)) {
+		t.Fatal("an attribution gap must still invalidate the whole timeline")
 	}
 }

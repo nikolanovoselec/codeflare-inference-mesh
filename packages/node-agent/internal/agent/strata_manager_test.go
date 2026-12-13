@@ -1534,9 +1534,20 @@ func TestREQAPI009StrataProxyVerifiesLiveAssignmentAndIdle(t *testing.T) {
 			return !hasSlot && hasFirstToken && row["order"] == 1
 		})
 
+		proxy.ServeHTTP(deadlineRecorder{httptest.NewRecorder()}, makeBatchRequest(ctx, http.MethodPost, "/v1/chat/completions", batch))
+		later := float64(time.Now().UnixNano()) / 1e9
+		mixed := sample
+		mixed.batchTelemetry = fmt.Sprintf(`{"instance":{"id":%q,"state":"ready"},"activity":{"last_seq":16,"events":[{"seq":14,"request_id":"1234abcd5678","event":"first_token","at":%.9f},{"seq":15,"request_id":"fedcba654321","event":"queued","at":%.9f},{"seq":16,"request_id":"fedcba654321","event":"first_token","at":%.9f}]},"work":{"requests":[{"id":"fedcba654321","slot":"bad"}]}}`, initial.instanceID, later, later, later)
+		live.Store(&mixed)
+		awaitStrata(t, ctx, "independent phase evidence should survive", func() bool {
+			response = request(http.MethodGet, batch, true)
+			var data map[string][]map[string]int
+			return response.Code == http.StatusOK && json.Unmarshal(response.Body.Bytes(), &data) == nil && len(data["requests"]) == 2
+		})
+
 		// Finish the remaining handlers, then prove ordinary traffic is admitted
 		// before taking the completed projection through release.
-		for range 3 {
+		for range 2 {
 			proxy.ServeHTTP(deadlineRecorder{httptest.NewRecorder()}, makeBatchRequest(ctx, http.MethodPost, "/v1/chat/completions", batch))
 		}
 		awaitStrata(t, ctx, "lease should drain normally", func() bool {
@@ -1546,6 +1557,17 @@ func TestREQAPI009StrataProxyVerifiesLiveAssignmentAndIdle(t *testing.T) {
 		})
 		if got := request(http.MethodDelete, batch, true); got.Code != http.StatusOK || got.Body.String() != response.Body.String() {
 			t.Fatalf("release after ordinary drain lost timing: %d %s", got.Code, got.Body.String())
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		rows := payload["requests"]
+		_, hasReading := rows[0]["readingMs"]
+		_, hasConflict := rows[0]["firstTokenMs"]
+		_, hasSecondToken := rows[1]["firstTokenMs"]
+		_, hasBadSlot := rows[1]["slot"]
+		if !hasReading || hasConflict || !hasSecondToken || hasBadSlot || rows[1]["order"] != 2 {
+			t.Fatalf("independent release evidence was lost or misstated: %s", response.Body.String())
 		}
 	})
 }

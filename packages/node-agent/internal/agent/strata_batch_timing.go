@@ -54,14 +54,15 @@ type strataTimingRow struct {
 }
 
 type strataBatchTiming struct {
-	since        time.Time
-	seq          uint64
-	capacity     int
-	invalid      bool
-	ids          []string
-	rows         []strataTimingRow
-	phases       [4][3]float64
-	slotConflict [4]bool
+	since         time.Time
+	seq           uint64
+	capacity      int
+	invalid       bool
+	ids           []string
+	rows          []strataTimingRow
+	phases        [4][3]float64
+	phaseConflict [4][3]bool
+	slotConflict  [4]bool
 }
 
 // Observe the exclusive lease window, not a purported join with Mesh stream IDs.
@@ -69,7 +70,7 @@ type strataBatchTiming struct {
 func (t *strataBatchTiming) observe(s strataTimingSnapshot, now time.Time) bool {
 	origin := float64(t.since.UnixNano()) / 1e9
 	observedAt := float64(now.UnixNano()) / 1e9
-	if t.invalid || s.Activity.LastSeq == nil || len(s.Activity.Events) > 32 || len(s.Work.Requests) > 50 {
+	if t.invalid || s.Activity.LastSeq == nil || len(s.Activity.Events) > 32 {
 		t.invalid = true
 		return false
 	}
@@ -90,48 +91,51 @@ func (t *strataBatchTiming) observe(s strataTimingSnapshot, now time.Time) bool 
 			continue
 		}
 		// Compare on the same clock before quantizing the public offset.
-		if e.At > 0 && e.At < origin && t.index(e.ID) < 0 {
+		index := t.index(e.ID)
+		if e.At > 0 && e.At < origin && index < 0 {
 			continue // between the cached baseline and verified admission
 		}
-		if !(e.At >= origin && e.At <= observedAt) || len(e.ID) != 12 {
-			t.invalid = true
-			return false
-		}
-		offset := int64((e.At - origin) * 1000)
-		index := t.index(e.ID)
+		inWindow := e.At >= origin && e.At <= observedAt
 		if e.Phase == "queued" {
-			if index >= 0 || len(t.rows) == t.capacity {
+			if !inWindow || len(e.ID) != 12 || index >= 0 || len(t.rows) == t.capacity {
 				t.invalid = true
 				return false
 			}
 			t.ids = append(t.ids, e.ID)
 			t.phases[len(t.rows)][0] = e.At
-			t.rows = append(t.rows, strataTimingRow{Order: len(t.rows) + 1, QueuedMS: offset})
+			t.rows = append(t.rows, strataTimingRow{Order: len(t.rows) + 1, QueuedMS: int64((e.At - origin) * 1000)})
 			continue
 		}
-		if index < 0 || e.At < t.phases[index][0] {
+		if index < 0 {
 			t.invalid = true
 			return false
 		}
-		phases := &t.phases[index]
+		phases, conflicts := &t.phases[index], &t.phaseConflict[index]
 		row := &t.rows[index]
-		if e.Phase == "reading" {
-			if (phases[1] != 0 && phases[1] != e.At) || phases[2] != 0 {
-				t.invalid = true
-				return false
-			}
-			phases[1], row.ReadingMS = e.At, &offset
-		} else {
-			if (phases[2] != 0 && phases[2] != e.At) || e.At < phases[1] {
-				t.invalid = true
-				return false
-			}
-			phases[2], row.FirstTokenMS = e.At, &offset
+		phase, field := 1, &row.ReadingMS
+		if e.Phase == "first_token" {
+			phase, field = 2, &row.FirstTokenMS
+		}
+		if conflicts[phase] {
+			continue
+		}
+		if !inWindow || e.At < phases[0] || (phases[phase] != 0 && phases[phase] != e.At) {
+			conflicts[phase], *field = true, nil
+			continue
+		}
+		offset := int64((e.At - origin) * 1000)
+		phases[phase], *field = e.At, &offset
+		if row.ReadingMS != nil && row.FirstTokenMS != nil && phases[1] > phases[2] {
+			conflicts[1], conflicts[2] = true, true
+			row.ReadingMS, row.FirstTokenMS = nil, nil
 		}
 	}
 	if t.seq != *s.Activity.LastSeq {
 		t.invalid = true
 		return false
+	}
+	if len(s.Work.Requests) > 50 {
+		return len(t.rows) > 0 // Slot observations have an independent bound.
 	}
 	for _, request := range s.Work.Requests {
 		if index := t.index(request.ID); index >= 0 && request.Slot != nil && *request.Slot >= 0 && *request.Slot < 4 {

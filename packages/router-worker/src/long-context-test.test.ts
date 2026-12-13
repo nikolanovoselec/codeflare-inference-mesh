@@ -109,9 +109,9 @@ describe('long-context speed test', () => {
   })
 
   it('REQ-API-009 reports optional Strata phases without attributing them to Mesh streams', async () => {
-    const requests = [{ order: 1, slot: 0, queuedMs: 12, readingMs: 24, firstTokenMs: 90 }, { order: 2, queuedMs: 13 }]
+    const requests = [{ order: 1, slot: 0, queuedMs: 12, readingMs: 24, firstTokenMs: 90 }, { order: 2, queuedMs: 13, firstTokenMs: 95 }]
     const { test } = await fixture(262144, true, false, true, { strataTiming: {
-      requests: [{ ...requests[0], nativeId: 'private' }, { ...requests[1], requestId: 'not-a-mesh-stream' }]
+      requests: [{ ...requests[0], nativeId: 'private' }, { ...requests[1], slot: 8, readingMs: 'invalid', requestId: 'not-a-mesh-stream' }]
     } })
     const result = await (await test(options)).json() as { results: unknown[]; strataTiming?: unknown }
     expect(result.strataTiming).toEqual({ requests })
