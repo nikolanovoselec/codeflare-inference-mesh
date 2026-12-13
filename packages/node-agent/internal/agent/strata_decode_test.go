@@ -16,7 +16,14 @@ func TestREQOBS017StrataDecodeResumesAfterClockRollback(t *testing.T) {
 		t.Fatalf("expected an initial observation at %v, got %+v", firstAt, first)
 	}
 
-	rolledBack := firstAt.Add(-time.Minute)
+	idleAt := firstAt.Add(10 * time.Second)
+	idle := observations.observe(idleAt, &generation, json.RawMessage(`{"state":"idle"}`), nil)
+	if len(idle) != 1 || idle[0].ObservedAt != firstAt.UnixMilli() {
+		t.Fatalf("expected the idle probe to retain the original observation, got %+v", idle)
+	}
+
+	// The clock steps back relative to the idle probe, but not the sample.
+	rolledBack := firstAt.Add(5 * time.Second)
 	samples := observations.observe(rolledBack, &generation, generating, json.RawMessage(`{"gpu_util":0}`))
 	if len(samples) != 1 || samples[0].ObservedAt != rolledBack.UnixMilli() || samples[0].GPUUtilPercent == nil || *samples[0].GPUUtilPercent != 0 {
 		t.Fatalf("expected only the new observation after clock rollback, got %+v", samples)

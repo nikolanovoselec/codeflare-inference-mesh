@@ -17,8 +17,9 @@ type StrataDecodeSample struct {
 }
 
 type strataDecodeObservations struct {
-	generation int
-	samples    []StrataDecodeSample
+	generation  int
+	lastProbeAt int64
+	samples     []StrataDecodeSample
 }
 
 func (o *strataDecodeObservations) observe(now time.Time, generation *int, rawLive, rawHardware json.RawMessage) []StrataDecodeSample {
@@ -31,9 +32,10 @@ func (o *strataDecodeObservations) observe(now time.Time, generation *int, rawLi
 		*o = strataDecodeObservations{generation: *generation}
 	}
 	at := now.UnixMilli()
-	if len(o.samples) != 0 && at < o.samples[len(o.samples)-1].ObservedAt {
+	if at < o.lastProbeAt {
 		o.samples = nil
 	}
+	o.lastProbeAt = at
 	first := 0
 	for first < len(o.samples) && at-o.samples[first].ObservedAt > 45_000 {
 		first++
