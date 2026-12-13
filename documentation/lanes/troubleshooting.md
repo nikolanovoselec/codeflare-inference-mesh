@@ -51,7 +51,9 @@
 
 **Cause:** The node's heartbeats are failing — an auth rejection (`router returned 401` after a token problem), an invalid heartbeat field (identity, configuration, or runtime metrics), or a network path fault. Agents before v0.1.0-dev.112 swallowed these failures silently and could also block the first heartbeat behind a hanging runtime download.
 
-**Fix:** Run the agent in the foreground (or read its service log): every heartbeat state change is logged (`heartbeat failed: …` / `heartbeat recovered`), and the local dashboard status carries `lastHeartbeatError` until recovery. A `401` means the node credential is no longer valid — re-enroll the machine with a fresh setup token; for HTTP `400 invalid_heartbeat`, inspect `fields` first. If it contains `metrics`, check the [heartbeat contract](api-reference.md#heartbeat-metrics-fields), including [native Strata placement validation](api-reference.md#native-strata-placement), and correct the report. Repair local configuration only if the rejected fields point to it; a metrics rejection alone does not require re-enrollment. Update agents older than v0.1.0-dev.112 so failures are visible and startup heartbeats never wait on runtime provisioning. ([REQ-NODE-002](../../sdd/spec/node-agent.md#req-node-002-node-claim-and-heartbeat))
+**Fix:** Check the agent foreground output or service log for `heartbeat failed` and `heartbeat recovered`, or the local dashboard for `lastHeartbeatError`. A `401` means the node credential is no longer valid; re-enroll with a fresh setup token. Update agents older than v0.1.0-dev.112 for heartbeat failure visibility and startup heartbeats that do not wait on provisioning. ([REQ-NODE-002](../../sdd/spec/node-agent.md#req-node-002-node-claim-and-heartbeat))
+
+For HTTP `400`, the agent log and local dashboard show only the status, not the rejected fields. If you have the structured Worker response, inspect `fields`: for `metrics`, consult the [heartbeat contract](api-reference.md#heartbeat-metrics-fields), including [native Strata placement validation](api-reference.md#native-strata-placement). A status-only `400` does not justify re-enrollment or configuration repair.
 
 ## Node service crash-loops after install
 
@@ -152,6 +154,8 @@ The error can identify model selection, download, or setup. For setup, MTP conve
 If automatic CPU vision selection finds multiple projectors, check the candidates listed in the error. Even a single candidate is rejected if its publisher size or SHA-256 is missing. In **Vision projector GGUF**, enter the exact repository-relative path of a compatible, verifiable file in the pinned revision. To use text-only mode instead, set **Vision reader → Off** and clear **Vision projector GGUF** and **Max image tokens** if set. See [custom GGUF vision settings](configuration.md#native-strata-profiles). ([REQ-NODE-018](../../sdd/spec/node-agent.md#req-node-018-strata-native-provisioning))
 
 When **Engine recovery** reports failure, unchanged heartbeats do not retry an exhausted recovery. Inspect the machine drawer's runtime error, use **Force Reload** when appropriate, and check **Inference readiness** separately; reload acknowledgement does not mean the model is serving. ([REQ-RUN-028](../../sdd/spec/runtime-profiles.md#req-run-028-bounded-strata-engine-recovery))
+
+Missing or partial [native Strata placement diagnostics](api-reference.md#native-strata-placement) do not indicate a readiness failure. Check **Inference readiness** and the current profile revision separately. If `lastError` reports native Control exit or a readiness timeout, check the local agent service log (`journalctl -u inference-mesh-agent`). For a timeout, it includes a bounded engine-log excerpt when available; captured output stays local. ([REQ-OBS-016](../../sdd/spec/observability.md#req-obs-016-native-strata-expert-placement-diagnostics))
 
 ## Direct llama.cpp model fails to load (`failed to load model`)
 

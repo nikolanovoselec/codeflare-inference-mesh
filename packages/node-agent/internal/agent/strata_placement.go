@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -39,15 +40,11 @@ func withStrataPlacementLog(dir string, rendered []byte) ([]byte, string) {
 }
 
 type strataPlacementObservation struct {
-	file       os.FileInfo
-	scan       strataPlacementScan
-	boundFile  os.FileInfo
-	generation int
-	start      int64
+	file os.FileInfo
+	scan strataPlacementScan
 }
 
 type strataPlacementScan struct {
-	start        int64 // byte offset of the last complete start marker; -1 if absent
 	reserve, ssd *int
 }
 
@@ -69,7 +66,7 @@ func strataPlacementLogInfo(path string) os.FileInfo {
 }
 
 func (o *strataPlacementObservation) apply(path string, before os.FileInfo, generation *int, p *StrataPlacement) {
-	if generation == nil || *generation < 1 || !sameStrataPlacementLog(before, strataPlacementLogInfo(path)) {
+	if generation == nil || *generation != 1 || !sameStrataPlacementLog(before, strataPlacementLogInfo(path)) {
 		return
 	}
 	if !sameStrataPlacementLog(o.file, before) {
@@ -78,25 +75,6 @@ func (o *strataPlacementObservation) apply(path string, before os.FileInfo, gene
 			return
 		}
 		o.file, o.scan = before, scan
-	}
-	if o.scan.start < 0 {
-		return
-	}
-	// Control appends a marker before each spawn and increments gen at READY.
-	// Require a newer marker and the next generation together. Either order
-	// can be observed first; in that window only the metrics counts are safe.
-	if o.boundFile == nil {
-		if *generation != 1 {
-			return
-		}
-		o.boundFile, o.generation, o.start = before, *generation, o.scan.start
-	} else if !os.SameFile(o.boundFile, before) {
-		return
-	} else if *generation == o.generation+1 && o.scan.start > o.start {
-		o.generation, o.start = *generation, o.scan.start
-	}
-	if *generation != o.generation || o.scan.start != o.start {
-		return
 	}
 	p.EffectiveReserveMib = o.scan.reserve
 	if ssd := o.scan.ssd; ssd != nil {
@@ -126,51 +104,29 @@ var (
 	strataReserveLine = regexp.MustCompile(`^q4lite tier: \d+ of \d+ MiB of experts on the card \([\d.]+ % of the experts\), the rest in pinned RAM; floor (\d+) MiB, [\d.]+ s$`)
 )
 
-// Only use complete lines from the most recent start in this private Control
-// log. Earlier engine attempts can coexist in it (including Control retries).
+// A fresh private log must fit in the read budget and contain exactly one
+// attempt. Control emits a start marker for each spawn, but only increments
+// the metrics generation at READY; after retries the two cannot be joined.
 func readStrataPlacementLog(path string) (strataPlacementScan, bool) {
-	scan := strataPlacementScan{start: -1}
-	const limit = 128 << 10
-	f, err := os.Open(path)
-	if err != nil {
-		return scan, false
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		return scan, false
-	}
-	offset := max(int64(0), info.Size()-limit)
-	if _, err := f.Seek(offset, io.SeekStart); err != nil {
-		return scan, false
-	}
-	b, err := io.ReadAll(io.LimitReader(f, info.Size()-offset))
-	if err != nil || int64(len(b)) != info.Size()-offset {
-		return scan, false
+	var scan strataPlacementScan
+	b, whole, ok := readStrataLogTail(path, 128<<10)
+	if !ok || !whole {
+		return scan, ok
 	}
 	text := string(b)
-	if offset != 0 {
-		_, rest, found := strings.Cut(text, "\n")
-		if !found {
-			return scan, true
-		}
-		offset += int64(len(text)-len(rest))
-		text = rest
+	if !strings.HasSuffix(text, "\n") {
+		return scan, true // A partial line could be the next attempt's marker.
 	}
-	end := strings.LastIndexByte(text, '\n')
-	if end < 0 {
-		return scan, true
-	}
-	var noSSD bool
-	for _, raw := range strings.Split(text[:end], "\n") {
+	var started, noSSD bool
+	for _, raw := range strings.Split(text, "\n") {
 		line := strings.TrimSuffix(raw, "\r")
-		position := offset
-		offset += int64(len(raw)+1)
 		switch {
 		case strataEngineStart.MatchString(line):
-			scan = strataPlacementScan{start: position}
-			noSSD = false
-		case scan.start < 0:
+			if started {
+				return strataPlacementScan{}, true
+			}
+			started = true
+		case !started:
 			continue
 		case strataNoSSDLine.MatchString(line):
 			noSSD = true
@@ -183,10 +139,36 @@ func readStrataPlacementLog(path string) (strataPlacementScan, bool) {
 			}
 		}
 	}
-	// Some builds print the generic no-drive line even after the explicit SSD
-	// staging line. The precise expert count takes precedence.
+	// Some builds also print the generic no-drive line after the SSD line.
 	if scan.ssd == nil && noSSD {
 		scan.ssd = strataPlacementNumber("0")
 	}
 	return scan, true
+}
+
+func readStrataLogTail(path string, limit int64) (data []byte, whole, ok bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false, false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, false, false
+	}
+	offset := max(int64(0), info.Size()-limit)
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return nil, false, false
+	}
+	n := info.Size()-offset
+	data, err = io.ReadAll(io.LimitReader(f, n))
+	return data, offset == 0, err == nil && int64(len(data)) == n
+}
+
+// Keep the journal excerpt bounded and escaped. The writer must be the local
+// service log, never a heartbeat error sink.
+func logStrataTimeout(w io.Writer, path string) {
+	if tail, _, ok := readStrataLogTail(path, 4096); ok && len(tail) != 0 {
+		fmt.Fprintf(w, "Strata native readiness timeout, engine log tail: %q\n", tail)
+	}
 }

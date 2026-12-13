@@ -319,7 +319,10 @@ func (m *StrataManager) serveStrata(ctx context.Context,run *strataLifetime,p Mo
    _ = proc.Kill();<-exited;return ctx.Err()
   case <-check.C:
    _ = proc.Kill();<-exited
-   if nativePackName!="" {return fmt.Errorf("Strata readiness timed out for %s. Check the node agent service log for native engine diagnostics",p.UpstreamModel)}
+   if nativePackName!="" {
+    logStrataTimeout(os.Stderr,placementLog)
+    return fmt.Errorf("Strata readiness timed out for %s. Check the node agent service log for native engine diagnostics",p.UpstreamModel)
+   }
    return fmt.Errorf("Strata readiness timed out for %s",p.UpstreamModel)
   case <-tick.C:
    m.mu.Lock()

@@ -626,6 +626,8 @@ When reported, `metrics.strataRecovery` distinguishes `unloaded` (Control report
 
 Missing fields mean unobserved, not zero. Older agents may omit the entire diagnostic. Raw logs are not included. ([REQ-OBS-016](../../sdd/spec/observability.md#req-obs-016-native-strata-expert-placement-diagnostics))
 
+Log-derived reserve and RAM/SSD placement are reported only when the agent can attribute them to the initial ready engine from a complete, single-attempt startup log. If a retry, restart, or incomplete capture makes that uncertain, those fields are omitted. Expert counts observed directly from the ready engine can still be reported.
+
 **Heartbeat validation:** Send `strataPlacement` only with `runtimeKind: "strata"`, `runtimeState: "ready"`, `apiReady: true`, a nonempty `loadedProfileId`, and a positive safe-integer `loadedProfileVersion`. The object must contain at least one field from the table, no unknown fields, and only non-negative safe integers (up to 9,007,199,254,740,991).
 
 If both `ssdExperts` and `nonVramExperts` are present, `ssdExperts` must not exceed `nonVramExperts`. If `pinnedRamExperts` is present, both inputs are required and it must equal `nonVramExperts - ssdExperts`. Invalid reports receive HTTP `400` with `error: "invalid_heartbeat"` and `metrics` in `fields`.

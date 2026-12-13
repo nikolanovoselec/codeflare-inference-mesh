@@ -989,14 +989,11 @@ func TestREQOBS016NativeStrataReportsObservedExpertPlacement(t *testing.T) {
 	var state atomic.Pointer[strataLiveFixture]
 	var engine atomic.Value
 	engine.Store(`{"engine":{"model":"Compact.strata","gen":1,"vram_experts":8000,"host_experts":2240}}`)
-	var onMetrics atomic.Pointer[func(*string)]
 	state.Store(&strataLiveFixture{model: ref, engineModel: "Compact.strata", instanceID: instance,
 		modelState: "loaded", modelContext: 280576, statusContext: 280576, loaded: true})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/metrics" {
-			sample := engine.Load().(string)
-			if hook := onMetrics.Swap(nil); hook != nil { (*hook)(&sample) }
-			fmt.Fprint(w, sample)
+			fmt.Fprint(w, engine.Load().(string))
 			return
 		}
 		state.Load().serve(w, r)
@@ -1046,37 +1043,19 @@ q4lite tier: 11000 of 14000 MiB of experts on the card (78.1 % of the experts), 
 	awaitPlacement(map[string]any{"vramExperts": float64(8000), "nonVramExperts": float64(2240)})
 	if err := os.WriteFile(config.Log, []byte(engineLog), 0o600); err != nil { t.Fatal(err) }
 	awaitPlacement(map[string]any{"vramExperts": float64(8000), "nonVramExperts": float64(2240), "pinnedRamExperts": float64(2000), "ssdExperts": float64(240), "effectiveReserveMib": float64(2480)})
-	allowNextSample := make(chan struct{})
-	defer close(allowNextSample)
-	pauseNextSample := func(sample *string) {
-		<-allowNextSample
-		*sample = engine.Load().(string)
+	// The log is already ahead at probe time: failed and newer attempts
+	// have complete start markers but the ready sample still names gen 1.
+	const retryLog = `[strata] 2026-12-13 14:43:29 engine started: /private/strata --serve
+q4lite tier: 11000 of 14000 MiB of experts on the card (78.1 % of the experts), the rest in pinned RAM; floor 3000 MiB, 10.1 s
+`
+	if err := os.WriteFile(config.Log, []byte(engineLog+retryLog+retryLog), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	hook := func(_ *string) {
-		newLog := engineLog + "[strata] 2026-12-13 14:43:29 engine started: /private/strata --serve\n" +
-			"q4lite tier: 11000 of 14000 MiB of experts on the card (78.1 % of the experts), the rest in pinned RAM; floor 3000 MiB, 10.1 s\n"
-		if err := os.WriteFile(config.Log, []byte(newLog), 0o600); err != nil { t.Error(err) }
-		onMetrics.Store(&pauseNextSample)
-	}
-	onMetrics.Store(&hook)
 	awaitPlacement(map[string]any{"vramExperts": float64(8000), "nonVramExperts": float64(2240)})
-	engine.Store(`{"engine":{"model":"Compact.strata","gen":2}}`)
-	// Let the next sample return the new engine's evidence only.
-	select {
-	case allowNextSample <- struct{}{}:
-	case <-ctx.Done(): t.Fatal(ctx.Err())
-	}
-	awaitPlacement(map[string]any{"effectiveReserveMib": float64(3000)})
-	// The next engine publishes its metrics before the corresponding log arrives.
+	// Skip a generation. Counts remain usable but the log cannot prove
+	// which startup belongs to the engine that supplied them.
 	engine.Store(`{"engine":{"model":"Compact.strata","gen":3,"vram_experts":9000,"host_experts":1240}}`)
 	awaitPlacement(map[string]any{"vramExperts": float64(9000), "nonVramExperts": float64(1240)})
-	f, err := os.OpenFile(config.Log, os.O_APPEND|os.O_WRONLY, 0)
-	if err != nil { t.Fatal(err) }
-	_, err = fmt.Fprint(f, "[strata] 2026-12-13 14:44:29 engine started: /private/strata --serve\n"+
-		"q4lite tier: 11000 of 14000 MiB of experts on the card (78.1 % of the experts), the rest in pinned RAM; floor 2800 MiB, 10.1 s\n")
-	closeErr := f.Close()
-	if err != nil || closeErr != nil { t.Fatalf("append fixture: %v / %v", err, closeErr) }
-	awaitPlacement(map[string]any{"vramExperts": float64(9000), "nonVramExperts": float64(1240), "effectiveReserveMib": float64(2800)})
 	if err := manager.Stop(ctx); err != nil { t.Fatal(err) }
 	check(nil)
 }
@@ -1094,7 +1073,8 @@ func TestREQOBS016NativeStrataBoundsStartupLogEvidence(t *testing.T) {
 		observed bool
 	}{
 		{"explicit no SSD", first, true},
-		{"new start without data", first + "[strata] 2026-12-13 14:43:29 engine started: /private/strata --serve\n", false},
+		{"multiple complete attempts", first + first, false},
+		{"partial next marker", first + "[strata] 2026-12-13", false},
 		{"start marker outside read window", first + strings.Repeat("unrelated output\n", 9000), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1163,4 +1143,17 @@ func TestREQOBS016NativeStrataTimeoutPointsToServiceLog(t *testing.T) {
 			t.Fatalf("expected actionable native readiness timeout, got %+v", got)
 		}
 	})
+}
+
+func TestREQOBS016NativeStrataKeepsBoundedLocalTimeoutExcerpt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "engine.log")
+	if err := os.WriteFile(path, []byte("old detail\n"+strings.Repeat("x", 4096)+"\x1b[2Jnew failure\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var journal strings.Builder
+	logStrataTimeout(&journal, path)
+	got := journal.String()
+	if !strings.Contains(got, `\x1b[2Jnew failure\n`) || strings.Contains(got, "old detail") || strings.ContainsRune(got, '\x1b') || len(got) > 4300 {
+		t.Errorf("unexpected local timeout excerpt (length %d)", len(got))
+	}
 }
