@@ -83,7 +83,7 @@ describe('control-plane API: node listing and lifecycle', () => {
   it('REQ-OBS-016 validates and projects ready Strata placement', async () => {
     let now = 1_700_000_000_000
     const { router, store } = routerFixture({ now: () => now })
-    const profile = { ...buildCustomProfile({ modelRef: 'qwen4-35b-a3b:Compact', split: false, runtime: 'strata', strata: { modelRef: 'qwen4-35b-a3b:Compact', contextWindow: 280576 }, existing: [] }), active: true, rolloutPercent: 100, version: 14 }
+    const profile = { ...buildCustomProfile({ modelRef: 'qwen4-35b-a3b:Compact', split: false, runtime: 'strata', strata: { modelRef: 'qwen4-35b-a3b:Compact', contextWindow: 280576, bindPort: 4600 }, existing: [] }), active: true, rolloutPercent: 100, version: 14 }
     expect(await store.setProfile(profile)).toBe(true)
     const key = await mintKey(router)
     await store.upsertNode(nodeFixture({ nodeTokenVerifier: await hashToken('node-secret') }))
@@ -101,28 +101,36 @@ describe('control-plane API: node listing and lifecycle', () => {
     }
     expect((await heartbeat({ ...base, apiReady: false, strataPlacement: placement })).status).toBe(400)
     const get = (path: string) => router(new Request(`https://router.test${path}`, { headers: bearer(key.token) }))
-    expect(await (await get('/api/v1/nodes/node-a')).json()).toMatchObject({ node: { metrics: { strataPlacement: placement } } })
-    expect(await (await get('/api/v1/status?detail=full')).json()).toMatchObject({ details: { nodes: [{ id: 'node-a', metrics: { strataPlacement: placement } }] } })
-    expect((await router(new Request('https://router.test/api/v1/nodes/node-a'))).status).toBe(401)
-    expect((await heartbeat({ ...base, strataPlacement: { effectiveReserveMib: 0 } })).status).toBe(200)
-    expect(await (await get('/api/v1/nodes/node-a')).json()).toMatchObject({ node: { metrics: { strataPlacement: { effectiveReserveMib: 0 } } } })
-    const checkAbsent = async () => {
-      const node = await (await get('/api/v1/nodes/node-a')).json() as { node: { metrics: unknown } }
-      const status = await (await get('/api/v1/status?detail=full')).json() as { details: { nodes: Array<{ metrics: unknown }> } }
-      for (const metrics of [node.node.metrics, status.details.nodes[0]?.metrics]) {
-        expect(metrics).toMatchObject({ loadedProfileVersion: 14 })
-        expect(metrics).not.toHaveProperty('strataPlacement')
+    type Projection = { id: string; displayStatus: string; metrics: Record<string, unknown> }
+    const projections = async () => {
+      const detail = await (await get('/api/v1/nodes/node-a')).json() as { node: Projection }
+      const list = await (await get('/api/v1/nodes')).json() as { nodes: Projection[] }
+      const status = await (await get('/api/v1/status?detail=full')).json() as { details: { nodes: Projection[] } }
+      return [detail.node, list.nodes.find((n) => n.id === 'node-a')!, status.details.nodes.find((n) => n.id === 'node-a')!]
+    }
+    const checkPlacement = async (want: unknown, serving?: boolean) => {
+      for (const { displayStatus, metrics } of await projections()) {
+        expect(metrics.loadedProfileVersion).toBe(14)
+        if (serving !== undefined) expect(displayStatus === 'Serving').toBe(serving)
+        if (want === undefined) expect(metrics).not.toHaveProperty('strataPlacement')
+        else expect(metrics.strataPlacement).toEqual(want)
       }
     }
-    now += 60_000
-    await checkAbsent()
+    await checkPlacement(placement, true)
+    expect((await router(new Request('https://router.test/api/v1/nodes/node-a'))).status).toBe(401)
+    const partial = { effectiveReserveMib: 0 }
+    expect((await heartbeat({ ...base, strataPlacement: partial })).status).toBe(200)
+    await checkPlacement(partial, true)
+    expect((await heartbeat(base)).status).toBe(200)
+    await checkPlacement(undefined, true)
     expect((await heartbeat({ ...base, strataPlacement: placement })).status).toBe(200)
-    expect(await (await get('/api/v1/nodes/node-a')).json()).toMatchObject({ node: { metrics: { strataPlacement: placement } } })
+    now += 60_000
+    await checkPlacement(undefined, false)
+    expect((await heartbeat({ ...base, strataPlacement: placement })).status).toBe(200)
+    await checkPlacement(placement, true)
     const current = (await store.listProfiles()).find((p) => p.id === profile.id)!
     expect(await store.setProfileIfCurrent({ ...current, version: 15 }, current)).toBe(true)
-    await checkAbsent()
-    expect((await heartbeat(base)).status).toBe(200)
-    expect((await (await get('/api/v1/nodes/node-a')).json() as { node: { metrics: unknown } }).node.metrics).not.toHaveProperty('strataPlacement')
+    await checkPlacement(undefined, false)
   })
 
   it('REQ-API-002 REQ-ADM-030 deactivates and reactivates a node over the automation API', async () => {

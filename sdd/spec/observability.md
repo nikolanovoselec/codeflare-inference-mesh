@@ -294,7 +294,7 @@ This domain covers response metadata, admin status, node metrics, mesh health, a
 
 ### REQ-OBS-011: Runtime error surface
 
-**Intent:** When the managed runtime fails to become ready, the one line that explains why (an OOM, a CUDA error, a lane that never came up) is written to the runtime's stderr and today only reaches the host journal, so an operator has to SSH in to see it. The node agent must capture that line, whichever runtime is active, and ride it on the heartbeat together with the console's raw node_state, so the reason a runtime is wedged is legible from the control plane. mesh-llm and llama.cpp share one capture path but spell their log levels differently, so the classification must hold for both.
+**Intent:** Surface captured runtime errors in heartbeat metrics for runtimes covered by the stderr capture rules. Native Strata launch failures instead point to local service logs without forwarding captured engine output, as defined in [REQ-OBS-016](#req-obs-016-native-strata-expert-placement-diagnostics).
 
 **Applies To:** Node Agent
 
@@ -402,14 +402,17 @@ This domain covers response metadata, admin status, node metrics, mesh health, a
 
 **Acceptance Criteria:**
 
-1. The node agent reports startup expert counts and effective reserve observed for the verified native launch. It omits unobserved values rather than using requested settings. <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::pollStrataLive --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS016NativeStrataReportsObservedExpertPlacement) -->
-2. Optional capture failure does not alter launch or readiness. Native failures direct operators to local service logs without publishing captured output. <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::serveStrata --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS016NativeStrataKeepsLaunchPlanWhenCaptureIsUnavailable) -->
-3. Authenticated Mesh node and detailed status endpoints omit placement when the reported launch no longer qualifies as serving. <!-- @impl: packages/router-worker/src/handlers/status.ts::toApiNode -->
-4. Mesh accepts partial typed observations or omission on heartbeat, but rejects malformed placement and reports without a ready loaded Strata profile. <!-- @impl: packages/router-worker/src/handlers/node-protocol.ts::validNodeMetrics --> <!-- @test: packages/router-worker/src/router-api-nodes.test.ts (REQ-OBS-016 validates and projects ready Strata placement) -->
+1. The node agent reports startup expert counts and effective reserve observed for the verified native launch. It publishes late verified observations and omits unobserved values. <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::pollStrataLive --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS016NativeStrataReportsObservedExpertPlacement) -->
+2. Optional capture failure does not alter launch or readiness. <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::serveStrata --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS016NativeStrataServesWithoutStartupCapture) -->
+3. Native Control exit and readiness timeout direct operators to local service logs without publishing captured output. <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::serveStrata --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS016NativeStrataServesWithoutStartupCapture) --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS016NativeStrataTimeoutPointsToServiceLog) -->
+4. Authenticated Mesh node and detailed status endpoints project accepted placement only while its reported launch qualifies as serving. <!-- @impl: packages/router-worker/src/handlers/status.ts::toApiNode --> <!-- @test: packages/router-worker/src/router-api-nodes.test.ts (REQ-OBS-016 validates and projects ready Strata placement) -->
+5. Mesh accepts partial typed observations or omission on heartbeat, but rejects malformed placement and reports without a ready loaded Strata profile. <!-- @impl: packages/router-worker/src/handlers/node-protocol.ts::validNodeMetrics --> <!-- @test: packages/router-worker/src/router-api-nodes.test.ts (REQ-OBS-016 validates and projects ready Strata placement) -->
 
 **Constraints:** [CON-RUNTIME-001](constraints.md#con-runtime-001-runtime-boundaries)
 
 **Priority:** P1
+
+**Dependencies:** None.
 
 **Verification:** Automated: [Native manager](../../packages/node-agent/internal/agent/strata_manager_test.go), [Status API](../../packages/router-worker/src/router-api-nodes.test.ts)
 

@@ -39,7 +39,15 @@ func withStrataPlacementLog(dir string, rendered []byte) ([]byte, string) {
 }
 
 type strataPlacementObservation struct {
-	file         os.FileInfo
+	file       os.FileInfo
+	scan       strataPlacementScan
+	boundFile  os.FileInfo
+	generation int
+	start      int64
+}
+
+type strataPlacementScan struct {
+	start        int64 // byte offset of the last complete start marker; -1 if absent
 	reserve, ssd *int
 }
 
@@ -60,27 +68,45 @@ func strataPlacementLogInfo(path string) os.FileInfo {
 	return info
 }
 
-func (o *strataPlacementObservation) apply(path string, before os.FileInfo, p *StrataPlacement) {
-	if !sameStrataPlacementLog(before, strataPlacementLogInfo(path)) {
+func (o *strataPlacementObservation) apply(path string, before os.FileInfo, generation *int, p *StrataPlacement) {
+	if generation == nil || *generation < 1 || !sameStrataPlacementLog(before, strataPlacementLogInfo(path)) {
 		return
 	}
 	if !sameStrataPlacementLog(o.file, before) {
-		reserve, ssd := readStrataPlacementLog(path)
-		if !sameStrataPlacementLog(before, strataPlacementLogInfo(path)) {
+		scan, ok := readStrataPlacementLog(path)
+		if !ok || !sameStrataPlacementLog(before, strataPlacementLogInfo(path)) {
 			return
 		}
-		*o = strataPlacementObservation{file: before, reserve: reserve, ssd: ssd}
+		o.file, o.scan = before, scan
 	}
-	p.EffectiveReserveMib = o.reserve
-	if o.ssd == nil {
+	if o.scan.start < 0 {
 		return
 	}
-	if p.NonVRAMExperts == nil {
-		p.SSDExperts = o.ssd
-	} else if *o.ssd <= *p.NonVRAMExperts {
-		p.SSDExperts = o.ssd
-		pinned := *p.NonVRAMExperts - *o.ssd
-		p.PinnedRAMExperts = &pinned
+	// Control appends a marker before each spawn and increments gen at READY.
+	// Require a newer marker and the next generation together. Either order
+	// can be observed first; in that window only the metrics counts are safe.
+	if o.boundFile == nil {
+		if *generation != 1 {
+			return
+		}
+		o.boundFile, o.generation, o.start = before, *generation, o.scan.start
+	} else if !os.SameFile(o.boundFile, before) {
+		return
+	} else if *generation == o.generation+1 && o.scan.start > o.start {
+		o.generation, o.start = *generation, o.scan.start
+	}
+	if *generation != o.generation || o.scan.start != o.start {
+		return
+	}
+	p.EffectiveReserveMib = o.scan.reserve
+	if ssd := o.scan.ssd; ssd != nil {
+		if p.NonVRAMExperts == nil {
+			p.SSDExperts = ssd
+		} else if *ssd <= *p.NonVRAMExperts {
+			p.SSDExperts = ssd
+			pinned := *p.NonVRAMExperts - *ssd
+			p.PinnedRAMExperts = &pinned
+		}
 	}
 }
 
@@ -102,60 +128,65 @@ var (
 
 // Only use complete lines from the most recent start in this private Control
 // log. Earlier engine attempts can coexist in it (including Control retries).
-func readStrataPlacementLog(path string) (reserve, ssd *int) {
+func readStrataPlacementLog(path string) (strataPlacementScan, bool) {
+	scan := strataPlacementScan{start: -1}
 	const limit = 128 << 10
 	f, err := os.Open(path)
 	if err != nil {
-		return
+		return scan, false
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
-		return
+		return scan, false
 	}
 	offset := max(int64(0), info.Size()-limit)
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
-		return
+		return scan, false
 	}
 	b, err := io.ReadAll(io.LimitReader(f, info.Size()-offset))
-	if err != nil {
-		return
+	if err != nil || int64(len(b)) != info.Size()-offset {
+		return scan, false
 	}
 	text := string(b)
 	if offset != 0 {
 		_, rest, found := strings.Cut(text, "\n")
 		if !found {
-			return
+			return scan, true
 		}
+		offset += int64(len(text)-len(rest))
 		text = rest
 	}
 	end := strings.LastIndexByte(text, '\n')
 	if end < 0 {
-		return
+		return scan, true
 	}
-	var started, noSSD bool
+	var noSSD bool
 	for _, raw := range strings.Split(text[:end], "\n") {
 		line := strings.TrimSuffix(raw, "\r")
+		position := offset
+		offset += int64(len(raw)+1)
 		switch {
 		case strataEngineStart.MatchString(line):
-			started, noSSD, ssd, reserve = true, false, nil, nil
-		case !started:
+			scan = strataPlacementScan{start: position}
+			noSSD = false
+		case scan.start < 0:
 			continue
 		case strataNoSSDLine.MatchString(line):
 			noSSD = true
 		default:
 			if match := strataSSDLine.FindStringSubmatch(line); match != nil {
-				ssd = strataPlacementNumber(match[1])
+				scan.ssd = strataPlacementNumber(match[1])
 			}
 			if match := strataReserveLine.FindStringSubmatch(line); match != nil {
-				reserve = strataPlacementNumber(match[1])
+				scan.reserve = strataPlacementNumber(match[1])
 			}
 		}
 	}
 	// Some builds print the generic no-drive line even after the explicit SSD
 	// staging line. The precise expert count takes precedence.
-	if ssd == nil && noSSD {
-		ssd = strataPlacementNumber("0")
+	if scan.ssd == nil && noSSD {
+		scan.ssd = strataPlacementNumber("0")
 	}
-	return reserve, ssd
+	return scan, true
 }

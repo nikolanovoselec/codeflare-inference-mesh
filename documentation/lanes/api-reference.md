@@ -163,7 +163,7 @@ A `reloadNonce` echo acknowledges acceptance, not runtime readiness. An accepted
 - `llamacppBackend` — verified managed backend family; `unknown` for a custom or host binary whose build is not verified by the installer.
 - `vllmVersion` — the installed vLLM version (read from the node's completion marker, so it can disagree with the desired selection mid-upgrade) when the node runs a direct vLLM profile.
 - `strataReleaseVersion`, `strataControlVersion`, and `strataEngineVersion` report the verified bundle and components. `strataContextWindow`, `strataDrafting`, and `strataVision` report effective settings. Readiness requires 262,144 observed context tokens or the higher configured window, even in Auto. ([REQ-RUN-027](../../sdd/spec/runtime-profiles.md#req-run-027-managed-native-strata-lifecycle))
-- [`strataPlacement`](#native-strata-placement) — optional typed startup observations. Send it only with `runtimeKind: "strata"`, `runtimeState: "ready"`, `apiReady: true`, a nonempty `loadedProfileId`, and a positive integer `loadedProfileVersion`. If present, the object must contain at least one documented field; malformed reports receive `400 invalid_heartbeat` with `metrics` in `fields`. ([REQ-OBS-016](../../sdd/spec/observability.md#req-obs-016-native-strata-expert-placement-diagnostics))
+- [`strataPlacement`](#native-strata-placement) — optional typed startup observations for a ready native Strata launch. See the shared placement contract for heartbeat validation.
 - `strataFailedProfileId` and `strataFailedProfileVersion`, when present together, identify the Strata profile generation that reported `lastError`. They do not indicate readiness. Older agents may omit both. ([REQ-OBS-012](../../sdd/spec/observability.md#req-obs-012-runtime-status-detail-surface))
 - `platform` and `cudaAvailable` — observed host OS and NVIDIA CUDA probe results; absent when the agent has not probed. ([REQ-NODE-016](../../sdd/spec/node-agent.md#req-node-016-direct-runtime-backend-identity))
 - The scheduler's vLLM capability gate fails closed on absent capabilities, so an observed `false` is a real answer distinct from "not reported". ([REQ-SCH-003](../../sdd/spec/state-scheduling.md#req-sch-003-node-eligibility-and-scheduler-miss-responses))
@@ -624,7 +624,11 @@ When reported, `metrics.strataRecovery` distinguishes `unloaded` (Control report
 | `pinnedRamExperts` | Non-VRAM experts minus SSD experts. Returned only when both inputs are known. |
 | `effectiveReserveMib` | Observed startup VRAM floor in MiB, not the requested profile setting. |
 
-Fields are non-negative integers. Missing fields mean unobserved, not zero. Older agents may omit the entire diagnostic. Raw logs are not included in this field. ([REQ-OBS-016](../../sdd/spec/observability.md#req-obs-016-native-strata-expert-placement-diagnostics))
+Missing fields mean unobserved, not zero. Older agents may omit the entire diagnostic. Raw logs are not included. ([REQ-OBS-016](../../sdd/spec/observability.md#req-obs-016-native-strata-expert-placement-diagnostics))
+
+**Heartbeat validation:** Send `strataPlacement` only with `runtimeKind: "strata"`, `runtimeState: "ready"`, `apiReady: true`, a nonempty `loadedProfileId`, and a positive safe-integer `loadedProfileVersion`. The object must contain at least one field from the table, no unknown fields, and only non-negative safe integers (up to 9,007,199,254,740,991).
+
+If both `ssdExperts` and `nonVramExperts` are present, `ssdExperts` must not exceed `nonVramExperts`. If `pinnedRamExperts` is present, both inputs are required and it must equal `nonVramExperts - ssdExperts`. Invalid reports receive HTTP `400` with `error: "invalid_heartbeat"` and `metrics` in `fields`.
 
 ### GET /api/v1/nodes/{id}
 

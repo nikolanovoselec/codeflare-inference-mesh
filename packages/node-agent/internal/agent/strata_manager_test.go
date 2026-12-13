@@ -1006,7 +1006,7 @@ func TestREQOBS016NativeStrataReportsObservedExpertPlacement(t *testing.T) {
 	profile := strataProfileFixture(t, ref, fmt.Sprintf(`{"modelRef":%q,"bindPort":%d,"parallel":4,"contextWindow":280576,"vramReserveMib":2048}`, ref, port))
 	launches := make(chan strataLaunch, 1)
 	manager := managerWithStrataFixture(t, profile, "component:strata-q4-lite/strata-q4-lite", []string{"--model", "Compact.strata"}, false, launches)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	if err := manager.Start(ctx); err != nil {
 		t.Fatal(err)
@@ -1067,6 +1067,16 @@ q4lite tier: 11000 of 14000 MiB of experts on the card (78.1 % of the experts), 
 	case <-ctx.Done(): t.Fatal(ctx.Err())
 	}
 	awaitPlacement(map[string]any{"effectiveReserveMib": float64(3000)})
+	// The next engine publishes its metrics before the corresponding log arrives.
+	engine.Store(`{"engine":{"model":"Compact.strata","gen":3,"vram_experts":9000,"host_experts":1240}}`)
+	awaitPlacement(map[string]any{"vramExperts": float64(9000), "nonVramExperts": float64(1240)})
+	f, err := os.OpenFile(config.Log, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil { t.Fatal(err) }
+	_, err = fmt.Fprint(f, "[strata] 2026-12-13 14:44:29 engine started: /private/strata --serve\n"+
+		"q4lite tier: 11000 of 14000 MiB of experts on the card (78.1 % of the experts), the rest in pinned RAM; floor 2800 MiB, 10.1 s\n")
+	closeErr := f.Close()
+	if err != nil || closeErr != nil { t.Fatalf("append fixture: %v / %v", err, closeErr) }
+	awaitPlacement(map[string]any{"vramExperts": float64(9000), "nonVramExperts": float64(1240), "effectiveReserveMib": float64(2800)})
 	if err := manager.Stop(ctx); err != nil { t.Fatal(err) }
 	check(nil)
 }
@@ -1076,6 +1086,9 @@ func TestREQOBS016NativeStrataBoundsStartupLogEvidence(t *testing.T) {
 		"q4lite tier: every expert is in VRAM or pinned RAM, nothing is read from the drive (RAM budget 4096 MiB)\n" +
 		"q4lite tier: 11000 of 14000 MiB of experts on the card (78.1 % of the experts), the rest in pinned RAM; floor 2480 MiB, 10.1 s\n"
 	path := filepath.Join(t.TempDir(), "engine.log")
+	if _, ok := readStrataPlacementLog(path); ok {
+		t.Fatal("an unavailable log must not be cached as a completed scan")
+	}
 	for _, tc := range []struct {
 		name, log string
 		observed bool
@@ -1086,7 +1099,9 @@ func TestREQOBS016NativeStrataBoundsStartupLogEvidence(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := os.WriteFile(path, []byte(tc.log), 0o600); err != nil { t.Fatal(err) }
-			reserve, ssd := readStrataPlacementLog(path)
+			scan, ok := readStrataPlacementLog(path)
+			if !ok { t.Fatal("fixture log was not scanned") }
+			reserve, ssd := scan.reserve, scan.ssd
 			if tc.observed {
 				if reserve == nil || *reserve != 2480 || ssd == nil || *ssd != 0 {
 					t.Fatal("expected explicit reserve and zero SSD experts")
@@ -1098,14 +1113,54 @@ func TestREQOBS016NativeStrataBoundsStartupLogEvidence(t *testing.T) {
 	}
 }
 
-func TestREQOBS016NativeStrataKeepsLaunchPlanWhenCaptureIsUnavailable(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.Mkdir(filepath.Join(dir, "engine.log"), 0o700); err != nil {
+func TestREQOBS016NativeStrataServesWithoutStartupCapture(t *testing.T) {
+	const model = "qwen4-35b-a3b:Compact"
+	live := strataLiveFixture{model: model, engineModel: "Compact.strata", instanceID: "10bf71f2392a46cc95e5f87d068a0a2e", modelState: "loaded", modelContext: 280576, statusContext: 280576, loaded: true}
+	server := httptest.NewServer(http.HandlerFunc(live.serve))
+	defer server.Close()
+	port := server.Listener.Addr().(*net.TCPAddr).Port
+	profile := strataProfileFixture(t, model, fmt.Sprintf(`{"modelRef":%q,"bindPort":%d,"parallel":4,"contextWindow":280576}`, model, port))
+	launches := make(chan strataLaunch, 1)
+	manager := managerWithStrataFixture(t, profile, "component:strata-q4-lite/strata-q4-lite", []string{"--model", "Compact.strata"}, false, launches)
+	// Use a real path collision to make only the optional capture unavailable.
+	blocked := t.TempDir()
+	if err := os.Mkdir(filepath.Join(blocked, "engine.log"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	plan := []byte(`{"exe":"component:strata-q4-lite/strata-q4-lite","args":["--parallel","4"]}`)
-	configured, logPath := withStrataPlacementLog(dir, plan)
-	if string(configured) != string(plan) || logPath != "" {
-		t.Fatalf("optional capture changed the launch plan: %s (%q)", configured, logPath)
+	manager.capturePlacement = func(_ string, plan []byte) ([]byte, string) { return withStrataPlacementLog(blocked, plan) }
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := manager.Start(ctx); err != nil { t.Fatal(err) }
+	launch := waitForStrataLaunch(t, ctx, launches)
+	publishStrataReadyFixture(t, launch, port, model)
+	awaitStrata(t, ctx, "native profile must serve without optional capture", manager.APIReady)
+	if got := manager.Metrics(); got.StrataPlacement != nil || manager.TargetURL() != server.URL {
+		t.Fatalf("expected serving without fabricated placement, got %+v", got)
 	}
+	const private = "/private/model/engine.log: driver detail"
+	launch.proc.exitNow(errors.New(private))
+	awaitStrata(t, ctx, "native Control failure not observed", func() bool { return manager.State() == "failed" })
+	got := manager.Metrics()
+	if got.APIReady || strings.Contains(got.LastError, private) || !strings.Contains(got.LastError, "Check the node agent service log") {
+		t.Fatalf("expected safe and actionable native failure, got %+v", got)
+	}
+}
+
+func TestREQOBS016NativeStrataTimeoutPointsToServiceLog(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const model = "qwen4-35b-a3b:Compact"
+		p := strataProfileFixture(t, model, `{"modelRef":"qwen4-35b-a3b:Compact","bindPort":4600}`)
+		launches := make(chan strataLaunch, 1)
+		manager := managerWithStrataFixture(t, p, "component:strata-q4-lite/strata-q4-lite", []string{"--model", "Compact.strata"}, false, launches)
+		ctx, cancel := context.WithTimeout(context.Background(), 46*time.Minute)
+		defer cancel()
+		if err := manager.Start(ctx); err != nil { t.Fatal(err) }
+		waitForStrataLaunch(t, ctx, launches) // Control never publishes a ready record.
+		time.Sleep(45*time.Minute + time.Second)
+		synctest.Wait()
+		got := manager.Metrics()
+		if got.APIReady || !strings.Contains(got.LastError, "readiness timed out") || !strings.Contains(got.LastError, "Check the node agent service log") {
+			t.Fatalf("expected actionable native readiness timeout, got %+v", got)
+		}
+	})
 }
