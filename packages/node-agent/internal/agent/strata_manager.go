@@ -276,13 +276,7 @@ func (m *StrataManager) serveStrata(ctx context.Context,run *strataLifetime,p Mo
   // file; never use a path from the prepared config or expose its contents.
   // Control can echo the engine log on failure. Keep that stderr local.
   stderr=os.Stderr
-  placementLog=filepath.Join(dir,"engine.log")
-  if err:=writeStrataPrivateFile(placementLog,nil);err!=nil{return err}
-  var config map[string]json.RawMessage
-  if err:=json.Unmarshal(rendered,&config);err!=nil{return err}
-  config["log"],_=json.Marshal(placementLog)
-  rendered,err=json.Marshal(config)
-  if err!=nil{return err}
+  rendered,placementLog=withStrataPlacementLog(dir,rendered)
  }
  if err:=writeStrataPrivateFile(cfg,rendered);err!=nil{return err}
  port:=p.Strata.BindPort
@@ -318,6 +312,7 @@ func (m *StrataManager) serveStrata(ctx context.Context,run *strataLifetime,p Mo
  for {
   select {
   case err:=<-exited:
+   if nativePackName!="" {return errors.New("Strata Control exited. Check the node agent service log for native engine diagnostics")}
    return fmt.Errorf("Strata Control exited: %v",err)
   case <-ctx.Done():
    _ = proc.Kill();<-exited;return ctx.Err()
@@ -454,12 +449,8 @@ type strataStatus struct {
  Concurrency struct {Serving int `json:"serving"`} `json:"concurrency"`
 }
 
-type strataPlacementObservation struct {
- gen int
- value *StrataPlacement
-}
-
 func (m *StrataManager) pollStrataLive(ctx context.Context,target,instance string,p ModelProfile,visionHint,nativePackName,placementLog string,placement *strataPlacementObservation)(NodeMetrics,error){
+ before:=strataPlacementLogInfo(placementLog)
  fail:=func(why string)(NodeMetrics,error){return NodeMetrics{},fmt.Errorf("Strata not ready: %s",why)}
  var list struct {Data []struct {
   ID string `json:"id"`
@@ -488,7 +479,7 @@ func (m *StrataManager) pollStrataLive(ctx context.Context,target,instance strin
  if ctxMax < max(strataMinContext, strataContext(p)) { return fail("effective context is below the Strata minimum or requested window") }
  if p.Strata.Parallel>0 && status.Concurrency.Serving>0 && status.Concurrency.Serving!=p.Strata.Parallel{return fail("effective parallelism differs")}
  var metrics struct {
-  Engine struct {Model string `json:"model"`; Drafting string `json:"drafting"`; Images json.RawMessage `json:"images"`; VisionDevice string `json:"vision_device"`; VisionNote string `json:"vision_note"`; Generation json.RawMessage `json:"gen"`; VRAMExperts json.RawMessage `json:"vram_experts"`; HostExperts json.RawMessage `json:"host_experts"`} `json:"engine"`
+  Engine struct {Model string `json:"model"`; Drafting string `json:"drafting"`; Images json.RawMessage `json:"images"`; VisionDevice string `json:"vision_device"`; VisionNote string `json:"vision_note"`; VRAMExperts json.RawMessage `json:"vram_experts"`; HostExperts json.RawMessage `json:"host_experts"`} `json:"engine"`
  }
  if err:=m.strataProbe(ctx,target,"/metrics",&metrics);err!=nil{return fail(err.Error())}
  var telemetry struct{ Instance struct{ID string `json:"id"`; State string `json:"state"`} `json:"instance"` }
@@ -530,15 +521,9 @@ func (m *StrataManager) pollStrataLive(ctx context.Context,target,instance strin
  if asked:=p.Strata.Vision;!oneOf(asked,"","auto") && vision!=asked{return fail("effective vision differs from explicit selection")}
  var observed *StrataPlacement
  if nativePackName!="" {
-  observed=observedStrataPlacement(metrics.Engine.VRAMExperts,metrics.Engine.HostExperts)
-  gen:=strataPlacementNumber(string(metrics.Engine.Generation))
-  if observed!=nil && gen!=nil && *gen>0 {
-   if placement.value==nil || placement.gen!=*gen || placement.value.VRAMExperts!=observed.VRAMExperts || placement.value.NonVRAMExperts!=observed.NonVRAMExperts {
-    readStrataPlacementLog(placementLog,observed)
-    *placement=strataPlacementObservation{gen:*gen,value:observed}
-   }
-   observed=placement.value
-  }else{*placement=strataPlacementObservation{}}
+  p:=StrataPlacement{VRAMExperts:strataPlacementNumber(string(metrics.Engine.VRAMExperts)),NonVRAMExperts:strataPlacementNumber(string(metrics.Engine.HostExperts))}
+  placement.apply(placementLog,before,&p)
+  if p!=(StrataPlacement{}) {observed=&p}
  }
  return NodeMetrics{StrataPlacement:observed,LoadedModel:p.UpstreamModel,LoadedProfileID:p.ID,LoadedProfileVersion:p.Version,ReadyModels:[]string{p.UpstreamModel},APIReady:true,StrataContextWindow:ctxMax,StrataDrafting:draft,StrataVision:vision},nil
 }

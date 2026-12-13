@@ -987,11 +987,16 @@ func TestREQOBS016NativeStrataReportsObservedExpertPlacement(t *testing.T) {
 	const ref = "qwen4-35b-a3b:Compact"
 	const instance = "10bf71f2392a46cc95e5f87d068a0a2e"
 	var state atomic.Pointer[strataLiveFixture]
+	var engine atomic.Value
+	engine.Store(`{"engine":{"model":"Compact.strata","gen":1,"vram_experts":8000,"host_experts":2240}}`)
+	var onMetrics atomic.Pointer[func(*string)]
 	state.Store(&strataLiveFixture{model: ref, engineModel: "Compact.strata", instanceID: instance,
 		modelState: "loaded", modelContext: 280576, statusContext: 280576, loaded: true})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/metrics" {
-			fmt.Fprint(w, `{"engine":{"model":"Compact.strata","gen":1,"vram_experts":8000,"host_experts":2240}}`)
+			sample := engine.Load().(string)
+			if hook := onMetrics.Swap(nil); hook != nil { (*hook)(&sample) }
+			fmt.Fprint(w, sample)
 			return
 		}
 		state.Load().serve(w, r)
@@ -1018,7 +1023,7 @@ q4lite tier: 240 experts (2.3 %) stay in the model file (RAM budget 4096 MiB): r
 q4lite tier: every expert is in VRAM or pinned RAM, nothing is read from the drive (RAM budget 4096 MiB)
 q4lite tier: 11000 of 14000 MiB of experts on the card (78.1 % of the experts), the rest in pinned RAM; floor 2480 MiB, 10.1 s
 `
-	if err := os.WriteFile(config.Log, []byte(engineLog), 0o600); err != nil { t.Fatal(err) }
+	if err := os.WriteFile(config.Log, []byte(strings.SplitN(engineLog, "\n", 2)[0]+"\n"), 0o600); err != nil { t.Fatal(err) }
 	publishStrataReadyFixture(t, launch, port, ref)
 	awaitStrata(t, ctx, "native profile not ready", manager.APIReady)
 	check := func(want map[string]any) {
@@ -1029,12 +1034,44 @@ q4lite tier: 11000 of 14000 MiB of experts on the card (78.1 % of the experts), 
 		if err := json.Unmarshal(data, &metrics); err != nil { t.Fatal(err) }
 		if got, exists := metrics["strataPlacement"]; (want == nil && exists) || (want != nil && !reflect.DeepEqual(got, want)) { t.Errorf("placement = %#v, want %#v", metrics["strataPlacement"], want) }
 	}
-	check(map[string]any{"vramExperts": float64(8000), "nonVramExperts": float64(2240), "pinnedRamExperts": float64(2000), "ssdExperts": float64(240), "effectiveReserveMib": float64(2480)})
+	awaitPlacement := func(want map[string]any) {
+		t.Helper()
+		awaitStrata(t, ctx, "expected live placement did not arrive", func() bool {
+			data, _ := json.Marshal(manager.Metrics())
+			var metrics map[string]any
+			_ = json.Unmarshal(data, &metrics)
+			return reflect.DeepEqual(metrics["strataPlacement"], want)
+		})
+	}
+	awaitPlacement(map[string]any{"vramExperts": float64(8000), "nonVramExperts": float64(2240)})
+	if err := os.WriteFile(config.Log, []byte(engineLog), 0o600); err != nil { t.Fatal(err) }
+	awaitPlacement(map[string]any{"vramExperts": float64(8000), "nonVramExperts": float64(2240), "pinnedRamExperts": float64(2000), "ssdExperts": float64(240), "effectiveReserveMib": float64(2480)})
+	allowNextSample := make(chan struct{})
+	defer close(allowNextSample)
+	pauseNextSample := func(sample *string) {
+		<-allowNextSample
+		*sample = engine.Load().(string)
+	}
+	hook := func(_ *string) {
+		newLog := engineLog + "[strata] 2026-12-13 14:43:29 engine started: /private/strata --serve\n" +
+			"q4lite tier: 11000 of 14000 MiB of experts on the card (78.1 % of the experts), the rest in pinned RAM; floor 3000 MiB, 10.1 s\n"
+		if err := os.WriteFile(config.Log, []byte(newLog), 0o600); err != nil { t.Error(err) }
+		onMetrics.Store(&pauseNextSample)
+	}
+	onMetrics.Store(&hook)
+	awaitPlacement(map[string]any{"vramExperts": float64(8000), "nonVramExperts": float64(2240)})
+	engine.Store(`{"engine":{"model":"Compact.strata","gen":2}}`)
+	// Let the next sample return the new engine's evidence only.
+	select {
+	case allowNextSample <- struct{}{}:
+	case <-ctx.Done(): t.Fatal(ctx.Err())
+	}
+	awaitPlacement(map[string]any{"effectiveReserveMib": float64(3000)})
 	if err := manager.Stop(ctx); err != nil { t.Fatal(err) }
 	check(nil)
 }
 
-func TestREQOBS016NativeStrataOmitsUnobservedPlacementAfterRestart(t *testing.T) {
+func TestREQOBS016NativeStrataBoundsStartupLogEvidence(t *testing.T) {
 	const first = "[strata] 2026-12-13 14:42:29 engine started: /private/strata --serve\n" +
 		"q4lite tier: every expert is in VRAM or pinned RAM, nothing is read from the drive (RAM budget 4096 MiB)\n" +
 		"q4lite tier: 11000 of 14000 MiB of experts on the card (78.1 % of the experts), the rest in pinned RAM; floor 2480 MiB, 10.1 s\n"
@@ -1049,15 +1086,26 @@ func TestREQOBS016NativeStrataOmitsUnobservedPlacementAfterRestart(t *testing.T)
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := os.WriteFile(path, []byte(tc.log), 0o600); err != nil { t.Fatal(err) }
-			placement := &StrataPlacement{VRAMExperts: 8000, NonVRAMExperts: 2240}
-			readStrataPlacementLog(path, placement)
+			reserve, ssd := readStrataPlacementLog(path)
 			if tc.observed {
-				if placement.EffectiveReserveMib == nil || *placement.EffectiveReserveMib != 2480 || placement.SSDExperts == nil || *placement.SSDExperts != 0 || placement.PinnedRAMExperts == nil || *placement.PinnedRAMExperts != 2240 {
-					t.Fatalf("expected explicit startup observations, got %+v", placement)
+				if reserve == nil || *reserve != 2480 || ssd == nil || *ssd != 0 {
+					t.Fatal("expected explicit reserve and zero SSD experts")
 				}
-			} else if placement.EffectiveReserveMib != nil || placement.SSDExperts != nil || placement.PinnedRAMExperts != nil {
-				t.Fatalf("unobserved values leaked from a previous launch: %+v", placement)
+			} else if reserve != nil || ssd != nil {
+				t.Fatal("unobserved values leaked from a previous launch")
 			}
 		})
+	}
+}
+
+func TestREQOBS016NativeStrataKeepsLaunchPlanWhenCaptureIsUnavailable(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "engine.log"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	plan := []byte(`{"exe":"component:strata-q4-lite/strata-q4-lite","args":["--parallel","4"]}`)
+	configured, logPath := withStrataPlacementLog(dir, plan)
+	if string(configured) != string(plan) || logPath != "" {
+		t.Fatalf("optional capture changed the launch plan: %s (%q)", configured, logPath)
 	}
 }

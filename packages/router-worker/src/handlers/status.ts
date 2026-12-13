@@ -200,11 +200,17 @@ export async function handleApiStatus(request: Request, deps: RouterDeps, reques
 
 /** Machine-facing node projection: identity, state, and metrics — never token verifiers or internal ports. */
 export function toApiNode(node: NodeRecord, runtimeVersions?: RuntimeBinaryVersions, readiness?: NodeReadiness) {
+  const displayStatus = nodeDisplayStatus(node, readiness)
+  let metrics = node.metrics
+  if (metrics?.strataPlacement && (node.runtime !== 'strata' || displayStatus !== 'Serving')) {
+    const { strataPlacement: _placement, ...otherMetrics } = metrics
+    metrics = otherMetrics
+  }
   return {
     id: node.id,
     displayName: node.displayName,
     status: node.status,
-    displayStatus: nodeDisplayStatus(node, readiness),
+    displayStatus,
     meshIp: node.meshIp,
     publicModels: node.publicModels,
     activeProfileIds: node.activeProfileIds,
@@ -214,7 +220,7 @@ export function toApiNode(node: NodeRecord, runtimeVersions?: RuntimeBinaryVersi
     runtime: node.runtime,
     ...(node.runtimeModel !== undefined ? { runtimeModel: node.runtimeModel } : {}),
     ...(node.agentVersion !== undefined ? { agentVersion: node.agentVersion } : {}),
-    ...(node.metrics !== undefined ? { metrics: node.metrics } : {}),
+    ...(metrics !== undefined ? { metrics } : {}),
     ...(runtimeVersions !== undefined ? { runtimeInstall: runtimeBinaryStatus(node, runtimeVersions) } : {}),
     maxVramGbOverride: node.maxVramGbOverride ?? null,
     meshId: nodeMeshId(node),

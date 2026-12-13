@@ -7,6 +7,7 @@
 import { bearer, heartbeatBody, mintKey, routerFixture } from './router-test-support'
 import { createTokenRecord, hashToken } from './auth'
 import { describe, expect, it } from 'vitest'
+import { buildCustomProfile } from './profiles'
 import { nodeFixture } from './test-helpers'
 
 describe('control-plane API: node listing and lifecycle', () => {
@@ -80,24 +81,46 @@ describe('control-plane API: node listing and lifecycle', () => {
   })
 
   it('REQ-OBS-016 validates and projects ready Strata placement', async () => {
-    const { router, store } = routerFixture()
+    let now = 1_700_000_000_000
+    const { router, store } = routerFixture({ now: () => now })
+    const profile = { ...buildCustomProfile({ modelRef: 'qwen4-35b-a3b:Compact', split: false, runtime: 'strata', strata: { modelRef: 'qwen4-35b-a3b:Compact', contextWindow: 280576 }, existing: [] }), active: true, rolloutPercent: 100, version: 14 }
+    expect(await store.setProfile(profile)).toBe(true)
     const key = await mintKey(router)
     await store.upsertNode(nodeFixture({ nodeTokenVerifier: await hashToken('node-secret') }))
-    const base = { runtimeKind: 'strata', runtimeState: 'ready', activeRequests: 0, apiReady: true, loadedProfileId: 'compact', loadedProfileVersion: 14 }
+    const base = { runtimeKind: 'strata', runtimeState: 'ready', activeRequests: 0, apiReady: true, loadedProfileId: profile.id, loadedProfileVersion: 14, platform: 'linux', cudaAvailable: true, readyModels: [profile.upstreamModel], strataContextWindow: 327680, strataVision: 'cpu', strataDrafting: 'mtp' }
     const placement = { vramExperts: 8000, nonVramExperts: 2240, pinnedRamExperts: 2000, ssdExperts: 240, effectiveReserveMib: 2480 }
     const heartbeat = async (metrics: Record<string, unknown>) => router(new Request('https://router.test/node/heartbeat', {
       method: 'POST', headers: { ...bearer('node-secret'), 'content-type': 'application/json' },
-      body: heartbeatBody({ runtime: 'strata', activeProfileIds: ['compact'], metrics })
+      body: heartbeatBody({ runtime: 'strata', activeProfileIds: [profile.id], publicModels: profile.publicAliases, metrics })
     }))
     expect((await heartbeat({ ...base, strataPlacement: placement })).status).toBe(200)
-    for (const strataPlacement of [{ ...placement, log: 'private raw log' }, { ...placement, pinnedRamExperts: -1 }, { ...placement, ssdExperts: 5000 }]) {
-      expect((await heartbeat({ ...base, strataPlacement })).status).toBe(400)
+    for (const strataPlacement of [{}, { ...placement, log: 'private raw log' }, { ...placement, pinnedRamExperts: -1 }, { ...placement, ssdExperts: 5000 }]) {
+      const rejected = await heartbeat({ ...base, strataPlacement })
+      expect(rejected.status).toBe(400)
+      expect(await rejected.json()).toMatchObject({ error: 'invalid_heartbeat', fields: ['metrics'] })
     }
     expect((await heartbeat({ ...base, apiReady: false, strataPlacement: placement })).status).toBe(400)
     const get = (path: string) => router(new Request(`https://router.test${path}`, { headers: bearer(key.token) }))
     expect(await (await get('/api/v1/nodes/node-a')).json()).toMatchObject({ node: { metrics: { strataPlacement: placement } } })
     expect(await (await get('/api/v1/status?detail=full')).json()).toMatchObject({ details: { nodes: [{ id: 'node-a', metrics: { strataPlacement: placement } }] } })
     expect((await router(new Request('https://router.test/api/v1/nodes/node-a'))).status).toBe(401)
+    expect((await heartbeat({ ...base, strataPlacement: { effectiveReserveMib: 0 } })).status).toBe(200)
+    expect(await (await get('/api/v1/nodes/node-a')).json()).toMatchObject({ node: { metrics: { strataPlacement: { effectiveReserveMib: 0 } } } })
+    const checkAbsent = async () => {
+      const node = await (await get('/api/v1/nodes/node-a')).json() as { node: { metrics: unknown } }
+      const status = await (await get('/api/v1/status?detail=full')).json() as { details: { nodes: Array<{ metrics: unknown }> } }
+      for (const metrics of [node.node.metrics, status.details.nodes[0]?.metrics]) {
+        expect(metrics).toMatchObject({ loadedProfileVersion: 14 })
+        expect(metrics).not.toHaveProperty('strataPlacement')
+      }
+    }
+    now += 60_000
+    await checkAbsent()
+    expect((await heartbeat({ ...base, strataPlacement: placement })).status).toBe(200)
+    expect(await (await get('/api/v1/nodes/node-a')).json()).toMatchObject({ node: { metrics: { strataPlacement: placement } } })
+    const current = (await store.listProfiles()).find((p) => p.id === profile.id)!
+    expect(await store.setProfileIfCurrent({ ...current, version: 15 }, current)).toBe(true)
+    await checkAbsent()
     expect((await heartbeat(base)).status).toBe(200)
     expect((await (await get('/api/v1/nodes/node-a')).json() as { node: { metrics: unknown } }).node.metrics).not.toHaveProperty('strataPlacement')
   })

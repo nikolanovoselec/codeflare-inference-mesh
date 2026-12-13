@@ -277,9 +277,10 @@ function validStrataPlacement(raw: unknown): boolean {
   const p = raw as Record<string, unknown>
   const fields = ['vramExperts', 'nonVramExperts', 'pinnedRamExperts', 'ssdExperts', 'effectiveReserveMib']
   const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
-  if (!Object.entries(p).every(([key, n]) => fields.includes(key) && count(n)) || !count(p.vramExperts) || !count(p.nonVramExperts)) return false
-  if (p.pinnedRamExperts === undefined && p.ssdExperts === undefined) return true
-  return count(p.pinnedRamExperts) && count(p.ssdExperts) && p.pinnedRamExperts + p.ssdExperts === p.nonVramExperts
+  const entries = Object.entries(p)
+  if (entries.length === 0 || !entries.every(([key, n]) => fields.includes(key) && count(n))) return false
+  if (p.pinnedRamExperts !== undefined) return count(p.nonVramExperts) && count(p.ssdExperts) && count(p.pinnedRamExperts) && p.pinnedRamExperts === p.nonVramExperts - p.ssdExperts
+  return !count(p.nonVramExperts) || !count(p.ssdExperts) || p.ssdExperts <= p.nonVramExperts
 }
 
 function stableNodeId(displayName: string, meshIp: string): string {

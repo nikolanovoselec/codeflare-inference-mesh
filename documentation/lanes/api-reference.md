@@ -137,7 +137,7 @@ POST /node/heartbeat
 | Status | Outcome | Body |
 | --- | --- | --- |
 | `200` | The lease is renewed and the report is applied, except that an old-membership or deactivated Strata heartbeat leaves the current report unchanged and cannot shorten the lease. | `ok`, `desiredProfiles`, optional `meshBootstrap`, optional `desiredAgentVersion`, `desiredRuntimeVersions`, optional `reloadNonce` (current reload directive), and `deactivated: true` when deactivated. |
-| `400` | `nodeId` is missing. | `{ "error": "invalid_heartbeat" }` |
+| `400` | A heartbeat field is missing or invalid. | `{ "error": "invalid_heartbeat", "fields": string[] }`. |
 | `401` | Node credential is invalid or no longer current, including a legacy credential that expires before the write executes. | `{ "error": "unauthorized" }` |
 | `403` | Node is revoked and cannot restore eligibility. | `{ "error": "node_revoked" }` |
 | `404` | Node record does not exist. | `{ "error": "unknown_node" }` |
@@ -163,6 +163,7 @@ A `reloadNonce` echo acknowledges acceptance, not runtime readiness. An accepted
 - `llamacppBackend` — verified managed backend family; `unknown` for a custom or host binary whose build is not verified by the installer.
 - `vllmVersion` — the installed vLLM version (read from the node's completion marker, so it can disagree with the desired selection mid-upgrade) when the node runs a direct vLLM profile.
 - `strataReleaseVersion`, `strataControlVersion`, and `strataEngineVersion` report the verified bundle and components. `strataContextWindow`, `strataDrafting`, and `strataVision` report effective settings. Readiness requires 262,144 observed context tokens or the higher configured window, even in Auto. ([REQ-RUN-027](../../sdd/spec/runtime-profiles.md#req-run-027-managed-native-strata-lifecycle))
+- [`strataPlacement`](#native-strata-placement) — optional typed startup observations. Send it only with `runtimeKind: "strata"`, `runtimeState: "ready"`, `apiReady: true`, a nonempty `loadedProfileId`, and a positive integer `loadedProfileVersion`. If present, the object must contain at least one documented field; malformed reports receive `400 invalid_heartbeat` with `metrics` in `fields`. ([REQ-OBS-016](../../sdd/spec/observability.md#req-obs-016-native-strata-expert-placement-diagnostics))
 - `strataFailedProfileId` and `strataFailedProfileVersion`, when present together, identify the Strata profile generation that reported `lastError`. They do not indicate readiness. Older agents may omit both. ([REQ-OBS-012](../../sdd/spec/observability.md#req-obs-012-runtime-status-detail-surface))
 - `platform` and `cudaAvailable` — observed host OS and NVIDIA CUDA probe results; absent when the agent has not probed. ([REQ-NODE-016](../../sdd/spec/node-agent.md#req-node-016-direct-runtime-backend-identity))
 - The scheduler's vLLM capability gate fails closed on absent capabilities, so an observed `false` is a real answer distinct from "not reported". ([REQ-SCH-003](../../sdd/spec/state-scheduling.md#req-sch-003-node-eligibility-and-scheduler-miss-responses))
@@ -521,7 +522,7 @@ GET /api/v1/status
 
 **Notes:** `lastSpeedTest`, when present, carries `{ at, requestId, model, nodeId?, requestedPromptTokens, requestedMaxTokens, promptTokens, completionTokens, promptTokensEstimated, completionTokensEstimated, promptTokensPerSecond, generationTokensPerSecond, timeToFirstTokenMs, generationMs, totalMs, cacheTokens? }`; `lastSpeedTests` maps each resolved profile id to its own latest summary of the same shape, and `lastSpeedTest` is the newest entry (a record stored before the per-model map existed surfaces as the seed entry). Add `?detail=full` or `?include=details` to include the same redacted operational details the console needs for automation: per-node runtime installs/metrics, profile readiness, profile metadata, mesh health, and stage/layer ownership. The detailed shape still excludes secrets.
 
-A ready native Strata node may include `metrics.strataPlacement` in node detail and full status. `vramExperts` and `nonVramExperts` are observed startup counts. If Strata reports the split, `pinnedRamExperts` and `ssdExperts` break down the non-VRAM count (including observed zero). `effectiveReserveMib` is the observed startup VRAM floor, not the requested setting. Optional values are omitted when not observed. Raw engine logs are not included.
+Detailed status may include [native Strata placement diagnostics](#native-strata-placement) under `details.nodes[].metrics.strataPlacement`.
 
 Detailed status includes `details.nodes[].metrics.strataRecovery` when reported, with the [same values as the node list](#get-apiv1nodes).
 
@@ -611,9 +612,23 @@ When reported, `metrics.strataRecovery` distinguishes `unloaded` (Control report
 
 **Implements:** [REQ-API-004](../../sdd/spec/control-plane-api.md#req-api-004-programmatic-node-management), [REQ-API-012](../../sdd/spec/control-plane-api.md#req-api-012-node-list-querying), [REQ-SEC-002](../../sdd/spec/security.md)
 
+<a id="native-strata-placement"></a>
+
+**Native Strata placement.** Node projections may include `metrics.strataPlacement` while Mesh considers the reported native launch current and serving. The diagnostic is omitted after heartbeat expiry or when the loaded profile revision no longer qualifies for serving, even if other last-reported metrics remain visible.
+
+| Optional field | Meaning |
+| --- | --- |
+| `vramExperts` | Startup count of experts in GPU VRAM. |
+| `nonVramExperts` | Startup count outside VRAM, including any SSD-staged experts. |
+| `ssdExperts` | Experts explicitly reported as staged from SSD. Zero means the startup report explicitly indicated no SSD staging. |
+| `pinnedRamExperts` | Non-VRAM experts minus SSD experts. Returned only when both inputs are known. |
+| `effectiveReserveMib` | Observed startup VRAM floor in MiB, not the requested profile setting. |
+
+Fields are non-negative integers. Missing fields mean unobserved, not zero. Older agents may omit the entire diagnostic. Raw logs are not included in this field. ([REQ-OBS-016](../../sdd/spec/observability.md#req-obs-016-native-strata-expert-placement-diagnostics))
+
 ### GET /api/v1/nodes/{id}
 
-Returns a single node projection.
+Returns a single node projection with [native Strata placement diagnostics](#native-strata-placement) when available.
 
 ```http
 GET /api/v1/nodes/{id}
