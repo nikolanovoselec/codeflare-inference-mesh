@@ -49,27 +49,37 @@ func (g *activeRequestGeneration) pruneBatchLocked(now time.Time) {
 	if b == nil || g.value != 0 {
 		return
 	}
-	if !now.Before(b.expires) || b.ctx.Err() != nil || (b.remaining == 0 && !b.started) {
+	if g.retired || !now.Before(b.expires) || (!b.started && (b.ctx.Err() != nil || b.remaining == 0)) {
 		g.batch = nil
 		b.cancel()
 		return
 	}
-	if b.remaining == 0 && !b.draining {
+	if (b.remaining == 0 || b.ctx.Err() != nil) && !b.draining {
 		b.draining = true
 		go g.drainBatch(b)
 	}
 }
 
 func (g *activeRequestGeneration) drainBatch(b *proxyBatch) {
+	// Readiness revocation ends forwarding, not drain. The same runtime
+	// can become ready again before its abandoned requests have stopped.
+	ctx, cancel := context.WithDeadline(context.Background(), b.expires)
+	defer cancel()
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
-	for b.ctx.Err() == nil {
-		idle, err := probeBatchIdle(b.ctx, b.target)
+	for ctx.Err() == nil {
+		g.mu.Lock()
+		current := !g.retired && g.batch == b
+		g.mu.Unlock()
+		if !current {
+			break
+		}
+		idle, err := probeBatchIdle(ctx, b.target)
 		if idle && err == nil {
 			break
 		}
 		select {
-		case <-b.ctx.Done():
+		case <-ctx.Done():
 		case <-ticker.C:
 		}
 	}
@@ -195,5 +205,6 @@ func serveProxyBatch(w http.ResponseWriter, r *http.Request, g *activeRequestGen
 		return
 	}
 	b.ready = true
+	w.Header().Set(proxyBatchHeader+"-verified", id)
 	w.WriteHeader(http.StatusNoContent)
 }

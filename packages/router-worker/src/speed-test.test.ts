@@ -10,6 +10,29 @@ function sseChunk(text: string): Uint8Array {
 }
 
 describe('speed test stream measurement', () => {
+  it('REQ-API-009 ignores trailing bytes only after an in-budget terminal marker', async () => {
+    const encoder = new TextEncoder()
+    const prefix = 'data: {"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+    const tail = 'x'.repeat(prefix.length)
+    for (const [parts, budget, complete] of [
+      [[prefix + tail], prefix.length, true],
+      [[prefix, tail], prefix.length, true],
+      [[prefix + tail], prefix.indexOf('data: [DONE]'), false]
+    ] as const) {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const part of parts) controller.enqueue(encoder.encode(part))
+          controller.close()
+        }
+      })
+      const evidence: import('./speed-test').SpeedStreamObservation = {}
+      const result = await measureSpeedStream(stream, Date.now(), 0, 1000, 64, evidence, budget)
+      expect(result.outputChars).toBe(5)
+      expect(evidence.done === true && evidence.capped !== true).toBe(complete)
+      if (!complete) expect(evidence.capped).toBe(true)
+    }
+  })
+
   it('REQ-ADM-034 returns a bounded partial measurement when the upstream stops sending', async () => {
     // The case a between-chunks check cannot catch: one chunk arrives, then the upstream goes
     // quiet without closing, so the next read never resolves. The deadline has to race it.

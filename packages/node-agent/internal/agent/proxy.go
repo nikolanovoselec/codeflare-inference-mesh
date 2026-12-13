@@ -142,7 +142,7 @@ func ProxyHandler(targetInput any, upstreamToken string, counters ...*ActiveCoun
 					http.Error(w, "batch_write_deadline_unavailable", http.StatusServiceUnavailable)
 					return
 				}
-				defer response.SetWriteDeadline(time.Time{})
+				// net/http clears its write deadline after flushing the response.
 				if ctx.Err() != nil || req.Context().Err() != nil {
 					http.Error(w, "batch_not_admitted", http.StatusConflict)
 					return

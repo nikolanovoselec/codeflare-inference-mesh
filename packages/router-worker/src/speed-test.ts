@@ -258,7 +258,7 @@ export async function measureSpeedStream(
       if (observation && outputChars > maxOutputChars) break
     }
     if (observation && (take < bytes.byteLength || outputChars > maxOutputChars || observation.done)) {
-      if (take < bytes.byteLength || outputChars > maxOutputChars) observation.capped = true
+      if (!observation.done) observation.capped = true
       void reader.cancel().catch(() => undefined)
       break
     }

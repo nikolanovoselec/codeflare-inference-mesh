@@ -1,12 +1,13 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { buildCustomProfile } from './profiles'
 import { bearer, mintKey, routerFixture } from './router-test-support'
 import { nodeFixture } from './test-helpers'
 
-type Evidence = { earlyDone?: boolean; earlierCache?: number; quiet?: boolean; crossing?: boolean;  noDone?: boolean; noUsage?: boolean; completion?: number; cache?: unknown; timingCache?: unknown; oversized?: boolean; disconnect?: boolean; denied?: boolean }
+type Evidence = { legacyAdmission?: boolean; generationRate?: number;  earlyDone?: boolean; earlierCache?: number; quiet?: boolean; crossing?: boolean;  noDone?: boolean; noUsage?: boolean; completion?: number; cache?: unknown; timingCache?: unknown; oversized?: boolean; disconnect?: boolean; denied?: boolean }
 
 async function fixture(promptTokens = 262144, complete = true, busy = false, overlap = true, evidence: Evidence = {}) {
   const model = 'qwen4-35b-a3b-compact'
+  const admissions: { method: string | undefined; id: string | null }[] = []
   const forwarded: { prompt: string; maxTokens: number }[] = []
   const encoder = new TextEncoder()
   const sse = (v: unknown) => encoder.encode(`data: ${JSON.stringify(v)}\n\n`)
@@ -16,10 +17,12 @@ async function fixture(promptTokens = 262144, complete = true, busy = false, ove
       if (new URL(_url).pathname === '/internal/long-context') {
         if (evidence.denied) return new Response(null, { status: 404 })
         const headers = new Headers(init.headers)
+        const id = headers.get('x-inference-mesh-batch')
+        admissions.push({ method: init.method, id })
         if (init.method === 'PUT' && (headers.get('x-inference-mesh-batch-profile') !== profile.id || headers.get('x-inference-mesh-batch-version') !== String(profile.version))) {
           return new Response(null, { status: 409 })
         }
-        return new Response(null, { status: 204 })
+        return new Response(null, { status: 204, ...(!evidence.legacyAdmission && id ? { headers: { 'x-inference-mesh-batch-verified': id } } : {}) })
       }
       const body = JSON.parse(String(init.body))
       forwarded.push({ prompt: body.messages[0].content, maxTokens: body.max_tokens })
@@ -41,7 +44,7 @@ async function fixture(promptTokens = 262144, complete = true, busy = false, ove
             if (complete) {
               controller.enqueue(sse({ choices: [{ finish_reason: 'length' }],
                 ...(!evidence.noUsage ? { usage: { prompt_tokens: promptTokens, completion_tokens: evidence.completion ?? 512, prompt_tokens_details: evidence.cache === 'missing' ? {} : { cached_tokens: evidence.cache === undefined ? 0 : evidence.cache } } } : {}),
-                ...(evidence.timingCache !== undefined ? { timings: { cache_n: evidence.timingCache } } : {}) }))
+                ...((evidence.timingCache !== undefined || evidence.generationRate !== undefined) ? { timings: { cache_n: evidence.timingCache, predicted_per_second: evidence.generationRate } } : {}) }))
               if (!evidence.noDone) controller.enqueue(encoder.encode('data: [DONE]\n\n'))
             }
             controller.close()
@@ -56,7 +59,7 @@ async function fixture(promptTokens = 262144, complete = true, busy = false, ove
   await store.upsertNode(nodeFixture({ runtime: 'strata', runtimeModel: profile.upstreamModel, publicModels: profile.publicAliases, activeProfileIds: [profile.id], metrics: { runtimeKind: 'strata', runtimeState: 'ready', activeRequests: busy ? 1 : 0, apiReady: true, loadedProfileId: profile.id, loadedProfileVersion: 22, platform: 'linux', cudaAvailable: true, readyModels: [profile.upstreamModel], strataContextWindow: 280576 } }))
   const key = await mintKey(router)
   const test = (longContext: unknown, token = key.token, path = '/api/v1/speed-test') => router(new Request(`https://router.test${path}`, { method: 'POST', headers: { ...bearer(token), 'content-type': 'application/json' }, body: JSON.stringify({ model, longContext }) }))
-  return { forwarded, test, store }
+  return { forwarded, admissions, test, store }
 }
 
 const options = { promptChars: 1_760_000, streams: 4 }
@@ -151,6 +154,31 @@ describe('long-context speed test', () => {
     expect(body.results[0]).toMatchObject({ elapsedMs: expect.any(Number), tokens: { prompt: 262144 } })
     expect(body.results[0]).not.toHaveProperty('timingsMs')
     expect(body.results[0]).not.toHaveProperty('throughput')
+  })
+
+  it('REQ-API-009 releases an unverified legacy reservation without sending inference', async () => {
+    const { test, forwarded, admissions } = await fixture(262144, true, false, true, { legacyAdmission: true })
+    const res = await test(options)
+    expect(res.status).toBe(503)
+    expect(await res.json()).toMatchObject({ error: 'long_context_admission_unavailable' })
+    expect(forwarded).toEqual([])
+    expect(admissions).toEqual([{ method: 'PUT', id: expect.any(String) }, { method: 'DELETE', id: admissions[0]?.id }])
+  })
+
+  it('REQ-API-009 omits zero-interval generation rates but retains upstream rates', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000)
+    try {
+      for (const evidence of [{}, { generationRate: 42 }] as const) {
+        const { test } = await fixture(262144, true, false, true, evidence)
+        const body = await (await test({ promptChars: 8192, streams: 1 })).json() as { results: unknown[] }
+        expect(body.results[0]).toMatchObject({ complete: true, elapsedMs: 0, firstContentMs: 0, lastContentMs: 0 })
+        expect(body.results[0]).not.toHaveProperty('timingsMs.generation')
+        if ('generationRate' in evidence) expect(body.results[0]).toHaveProperty('throughput.generationTokensPerSecond', 42)
+        else expect(body.results[0]).not.toHaveProperty('throughput.generationTokensPerSecond')
+      }
+    } finally {
+      clock.mockRestore()
+    }
   })
 
 })

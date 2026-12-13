@@ -10,7 +10,10 @@ const DEADLINE_MS = 15 * 60_000
 const MAX_OUTPUT_CHARS = 32_768
 const MAX_SSE_BYTES = 1_048_576
 
-interface StreamResult extends Partial<Pick<SpeedTestMeasurement, 'timingsMs' | 'tokens' | 'throughput'>> {
+interface StreamResult {
+  timingsMs?: Omit<SpeedTestMeasurement['timingsMs'], 'generation'> & { generation?: number }
+  tokens?: SpeedTestMeasurement['tokens']
+  throughput?: Omit<SpeedTestMeasurement['throughput'], 'generationTokensPerSecond'> & { generationTokensPerSecond?: number }
   requestId: string
   status: number
   complete: boolean
@@ -21,6 +24,21 @@ interface StreamResult extends Partial<Pick<SpeedTestMeasurement, 'timingsMs' | 
   lastContentMs?: number
   cacheTokens?: number
   limitExceeded?: boolean
+}
+
+function measuredRates(measured: SpeedTestMeasurement): Pick<StreamResult, 'timingsMs' | 'throughput'> {
+  const { timeToFirstToken, total } = measured.timingsMs
+  const generation = total - timeToFirstToken
+  const timingsMs = { timeToFirstToken, total, ...(generation > 0 ? { generation } : {}) }
+  if (measured.tokens.promptEstimated || measured.tokens.completionEstimated) return { timingsMs }
+  const positive = (n: unknown) => typeof n === 'number' && Number.isFinite(n) && n > 0 ? n : undefined
+  const upstreamRate = positive(measured.upstreamTimings?.predicted_per_second)
+  const duration = positive(measured.upstreamTimings?.predicted_ms) ?? positive(generation)
+  const generationTokensPerSecond = upstreamRate ?? (duration === undefined ? undefined : Math.round(measured.tokens.completion * 10000 / duration) / 10)
+  return { timingsMs, throughput: {
+    promptTokensPerSecond: measured.throughput.promptTokensPerSecond,
+    ...(generationTokensPerSecond === undefined ? {} : { generationTokensPerSecond })
+  } }
 }
 
 function optionsOf(raw: unknown) {
@@ -60,13 +78,13 @@ export async function runLongContextTest(deps: InferenceDeps, request: Request, 
   const reserve = async (method: 'PUT' | 'DELETE') => {
     const response = await deps.mesh.fetch(admissionUrl, { method, headers: admissionHeaders, redirect: 'manual', signal: AbortSignal.timeout(10_000) })
     void response.body?.cancel().catch(() => undefined)
-    return response.status
+    return { status: response.status, verified: response.headers.get('x-inference-mesh-batch-verified') === batchId }
   }
   const release = () => reserve('DELETE').catch(() => undefined)
   const admission = await reserve('PUT').catch(() => undefined)
-  if (admission !== 204) {
-    if (admission === undefined) await release() // the request may have reached the node
-    if (admission === 409) return json({ error: 'long_context_requires_one_idle_node', requestId }, 409, requestId)
+  if (admission?.status !== 204 || !admission.verified) {
+    if (!admission || admission.status === 204) await release() // the reservation may exist on the node
+    if (admission?.status === 409) return json({ error: 'long_context_requires_one_idle_node', requestId }, 409, requestId)
     return json({ error: 'long_context_admission_unavailable', requestId }, 503, requestId)
   }
   const batch = new AbortController()
@@ -111,10 +129,7 @@ export async function runLongContextTest(deps: InferenceDeps, request: Request, 
         ...timing(),
         ...(observation.capped ? { limitExceeded: true } : {}),
         tokens: measured.tokens,
-        ...(observation.firstContentAt === undefined ? {} : {
-          timingsMs: measured.timingsMs,
-          ...(!measured.tokens.promptEstimated && !measured.tokens.completionEstimated ? { throughput: measured.throughput } : {})
-        }),
+        ...(observation.firstContentAt === undefined ? {} : measuredRates(measured)),
         ...(cache !== undefined ? { cacheTokens: cache } : {})
       }
     } catch {

@@ -3,9 +3,12 @@ package agent
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -41,25 +44,45 @@ func (w deadlineHook) SetWriteDeadline(d time.Time) error {
 
 func (w deadlineRecorder) SetWriteDeadline(time.Time) error { return nil }
 
-// Models a downstream that cannot consume any body bytes. The recording
-// writer only unblocks a failed write if the proxy installed a finite deadline.
-type backpressuredWriter struct {
-	*httptest.ResponseRecorder
+type proxyWriteSample struct {
+	conn     *proxyDeadlineConn
 	deadline time.Time
-	writes   int
 }
 
-func (w *backpressuredWriter) SetWriteDeadline(d time.Time) error {
-	w.deadline = d
-	return nil
+type proxyDeadlineListener struct {
+	net.Listener
+	writes chan proxyWriteSample
 }
 
-func (w *backpressuredWriter) Write(b []byte) (int, error) {
-	w.writes++
-	if d := time.Until(w.deadline); d > 0 && d <= 15*time.Minute {
-		return 0, context.DeadlineExceeded
+func (l proxyDeadlineListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
 	}
-	return w.ResponseRecorder.Write(b)
+	return &proxyDeadlineConn{Conn: conn, writes: l.writes}, nil
+}
+
+type proxyDeadlineConn struct {
+	net.Conn
+	mu       sync.Mutex
+	deadline time.Time
+	writes   chan proxyWriteSample
+}
+
+func (c *proxyDeadlineConn) SetWriteDeadline(d time.Time) error {
+	c.mu.Lock()
+	c.deadline = d
+	c.mu.Unlock()
+	return c.Conn.SetWriteDeadline(d)
+}
+
+func (c *proxyDeadlineConn) Write(data []byte) (int, error) {
+	if strings.Contains(string(data), "diagnostic-proxy-response") {
+		c.mu.Lock()
+		c.writes <- proxyWriteSample{c, c.deadline}
+		c.mu.Unlock()
+	}
+	return c.Conn.Write(data)
 }
 
 func makeBatchRequest(ctx context.Context, method, path, batch string) *http.Request {
@@ -91,8 +114,10 @@ func TestREQAPI009ProxyReservesLiveIdleNode(t *testing.T) {
 	}))
 	defer upstream.Close()
 	var runtimeBusy atomic.Bool
+	ready, revoke := context.WithCancel(t.Context())
+	defer revoke()
 	proxy, err := ProxyHandler(testBatchTarget{
-		staticTarget: staticTarget(upstream.URL), ctx: t.Context(),
+		staticTarget: staticTarget(upstream.URL), ctx: ready,
 		idle: func(context.Context) (bool, error) { return !runtimeBusy.Load(), nil },
 	}, "upstream", &ActiveCounter{})
 	if err != nil {
@@ -172,7 +197,14 @@ func TestREQAPI009ProxyReservesLiveIdleNode(t *testing.T) {
 	check(send(ctx, http.MethodPost, chat, a, false), 409)
 
 	check(send(ctx, http.MethodPut, path, b, false), 204)
-	check(send(ctx, http.MethodPost, chat, b, false), 200)
+	finish = hold(b)
+	defer finish()
+	runtimeBusy.Store(true)
+	revoke()
+	finish()
+	// The same serving address can become ready again while work drains.
+	check(send(ctx, http.MethodPost, chat, "", false), 409)
+	runtimeBusy.Store(false)
 	for send(ctx, http.MethodPost, chat, "", false) != 200 {
 		select {
 		case <-wait.C:
@@ -264,8 +296,9 @@ func TestREQAPI009ProxyRejectsStaleOrUnverifiedBatch(t *testing.T) {
 }
 
 func TestREQAPI009ProxyBoundsReservedResponseWrites(t *testing.T) {
+	const body = "diagnostic-proxy-response"
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte("stream data"))
+		_, _ = io.WriteString(w, body)
 	}))
 	defer upstream.Close()
 	proxy, err := ProxyHandler(testBatchTarget{
@@ -274,38 +307,67 @@ func TestREQAPI009ProxyBoundsReservedResponseWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	server := httptest.NewUnstartedServer(proxy)
+	writes := make(chan proxyWriteSample, 8)
+	server.Listener = proxyDeadlineListener{server.Listener, writes}
+	server.Start()
+	defer server.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	id := strings.Repeat("a", 32)
-	reserved := httptest.NewRecorder()
-	proxy.ServeHTTP(reserved, makeBatchRequest(ctx, http.MethodPut, "/internal/long-context", id))
-	if reserved.Code != 204 {
-		t.Fatalf("reservation status %d", reserved.Code)
+	send := func(method, path, batch string) (int, string) {
+		t.Helper()
+		req := makeBatchRequest(ctx, method, path, batch)
+		var err error
+		req.URL, err = req.URL.Parse(server.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.RequestURI = ""
+		resp, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, string(data)
 	}
-	blocked := &backpressuredWriter{ResponseRecorder: httptest.NewRecorder()}
-	func() {
-		defer func() {
-			if failure := recover(); failure != nil && failure != http.ErrAbortHandler {
-				panic(failure)
-			}
-		}()
-		proxy.ServeHTTP(blocked, makeBatchRequest(ctx, http.MethodPost, "/v1/chat/completions", id))
-	}()
-	if blocked.writes == 0 || blocked.Body.Len() != 0 || !blocked.deadline.IsZero() {
-		t.Fatal("reserved write did not expire or its deadline was not cleared")
+	sample := func() proxyWriteSample {
+		t.Helper()
+		select {
+		case write := <-writes:
+			return write
+		case <-ctx.Done():
+			t.Fatal("server did not flush the response body")
+			return proxyWriteSample{}
+		}
+	}
+	if code, _ := send(http.MethodPut, "/internal/long-context", id); code != 204 {
+		t.Fatalf("reservation status %d", code)
+	}
+	if code, got := send(http.MethodPost, "/v1/chat/completions", id); code != 200 || got != body {
+		t.Fatalf("reserved response %d: %s", code, got)
+	}
+	reserved := sample()
+	if ttl := time.Until(reserved.deadline); ttl <= 0 || ttl > 15*time.Minute {
+		t.Fatalf("reserved HTTP response flushed without a lease deadline: %v", reserved.deadline)
 	}
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		ordinary := httptest.NewRecorder()
-		proxy.ServeHTTP(ordinary, makeBatchRequest(ctx, http.MethodPost, "/v1/chat/completions", ""))
-		if ordinary.Code == 200 && ordinary.Body.String() == "stream data" {
-			return
+		if code, got := send(http.MethodPost, "/v1/chat/completions", ""); code == 200 && got == body {
+			break
 		}
 		select {
 		case <-ticker.C:
 		case <-ctx.Done():
 			t.Fatal("reserved response stranded ordinary inference")
 		}
+	}
+	if ordinary := sample(); ordinary.conn != reserved.conn || !ordinary.deadline.IsZero() {
+		t.Fatal("ordinary response did not reuse the connection without the batch deadline")
 	}
 }

@@ -345,6 +345,7 @@ type strataLiveFixture struct {
 	modelContext, statusContext int
 	loaded, vision, empty       bool
 	inference                   *atomic.Int32
+	batchStatus                 string
 }
 
 func (f strataLiveFixture) serve(w http.ResponseWriter, r *http.Request) {
@@ -366,6 +367,10 @@ func (f strataLiveFixture) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		fmt.Fprintf(w, `{"object":"list","data":[{"id":%q,"status":{"value":%q},"max_model_len":%d,"architecture":{"input_modalities":[%s]}}]}`, f.model, f.modelState, f.modelContext, modalities)
 	case "/v1/status":
+		if f.batchStatus != "" {
+			fmt.Fprint(w, f.batchStatus)
+			return
+		}
 		inFlight := 0
 		if f.loaded {
 			inFlight = 2
@@ -1349,4 +1354,57 @@ func TestREQOBS017StrataDecodeSamplesFollowReadyEngine(t *testing.T) {
 		synctest.Wait()
 		check()
 	})
+}
+
+func TestREQAPI009StrataProxyVerifiesLiveAssignmentAndIdle(t *testing.T) {
+	const model = "qwen4-35b-a3b:Compact"
+	const status = `{"service":"strata","model":"qwen4-35b-a3b:Compact","loaded":true,"context":{"max_positions":280576},"concurrency":{"serving":4},"activity":%s}`
+	var live atomic.Pointer[strataLiveFixture]
+	initial := strataLiveFixture{model: model, modelState: "loaded", drafting: "off", instanceID: "10bf71f2392a46cc95e5f87d068a0a2e", modelContext: 280576, statusContext: 280576, loaded: true}
+	live.Store(&initial)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { live.Load().serve(w, r) }))
+	defer server.Close()
+	port := server.Listener.Addr().(*net.TCPAddr).Port
+	profile := strataProfileFixture(t, model, fmt.Sprintf(`{"modelRef":%q,"bindPort":%d,"contextWindow":280576,"parallel":4,"kv":"int8","drafting":"off","vision":"off"}`, model, port))
+	profile.ContextWindow = 280576
+	launches := make(chan strataLaunch, 1)
+	manager := managerWithStrataFixture(t, profile, "component:strata-q4-lite/strata-q4-lite", []string{"--model", "Compact.strata", "--max-ctx", "280576"}, false, launches)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := manager.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	publishStrataReadyFixture(t, waitForStrataLaunch(t, ctx, launches), port, model)
+	awaitStrata(t, ctx, "native assignment not ready", manager.APIReady)
+	proxy, err := ProxyHandler(manager, "upstream", &ActiveCounter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	for _, tc := range []struct {
+		version  int
+		activity string
+		want     int
+	}{
+		{profile.Version + 1, `{"in_flight":0}`, http.StatusConflict},
+		{profile.Version, `{"in_flight":2}`, http.StatusConflict},
+		{profile.Version, `{}`, http.StatusServiceUnavailable},
+		{profile.Version, `{"in_flight":0}`, http.StatusNoContent},
+	} {
+		snapshot := initial
+		snapshot.batchStatus = fmt.Sprintf(status, tc.activity)
+		live.Store(&snapshot)
+		r := makeBatchRequest(ctx, http.MethodPut, "/internal/long-context", id)
+		r.Header.Set("x-inference-mesh-batch-profile", profile.ID)
+		r.Header.Set("x-inference-mesh-batch-version", fmt.Sprint(tc.version))
+		w := httptest.NewRecorder()
+		proxy.ServeHTTP(w, r)
+		if w.Code != tc.want {
+			t.Fatalf("revision=%d live activity=%s: status=%d want=%d", tc.version, tc.activity, w.Code, tc.want)
+		}
+		if (w.Header().Get("x-inference-mesh-batch-verified") == id) != (tc.want == http.StatusNoContent) {
+			t.Fatal("admission acknowledgement did not match the live decision")
+		}
+	}
+	proxy.ServeHTTP(httptest.NewRecorder(), makeBatchRequest(ctx, http.MethodDelete, "/internal/long-context", id))
 }
