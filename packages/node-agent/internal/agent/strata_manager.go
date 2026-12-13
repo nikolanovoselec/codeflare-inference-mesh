@@ -47,6 +47,7 @@ type strataLifetime struct {
 	done             chan struct{}
 	proc             meshProcess
 	target           string
+	instance         string
 	blocked          bool
 	stopping         bool
 	assignmentPaused bool
@@ -381,6 +382,7 @@ func (m *StrataManager) serveStrata(ctx context.Context,run *strataLifetime,p Mo
     }else{
      if !hasReady{check.Stop();hasReady=true}
      run.served = true
+     run.instance = instance
      unloadSamples=0
      if readySince.IsZero() {readySince=time.Now()}
      if *retried && time.Since(readySince)>=strataStableServing {*retried=false}

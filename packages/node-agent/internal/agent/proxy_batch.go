@@ -13,6 +13,7 @@ const (
 	proxyBatchPath          = "/internal/long-context"
 	proxyBatchHeader        = "x-inference-mesh-batch"
 	proxyBatchStreamsHeader = "x-inference-mesh-batch-streams"
+	proxyBatchTimingHeader  = "x-inference-mesh-batch-timing"
 	proxyBatchLifetime      = 15 * time.Minute
 	proxyBatchProbeTimeout  = 2 * time.Second
 )
@@ -23,6 +24,7 @@ type LongContextTarget struct {
 	URL     string
 	Context context.Context
 	Idle    func(context.Context) (bool, error)
+	Timing  func(context.Context) (strataTimingSnapshot, bool)
 }
 
 type longContextProvider interface {
@@ -39,6 +41,7 @@ type proxyBatch struct {
 	ready      bool
 	started    bool
 	draining   bool
+	timing     *strataBatchTiming
 }
 
 // All callers hold the same generation lock as ordinary request admission.
@@ -130,7 +133,7 @@ func (g *activeRequestGeneration) admit(id string, now time.Time) (func(), *prox
 // Reserve before probing runtime idleness, so a concurrent ordinary request
 // cannot enter between the live probe and the first synthetic stream.
 func serveProxyBatch(w http.ResponseWriter, r *http.Request, g *activeRequestGeneration, provider RuntimeTargetProvider) {
-	if r.Method != http.MethodPut && r.Method != http.MethodDelete {
+	if r.Method != http.MethodPut && r.Method != http.MethodDelete && r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
@@ -141,6 +144,10 @@ func serveProxyBatch(w http.ResponseWriter, r *http.Request, g *activeRequestGen
 	}
 	if g == nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if r.Method == http.MethodGet {
+		serveProxyBatchTiming(w, r, g, id)
 		return
 	}
 	if r.Method == http.MethodDelete {
@@ -187,6 +194,12 @@ func serveProxyBatch(w http.ResponseWriter, r *http.Request, g *activeRequestGen
 	probeCtx, stopProbe := context.WithCancel(ctx)
 	stopOnDisconnect := context.AfterFunc(r.Context(), stopProbe)
 	idle, probeErr := probeBatchIdle(probeCtx, target)
+	var timing *strataBatchTiming
+	if idle && probeErr == nil && target.Timing != nil && r.Header.Get(proxyBatchTimingHeader) == "1" {
+		if snap, ok := target.Timing(probeCtx); ok {
+			timing = &strataBatchTiming{since: time.Now(), seq: *snap.Activity.LastSeq, capacity: streams}
+		}
+	}
 	stopOnDisconnect()
 	stopProbe()
 
@@ -205,6 +218,10 @@ func serveProxyBatch(w http.ResponseWriter, r *http.Request, g *activeRequestGen
 		return
 	}
 	b.ready = true
+	b.timing = timing
+	if timing != nil {
+		w.Header().Set(proxyBatchTimingHeader, "1")
+	}
 	w.Header().Set(proxyBatchHeader+"-verified", id)
 	w.WriteHeader(http.StatusNoContent)
 }

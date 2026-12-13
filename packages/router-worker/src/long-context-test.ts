@@ -10,6 +10,48 @@ const DEADLINE_MS = 15 * 60_000
 const MAX_OUTPUT_CHARS = 32_768
 const MAX_SSE_BYTES = 1_048_576
 
+interface StrataTimingRow {
+  order: number
+  queuedMs: number
+  slot?: number
+  readingMs?: number
+  firstTokenMs?: number
+}
+
+async function readStrataTiming(response: Response, streams: number): Promise<{ requests: StrataTimingRow[] } | undefined> {
+  if (!response.body) return
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let body = '', bytes = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      bytes += value.byteLength
+      if (bytes > 2048) return
+      body += decoder.decode(value, { stream: true })
+    }
+    const parsed: unknown = JSON.parse(body + decoder.decode())
+    if (!parsed || typeof parsed !== 'object' || !('requests' in parsed) || !Array.isArray(parsed.requests) ||
+      parsed.requests.length === 0 || parsed.requests.length > streams) return
+    const uint = (value: unknown, min: number, max: number): value is number =>
+      typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max
+    const requests: StrataTimingRow[] = []
+    for (const raw of parsed.requests) {
+      if (!raw || typeof raw !== 'object') return
+      const { order, slot, queuedMs, readingMs, firstTokenMs } = raw as Record<string, unknown>
+      if (order !== requests.length + 1 || !uint(queuedMs, 0, DEADLINE_MS) ||
+        (slot !== undefined && !uint(slot, 0, 3)) ||
+        (readingMs !== undefined && !uint(readingMs, queuedMs, DEADLINE_MS)) ||
+        (firstTokenMs !== undefined && !uint(firstTokenMs, readingMs ?? queuedMs, DEADLINE_MS))) return
+      requests.push({ order, slot, queuedMs, readingMs, firstTokenMs })
+    }
+    return { requests }
+  } finally {
+    void reader.cancel().catch(() => undefined)
+  }
+}
+
 interface StreamResult {
   timingsMs?: Omit<SpeedTestMeasurement['timingsMs'], 'generation'> & { generation?: number }
   tokens?: SpeedTestMeasurement['tokens']
@@ -86,11 +128,13 @@ export async function runLongContextTest(deps: InferenceDeps, request: Request, 
   admissionHeaders.set('x-inference-mesh-batch-streams', String(streams))
   admissionHeaders.set('x-inference-mesh-batch-profile', profile.id)
   admissionHeaders.set('x-inference-mesh-batch-version', String(profile.version))
+  admissionHeaders.set('x-inference-mesh-batch-timing', '1')
   const admissionUrl = meshUrl(node, '/internal/long-context', deps.env)
   const reserve = async (method: 'PUT' | 'DELETE') => {
     const response = await deps.mesh.fetch(admissionUrl, { method, headers: admissionHeaders, redirect: 'manual', signal: AbortSignal.timeout(10_000) })
     void response.body?.cancel().catch(() => undefined)
-    return { status: response.status, verified: response.headers.get('x-inference-mesh-batch-verified') === batchId }
+    return { status: response.status, verified: response.headers.get('x-inference-mesh-batch-verified') === batchId,
+      timing: response.headers.get('x-inference-mesh-batch-timing') === '1' }
   }
   const release = () => reserve('DELETE').catch(() => undefined)
   const admission = await reserve('PUT').catch(() => undefined)
@@ -104,7 +148,26 @@ export async function runLongContextTest(deps: InferenceDeps, request: Request, 
   const encoder = new TextEncoder()
   let keepalive: ReturnType<typeof setInterval>
   let deadline: ReturnType<typeof setTimeout>
+  let sampling: ReturnType<typeof setInterval> | undefined
+  let timingPending: Promise<void> | undefined
+  let strataTiming: { requests: StrataTimingRow[] } | undefined
+  let timingInvalid = false
+  const sampleTiming = () => {
+    if (!admission.timing || timingInvalid || batch.signal.aborted) return
+    return timingPending ??= (async () => {
+      const response = await deps.mesh.fetch(admissionUrl, { method: 'GET', headers: admissionHeaders, redirect: 'manual', signal: AbortSignal.any([batch.signal, AbortSignal.timeout(2500)]) })
+      if (response.status === 200) {
+        const timing = await readStrataTiming(response, streams)
+        if (timing) strataTiming = timing
+        else { strataTiming = undefined; timingInvalid = true }
+      } else {
+        void response.body?.cancel().catch(() => undefined)
+        if (response.status === 409) { strataTiming = undefined; timingInvalid = true }
+      }
+    })().catch(() => undefined).finally(() => { timingPending = undefined })
+  }
   const stop = () => {
+    clearInterval(sampling)
     clearInterval(keepalive)
     clearTimeout(deadline)
     batch.abort()
@@ -163,7 +226,10 @@ export async function runLongContextTest(deps: InferenceDeps, request: Request, 
       deadline = setTimeout(() => batch.abort(), DEADLINE_MS)
       request.signal.addEventListener('abort', stop, { once: true })
       if (request.signal.aborted) stop()
+      if (admission.timing) sampling = setInterval(() => { void sampleTiming() }, 1000)
       void Promise.all(Array.from({ length: streams }, (_, slot) => run(slot))).then(async results => {
+        clearInterval(sampling)
+        await sampleTiming()
         stop()
         await releaseOnce()
         if (cancelled) return
@@ -175,7 +241,7 @@ export async function runLongContextTest(deps: InferenceDeps, request: Request, 
         const qualified = streams === 4 && observed && overlapMs > 0
         const span = visible ? Math.max(...last) - Math.min(...first) : 0
         const output = results.reduce((sum, row) => sum + (row.tokens?.completion ?? 0), 0)
-        controller.enqueue(encoder.encode(JSON.stringify({ requestId, model, nodeId: node.id, profileId: profile.id, profileVersion: profile.version, promptChars, streams, targetPromptTokens: TARGET_PROMPT_TOKENS, maxTokens: MAX_OUTPUT_TOKENS, overlapMs, qualified, ...(qualified && span > 0 ? { aggregateTokensPerSecond: Math.round(output * 10000 / span) / 10 } : {}), results })))
+        controller.enqueue(encoder.encode(JSON.stringify({ requestId, model, nodeId: node.id, profileId: profile.id, profileVersion: profile.version, promptChars, streams, targetPromptTokens: TARGET_PROMPT_TOKENS, maxTokens: MAX_OUTPUT_TOKENS, overlapMs, qualified, ...(qualified && span > 0 ? { aggregateTokensPerSecond: Math.round(output * 10000 / span) / 10 } : {}), results, ...(strataTiming ? { strataTiming } : {}) })))
         controller.close()
       }).catch(error => {
         if (!cancelled) controller.error(error)

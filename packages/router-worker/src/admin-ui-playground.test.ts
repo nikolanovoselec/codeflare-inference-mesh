@@ -128,7 +128,7 @@ describe('dashboard throughput trace and playground contracts', () => {
 
   it('REQ-ADM-034 runs the long-context test from the playground', async () => {
     expect(adminUiHtml('https://router.test', { view: 'dashboard', phase: 'complete', customDomain: 'router.test', recovery: false })).toContain('Long-context test')
-    const result = { qualified: false, results: [{ status: 200, tokens: { prompt: 260000 } }] }
+    const result = { qualified: false, results: [{ status: 200, tokens: { prompt: 260000 } }], strataTiming: { requests: [{ order: 1, slot: 0, queuedMs: 12, readingMs: 24, firstTokenMs: 90 }] } }
     const harness = await dashboardHarness({ respond: (path) => path === ADMIN_UI_PLAYGROUND.speedPath ? Response.json(result) : undefined })
     harness.byId(ADMIN_UI_PLAYGROUND.selectId).value = 'qwen4-35b-a3b-compact'
     harness.byId('playground-long-prompt-chars').value = '1700000'

@@ -446,6 +446,30 @@ This domain covers response metadata, admin status, node metrics, mesh health, a
 
 ---
 
+### REQ-OBS-018: Strata long-context slot timing
+
+**Intent:** Distinguish runtime queueing, prompt reads, and first-token timing without changing scheduling or exposing request data.
+
+**Applies To:** Automation, Admin, Node Agent
+
+**Acceptance Criteria:**
+
+1. The authenticated node proxy collects only bounded timing observations from the verified native instance during the matching long-context lease. It excludes prior activity and omits unavailable or invalid observations without changing inference admission. <!-- @impl: packages/node-agent/internal/agent/strata_batch.go::LongContextTarget --> <!-- @impl: packages/node-agent/internal/agent/strata_batch_timing.go::serveProxyBatchTiming --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQAPI009StrataProxyVerifiesLiveAssignmentAndIdle) -->
+2. The long-context result may include queue, prompt-read, and first-token offsets and an observed slot number. It does not expose upstream request IDs or attribute observation order to Mesh stream IDs. Missing observations do not affect inference results, qualification, or history. <!-- @impl: packages/router-worker/src/long-context-test.ts::runLongContextTest --> <!-- @test: packages/router-worker/src/long-context-test.test.ts (REQ-API-009 reports optional Strata phases without attributing them to Mesh streams) -->
+3. The admin Playground shows the same optional timing observations in its long-context result. <!-- @impl: packages/router-worker/src/admin-ui-views.ts::playgroundSection --> <!-- @test: packages/router-worker/src/admin-ui-playground.test.ts (REQ-ADM-034 runs the long-context test from the playground) -->
+
+**Constraints:** [CON-SEC-001](constraints.md#con-sec-001-separate-credential-classes), [CON-RUNTIME-001](constraints.md#con-runtime-001-runtime-boundaries)
+
+**Priority:** P1
+
+**Dependencies:** [REQ-API-009](control-plane-api.md#req-api-009-programmatic-speed-test), [REQ-NODE-003](node-agent.md#req-node-003-upstream-proxy)
+
+**Verification:** Automated: [Native manager](../../packages/node-agent/internal/agent/strata_manager_test.go), [Automation](../../packages/router-worker/src/long-context-test.test.ts), [Playground](../../packages/router-worker/src/admin-ui-playground.test.ts)
+
+**Status:** Implemented
+
+---
+
 ## Related documentation
 
 - [documentation/lanes/observability.md](../../documentation/lanes/observability.md)

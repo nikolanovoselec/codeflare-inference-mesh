@@ -346,6 +346,7 @@ type strataLiveFixture struct {
 	loaded, vision, empty       bool
 	inference                   *atomic.Int32
 	batchStatus                 string
+	batchTelemetry              string
 }
 
 func (f strataLiveFixture) serve(w http.ResponseWriter, r *http.Request) {
@@ -377,6 +378,10 @@ func (f strataLiveFixture) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		fmt.Fprintf(w, `{"service":"strata","model":%q,"loaded":%t,"context":{"max_positions":%d},"activity":{"in_flight":%d},"vision":{"enabled":%t,"available":%t,"error":null}}`, f.model, f.loaded, f.statusContext, inFlight, f.vision, f.vision)
 	case "/v1/telemetry":
+		if f.batchTelemetry != "" {
+			fmt.Fprint(w, f.batchTelemetry)
+			return
+		}
 		state := f.instanceState
 		if state == "" {
 			state = "ready"
@@ -1407,4 +1412,58 @@ func TestREQAPI009StrataProxyVerifiesLiveAssignmentAndIdle(t *testing.T) {
 		}
 	}
 	proxy.ServeHTTP(httptest.NewRecorder(), makeBatchRequest(ctx, http.MethodDelete, "/internal/long-context", id))
+
+	t.Run("reports only observed Strata phases for the matching live lease", func(t *testing.T) {
+		const path = "/internal/long-context"
+		const batch = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		request := func(method, id string, authorized bool) *httptest.ResponseRecorder {
+			r := makeBatchRequest(ctx, method, path, id)
+			if !authorized {
+				r.Header.Del("Authorization")
+			}
+			r.Header.Set("x-inference-mesh-batch-profile", profile.ID)
+			r.Header.Set("x-inference-mesh-batch-version", fmt.Sprint(profile.Version))
+			r.Header.Set("x-inference-mesh-batch-timing", "1")
+			r.Header.Set("x-inference-mesh-batch-streams", "4")
+			w := httptest.NewRecorder()
+			proxy.ServeHTTP(w, r)
+			return w
+		}
+		snapshot := initial
+		snapshot.batchStatus = fmt.Sprintf(status, `{"in_flight":0}`)
+		snapshot.batchTelemetry = fmt.Sprintf(`{"instance":{"id":%q,"state":"ready"},"activity":{"last_seq":10}}`, initial.instanceID)
+		live.Store(&snapshot)
+		admitted := request(http.MethodPut, batch, true)
+		if admitted.Code != http.StatusNoContent || admitted.Header().Get("x-inference-mesh-batch-timing") != "1" {
+			t.Fatalf("expected timing support for admitted lease: %d", admitted.Code)
+		}
+		if got := request(http.MethodGet, batch, false); got.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated timing lookup: %d", got.Code)
+		}
+		if got := request(http.MethodGet, id, true); got.Code != http.StatusNotFound {
+			t.Fatalf("wrong lease timing lookup: %d", got.Code)
+		}
+		chat := makeBatchRequest(ctx, http.MethodPost, "/v1/chat/completions", batch)
+		proxy.ServeHTTP(deadlineRecorder{httptest.NewRecorder()}, chat)
+		at := float64(time.Now().UnixNano()) / 1e9
+		sample := snapshot
+		sample.batchTelemetry = fmt.Sprintf(`{"instance":{"id":%q,"state":"ready"},"activity":{"last_seq":13,"events":[{"seq":10,"request_id":"older","event":"queued","at":%.6f},{"seq":11,"request_id":"1234abcd5678","event":"queued","at":%.6f},{"seq":12,"request_id":"1234abcd5678","event":"reading","at":%.6f},{"seq":13,"request_id":"1234abcd5678","event":"first_token","at":%.6f}]},"work":{"requests":[{"id":"1234abcd5678","slot":0,"prompt":"not exposed"}]}}`, initial.instanceID, at, at, at, at)
+		live.Store(&sample)
+		response := request(http.MethodGet, batch, true)
+		var payload map[string][]map[string]int
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &payload) != nil || len(payload["requests"]) != 1 {
+			t.Fatalf("unexpected timing result: %d %s", response.Code, response.Body.String())
+		}
+		row := payload["requests"][0]
+		if slot, ok := row["slot"]; !ok || slot != 0 || row["order"] != 1 || len(row) != 5 || strings.Contains(response.Body.String(), "1234abcd5678") || strings.Contains(response.Body.String(), "not exposed") {
+			t.Fatalf("expected only projected phases and observed slot: %s", response.Body.String())
+		}
+		wrong := sample
+		wrong.batchTelemetry = strings.Replace(wrong.batchTelemetry, initial.instanceID, "different-instance", 1)
+		live.Store(&wrong)
+		if got := request(http.MethodGet, batch, true); got.Code != http.StatusConflict {
+			t.Fatalf("replacement instance timing lookup: %d", got.Code)
+		}
+		request(http.MethodDelete, batch, true)
+	})
 }

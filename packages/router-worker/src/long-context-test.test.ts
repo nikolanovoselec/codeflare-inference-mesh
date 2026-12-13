@@ -3,7 +3,7 @@ import { buildCustomProfile } from './profiles'
 import { bearer, mintKey, routerFixture } from './router-test-support'
 import { nodeFixture } from './test-helpers'
 
-type Evidence = { reasoningOnly?: boolean; contentOverflow?: 'content' | 'mixed' | 'empty-content' | 'carried-reasoning'; finalizationDelayMs?: number; timingFrames?: readonly Record<string, number>[]; singleContent?: boolean; promptRate?: number; legacyAdmission?: boolean; generationRate?: number;  earlyDone?: boolean; earlierCache?: number; quiet?: boolean; crossing?: boolean;  noDone?: boolean; noUsage?: boolean; completion?: number; cache?: unknown; timingCache?: unknown; oversized?: boolean; disconnect?: boolean; denied?: boolean }
+type Evidence = { strataTiming?: unknown; reasoningOnly?: boolean; contentOverflow?: 'content' | 'mixed' | 'empty-content' | 'carried-reasoning'; finalizationDelayMs?: number; timingFrames?: readonly Record<string, number>[]; singleContent?: boolean; promptRate?: number; legacyAdmission?: boolean; generationRate?: number;  earlyDone?: boolean; earlierCache?: number; quiet?: boolean; crossing?: boolean;  noDone?: boolean; noUsage?: boolean; completion?: number; cache?: unknown; timingCache?: unknown; oversized?: boolean; disconnect?: boolean; denied?: boolean }
 
 async function fixture(promptTokens = 262144, complete = true, busy = false, overlap = true, evidence: Evidence = {}) {
   const model = 'qwen4-35b-a3b-compact'
@@ -19,10 +19,11 @@ async function fixture(promptTokens = 262144, complete = true, busy = false, ove
         const headers = new Headers(init.headers)
         const id = headers.get('x-inference-mesh-batch')
         admissions.push({ method: init.method, id })
+        if (init.method === 'GET') return Response.json(evidence.strataTiming)
         if (init.method === 'PUT' && (headers.get('x-inference-mesh-batch-profile') !== profile.id || headers.get('x-inference-mesh-batch-version') !== String(profile.version))) {
           return new Response(null, { status: 409 })
         }
-        return new Response(null, { status: 204, ...(!evidence.legacyAdmission && id ? { headers: { 'x-inference-mesh-batch-verified': id } } : {}) })
+        return new Response(null, { status: 204, ...(!evidence.legacyAdmission && id ? { headers: { 'x-inference-mesh-batch-verified': id, ...(evidence.strataTiming === undefined ? {} : { 'x-inference-mesh-batch-timing': '1' }) } } : {}) })
       }
       const body = JSON.parse(String(init.body))
       forwarded.push({ prompt: body.messages[0].content, maxTokens: body.max_tokens })
@@ -90,6 +91,19 @@ describe('long-context speed test', () => {
     }
     expect((await test(options)).status).toBe(409)
     expect(forwarded).toEqual([])
+  })
+
+  it('REQ-API-009 reports optional Strata phases without attributing them to Mesh streams', async () => {
+    const observation = { requests: [{ order: 1, slot: 0, queuedMs: 12, readingMs: 24, firstTokenMs: 90 }] }
+    const { test } = await fixture(262144, true, false, true, { strataTiming: observation })
+    const calibration = { promptChars: 8192, streams: 1 }
+    const result = await (await test(calibration)).json()
+    expect(result).toMatchObject({ qualified: false, results: [{ complete: true }], strataTiming: observation })
+
+    const bad = await fixture(262144, true, false, true, { strataTiming: { requests: [{ order: 1, slot: 8, queuedMs: -1 }] } })
+    const rejected = await (await bad.test(calibration)).json()
+    expect(rejected).toMatchObject({ qualified: false, results: [{ complete: true }] })
+    expect(rejected).not.toHaveProperty('strataTiming')
   })
 
   it('REQ-API-009 qualifies only observed four-stream long-context overlap', async () => {
