@@ -420,6 +420,30 @@ This domain covers response metadata, admin status, node metrics, mesh health, a
 
 ---
 
+### REQ-OBS-017: Native Strata decode observations
+
+**Intent:** Compare GPU activity and I/O during generation with a controlled throughput measurement, without exposing request data or equating host activity with expert reads.
+
+**Applies To:** Automation, Node Agent
+
+**Acceptance Criteria:**
+
+1. The agent reports a bounded recent window of timestamped native Strata generation observations with verified GPU utilization, GPU PCIe receive rate, or host disk read rate. Missing values are omitted and do not affect readiness. <!-- @impl: packages/node-agent/internal/agent/strata_decode.go::observe --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS017StrataDecodeSamplesFollowReadyEngine) -->
+2. Observations do not carry across a loss of readiness or engine generation change. <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::serveStrata --> <!-- @impl: packages/node-agent/internal/agent/strata_decode.go::observe --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS017StrataDecodeSamplesFollowReadyEngine) -->
+3. Mesh accepts optional typed observations on ready Strata heartbeats and exposes only fresh observations of a serving assignment in authenticated automation node projections. It rejects malformed observations and does not expose them through console status. <!-- @impl: packages/router-worker/src/handlers/node-protocol.ts::validStrataDecodeSamples --> <!-- @impl: packages/router-worker/src/handlers/status.ts::toApiNode --> <!-- @impl: packages/router-worker/src/handlers/status.ts::handleAdminStatus --> <!-- @test: packages/router-worker/src/router-api-nodes.test.ts (REQ-OBS-017 bounds decode observations to fresh authenticated serving projections) -->
+
+**Constraints:** [CON-RUNTIME-001](constraints.md#con-runtime-001-runtime-boundaries)
+
+**Priority:** P1
+
+**Dependencies:** None.
+
+**Verification:** Automated: [Native manager](../../packages/node-agent/internal/agent/strata_manager_test.go), [Nodes API](../../packages/router-worker/src/router-api-nodes.test.ts).
+
+**Status:** Planned
+
+---
+
 ## Related documentation
 
 - [documentation/lanes/observability.md](../../documentation/lanes/observability.md)

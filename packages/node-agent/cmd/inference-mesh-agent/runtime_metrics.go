@@ -59,6 +59,7 @@ func runtimeMetrics(manager agent.RuntimeManager, loadState *runtimeLoadState, c
    metrics.ReadyModels = nil
    metrics.APIReady = false
    metrics.StrataPlacement = nil
+   metrics.StrataDecodeSamples = nil
    metrics.StrataContextWindow = 0
    metrics.StrataVision, metrics.StrataDrafting = "", ""
    if metrics.RuntimeState=="ready" {metrics.RuntimeState="stopping"}

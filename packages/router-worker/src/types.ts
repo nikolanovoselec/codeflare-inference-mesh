@@ -282,6 +282,12 @@ export interface NodeMetrics {
     readonly ssdExperts?: number
     readonly effectiveReserveMib?: number
   }
+  readonly strataDecodeSamples?: readonly {
+    readonly observedAt: number
+    readonly gpuUtilPercent?: number
+    readonly gpuPcieRxMiBPerSecond?: number
+    readonly hostDiskReadMiBPerSecond?: number
+  }[]
   readonly strataContextWindow?: number
   readonly strataDrafting?: 'off' | 'mtp' | 'dflash2'
   readonly strataVision?: 'off' | 'cpu' | 'gpu'

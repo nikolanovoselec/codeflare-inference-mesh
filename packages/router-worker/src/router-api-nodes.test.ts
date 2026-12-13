@@ -133,6 +133,43 @@ describe('control-plane API: node listing and lifecycle', () => {
     await checkPlacement(undefined, false)
   })
 
+  it('REQ-OBS-017 bounds decode observations to fresh authenticated serving projections', async () => {
+    let now = 1_700_000_000_000
+    const { router, store } = routerFixture({ now: () => now })
+    const profile = { ...buildCustomProfile({ modelRef: 'qwen4-35b-a3b:Compact', split: false, runtime: 'strata', strata: { modelRef: 'qwen4-35b-a3b:Compact', contextWindow: 280576, bindPort: 4600 }, existing: [] }), active: true, rolloutPercent: 100, version: 14 }
+    expect(await store.setProfile(profile)).toBe(true)
+    const key = await mintKey(router)
+    await store.upsertNode(nodeFixture({ nodeTokenVerifier: await hashToken('node-secret') }))
+    const base = { runtimeKind: 'strata', runtimeState: 'ready', activeRequests: 0, apiReady: true, loadedProfileId: profile.id, loadedProfileVersion: 14, platform: 'linux', cudaAvailable: true, readyModels: [profile.upstreamModel], strataContextWindow: 327680 }
+    const heartbeat = async (metrics: Record<string, unknown>) => router(new Request('https://router.test/node/heartbeat', {
+      method: 'POST', headers: { ...bearer('node-secret'), 'content-type': 'application/json' },
+      body: heartbeatBody({ runtime: 'strata', activeProfileIds: [profile.id], publicModels: profile.publicAliases, metrics })
+    }))
+    const sample = { observedAt: now - 10_000, gpuUtilPercent: 0, gpuPcieRxMiBPerSecond: 52.3, hostDiskReadMiBPerSecond: 0 }
+    const newer = { observedAt: now - 1000, hostDiskReadMiBPerSecond: 5.3 }
+    expect((await heartbeat({ ...base, strataDecodeSamples: [sample, newer] })).status).toBe(200)
+    for (const strataDecodeSamples of [[], [newer, sample], [sample, sample], [{ observedAt: now }], [{ ...sample, raw: 'private' }], [{ ...sample, gpuUtilPercent: 101 }], [{ ...sample, hostDiskReadMiBPerSecond: -1 }], Array.from({ length: 13 }, (_, i) => ({ ...sample, observedAt: sample.observedAt + i }))]) {
+      const rejected = await heartbeat({ ...base, strataDecodeSamples })
+      expect(rejected.status).toBe(400)
+      expect(await rejected.json()).toMatchObject({ error: 'invalid_heartbeat', fields: ['metrics'] })
+    }
+    expect((await heartbeat({ ...base, apiReady: false, strataDecodeSamples: [newer] })).status).toBe(400)
+    const get = (path: string, token = key.token) => router(new Request(`https://router.test${path}`, { headers: bearer(token) }))
+    const detail = async () => (await (await get('/api/v1/nodes/node-a')).json() as { node: { metrics: Record<string, unknown> } }).node.metrics
+    expect((await detail()).strataDecodeSamples).toEqual([sample, newer])
+    expect(await (await get('/api/v1/nodes')).json()).toMatchObject({ nodes: [{ id: 'node-a', metrics: { strataDecodeSamples: [sample, newer] } }] })
+    expect(await (await get('/api/v1/status?detail=full')).json()).toMatchObject({ details: { nodes: [{ id: 'node-a', metrics: { strataDecodeSamples: [sample, newer] } }] } })
+    expect((await router(new Request('https://router.test/api/v1/nodes/node-a'))).status).toBe(401)
+    const console = await get('/admin/status', 'admin-secret')
+    expect(console.status).toBe(200)
+    expect((await console.json() as { nodes: Array<{ metrics: unknown }> }).nodes[0]?.metrics).not.toHaveProperty('strataDecodeSamples')
+    now += 40_000
+    expect((await detail()).strataDecodeSamples).toEqual([newer])
+    const current = (await store.listProfiles()).find((p) => p.id === profile.id)!
+    expect(await store.setProfileIfCurrent({ ...current, version: 15 }, current)).toBe(true)
+    expect(await detail()).not.toHaveProperty('strataDecodeSamples')
+  })
+
   it('REQ-API-002 REQ-ADM-030 deactivates and reactivates a node over the automation API', async () => {
     const { router, store } = routerFixture()
     await store.upsertNode(nodeFixture())

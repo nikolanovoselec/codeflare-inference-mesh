@@ -186,6 +186,7 @@ func (m *StrataManager) Metrics()NodeMetrics{
  m.mu.Lock();defer m.mu.Unlock()
  result:=m.live;result.RuntimeKind="strata";result.CudaAvailable=m.compatible;result.RuntimeState=m.state;result.LastError=m.lastError
  result.ReadyModels=slices.Clone(result.ReadyModels)
+ result.StrataDecodeSamples=slices.Clone(result.StrataDecodeSamples)
  return result
 }
 
@@ -271,15 +272,15 @@ func (m *StrataManager) serveStrata(ctx context.Context,run *strataLifetime,p Mo
  if device:=strataFlagValue(private.Args,"--vision-device");nativePackName!="" && strataFlagValue(private.Args,"--vision")!="" && oneOf(device,"cpu","gpu"){visionHint=device}
  dir,err:=os.MkdirTemp(prepared.root,".serve-");if err!=nil{return err};defer os.RemoveAll(dir)
  cfg:=filepath.Join(dir,"profile.json")
- var placement strataPlacementObservation
+ var observations strataLiveObservations
  var stderr io.Writer=&m.log
  if nativePackName!="" {
   // Control owns its child process log. Point it at a private, per-launch
   // file; never use a path from the prepared config or expose its contents.
   // Control can echo the engine log on failure. Keep that stderr local.
   stderr=m.nativeLog
-  rendered,placement.capture=m.capturePlacement(dir,rendered)
-  if placement.capture!=nil {defer placement.capture.Close()}
+  rendered,observations.placement.capture=m.capturePlacement(dir,rendered)
+  if observations.placement.capture!=nil {defer observations.placement.capture.Close()}
  }
  if err:=writeStrataPrivateFile(cfg,rendered);err!=nil{return err}
  port:=p.Strata.BindPort
@@ -321,7 +322,7 @@ func (m *StrataManager) serveStrata(ctx context.Context,run *strataLifetime,p Mo
   case <-check.C:
    _ = proc.Kill();<-exited
    if nativePackName!="" {
-    logStrataTimeout(stderr,placement.capture)
+    logStrataTimeout(stderr,observations.placement.capture)
     return fmt.Errorf("Strata readiness timed out for %s. Check the node agent service log for native engine diagnostics",p.UpstreamModel)
    }
    return fmt.Errorf("Strata readiness timed out for %s",p.UpstreamModel)
@@ -329,18 +330,19 @@ func (m *StrataManager) serveStrata(ctx context.Context,run *strataLifetime,p Mo
    m.mu.Lock()
    blocked, observationEpoch := run.blocked, run.observationEpoch
    m.mu.Unlock()
-   if blocked || unloadEpoch != observationEpoch { unloadSamples=0; readySince=time.Time{}; unloadEpoch=observationEpoch }
+   if blocked || unloadEpoch != observationEpoch { unloadSamples=0; readySince=time.Time{}; unloadEpoch=observationEpoch; observations.decode=strataDecodeObservations{} }
    if blocked { continue }
    id,err:=strataReadyInstance(ready,pid.PID(),port,target,p.UpstreamModel,started)
    var live NodeMetrics
    if err==nil && instance!="" && id!=instance{err=fmt.Errorf("Strata instance changed outside agent supervision")}
    if err==nil {
     instance=id
-    live,err=m.pollStrataLive(ctx,target,instance,p,visionHint,nativePackName,&placement)
+    live,err=m.pollStrataLive(ctx,target,instance,p,visionHint,nativePackName,&observations)
    }
    m.mu.Lock()
    if !run.blocked && run.observationEpoch == observationEpoch {
     if err!=nil{
+     observations.decode=strataDecodeObservations{}
      m.clearReady();m.state="starting";m.lastError=err.Error()
      if hasReady {check.Reset(45*time.Minute);hasReady=false}
      readySince=time.Time{}
@@ -455,8 +457,13 @@ type strataStatus struct {
  Concurrency struct {Serving int `json:"serving"`} `json:"concurrency"`
 }
 
-func (m *StrataManager) pollStrataLive(ctx context.Context,target,instance string,p ModelProfile,visionHint,nativePackName string,placement *strataPlacementObservation)(NodeMetrics,error){
- before:=strataPlacementLogInfo(placement.capture)
+type strataLiveObservations struct {
+ placement strataPlacementObservation
+ decode strataDecodeObservations
+}
+
+func (m *StrataManager) pollStrataLive(ctx context.Context,target,instance string,p ModelProfile,visionHint,nativePackName string,observations *strataLiveObservations)(NodeMetrics,error){
+ before:=strataPlacementLogInfo(observations.placement.capture)
  fail:=func(why string)(NodeMetrics,error){return NodeMetrics{},fmt.Errorf("Strata not ready: %s",why)}
  var list struct {Data []struct {
   ID string `json:"id"`
@@ -486,8 +493,11 @@ func (m *StrataManager) pollStrataLive(ctx context.Context,target,instance strin
  if p.Strata.Parallel>0 && status.Concurrency.Serving>0 && status.Concurrency.Serving!=p.Strata.Parallel{return fail("effective parallelism differs")}
  var metrics struct {
   Engine struct {Model string `json:"model"`; Drafting string `json:"drafting"`; Images json.RawMessage `json:"images"`; VisionDevice string `json:"vision_device"`; VisionNote string `json:"vision_note"`; Generation json.RawMessage `json:"gen"`; VRAMExperts json.RawMessage `json:"vram_experts"`; HostExperts json.RawMessage `json:"host_experts"`} `json:"engine"`
+  Live json.RawMessage `json:"live"`
+  Hardware json.RawMessage `json:"hardware"`
  }
  if err:=m.strataProbe(ctx,target,"/metrics",&metrics);err!=nil{return fail(err.Error())}
+ sampledAt:=time.Now()
  var telemetry struct{ Instance struct{ID string `json:"id"`; State string `json:"state"`} `json:"instance"` }
  if err:=m.strataProbe(ctx,target,"/v1/telemetry",&telemetry);err!=nil{return fail(err.Error())}
  if telemetry.Instance.ID!=instance{return fail("telemetry instance ID does not match the supervised launch")}
@@ -526,12 +536,15 @@ func (m *StrataManager) pollStrataLive(ctx context.Context,target,instance strin
  }
  if asked:=p.Strata.Vision;!oneOf(asked,"","auto") && vision!=asked{return fail("effective vision differs from explicit selection")}
  var observed *StrataPlacement
+ var decodeSamples []StrataDecodeSample
  if nativePackName!="" {
   p:=StrataPlacement{VRAMExperts:strataPlacementNumber(string(metrics.Engine.VRAMExperts)),NonVRAMExperts:strataPlacementNumber(string(metrics.Engine.HostExperts))}
-  placement.apply(before,strataPlacementNumber(string(metrics.Engine.Generation)),&p)
+  generation:=strataPlacementNumber(string(metrics.Engine.Generation))
+  observations.placement.apply(before,generation,&p)
+  decodeSamples=observations.decode.observe(sampledAt,generation,metrics.Live,metrics.Hardware)
   if p!=(StrataPlacement{}) {observed=&p}
  }
- return NodeMetrics{StrataPlacement:observed,LoadedModel:p.UpstreamModel,LoadedProfileID:p.ID,LoadedProfileVersion:p.Version,ReadyModels:[]string{p.UpstreamModel},APIReady:true,StrataContextWindow:ctxMax,StrataDrafting:draft,StrataVision:vision},nil
+ return NodeMetrics{StrataPlacement:observed,StrataDecodeSamples:decodeSamples,LoadedModel:p.UpstreamModel,LoadedProfileID:p.ID,LoadedProfileVersion:p.Version,ReadyModels:[]string{p.UpstreamModel},APIReady:true,StrataContextWindow:ctxMax,StrataDrafting:draft,StrataVision:vision},nil
 }
 
 func (m *StrataManager) Inflight(ctx context.Context)int{

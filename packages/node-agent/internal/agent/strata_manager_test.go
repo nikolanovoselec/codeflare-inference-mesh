@@ -609,7 +609,7 @@ func TestREQRUN027StrataReadinessEnforcesContextFloor(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(live.serve))
 			defer server.Close()
 			manager := NewStrataManager(profile, t.TempDir())
-			result, err := manager.pollStrataLive(context.Background(), server.URL, instance, profile, "", "", &strataPlacementObservation{})
+			result, err := manager.pollStrataLive(context.Background(), server.URL, instance, profile, "", "", &strataLiveObservations{})
 			if tc.ready {
 				if err != nil || !result.APIReady || result.StrataContextWindow != min(tc.models, tc.status) {
 					t.Fatalf("qualifying live context did not yield ready metrics: %+v, %v", result, err)
@@ -1244,5 +1244,109 @@ func checkNativeStrataTimeout(t *testing.T, replaceCapture func(string) error) {
 		} else if !strings.Contains(excerpt, `\x1b[2J`+sentinel+`\n`) || strings.Contains(excerpt, "old detail") || strings.ContainsRune(excerpt, '\x1b') || len(excerpt) > 4300 {
 			t.Errorf("unexpected local timeout excerpt (length %d)", len(excerpt))
 		}
+	})
+}
+
+func TestREQOBS017StrataDecodeSamplesFollowReadyEngine(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const model = "qwen4-35b-a3b:Compact"
+		const instance = "10bf71f2392a46cc95e5f87d068a0a2e"
+		profile := strataProfileFixture(t, model, `{"modelRef":"qwen4-35b-a3b:Compact","bindPort":4600}`)
+		launches := make(chan strataLaunch, 1)
+		manager := managerWithStrataFixture(t, profile, "component:strata-q4-lite/strata-q4-lite", []string{"--model", "Compact.strata"}, false, launches)
+		var sample atomic.Value
+		sample.Store(`{"engine":{"model":"Compact.strata","gen":1},"live":{"state":"reading"},"hardware":{"gpu_util":80}}`)
+		var ready atomic.Bool
+		ready.Store(true)
+		manager.client.Transport = strataProbeTransport(func(req *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			if req.URL.Path == "/metrics" {
+				fmt.Fprint(w, sample.Load().(string))
+			} else {
+				state := "ready"
+				if !ready.Load() {
+					state = "starting"
+				}
+				strataLiveFixture{model: model, modelState: "loaded", instanceID: instance, instanceState: state,
+					loaded: true, modelContext: 327680, statusContext: 327680}.serve(w, req)
+			}
+			return w.Result(), nil
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		if err := manager.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		publishStrataReadyFixture(t, waitForStrataLaunch(t, ctx, launches), 4600, model)
+		check := func(want ...map[string]any) {
+			t.Helper()
+			data, err := json.Marshal(manager.Metrics())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got struct{ StrataDecodeSamples []map[string]any }
+			if err := json.Unmarshal(data, &got); err != nil {
+				t.Fatal(err)
+			}
+			var previous float64
+			for _, row := range got.StrataDecodeSamples {
+				at, ok := row["observedAt"].(float64)
+				if !ok || at <= 0 || at > float64(time.Now().UnixMilli()) || (previous > 0 && at-previous < 1000) {
+					t.Fatalf("bad observation time: %v after %v", at, previous)
+				}
+				previous = at
+				delete(row, "observedAt")
+			}
+			if !reflect.DeepEqual(got.StrataDecodeSamples, want) {
+				t.Fatalf("decode samples: got %v, want %v", got.StrataDecodeSamples, want)
+			}
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if !manager.APIReady() {
+			t.Fatal("profile never became ready")
+		}
+		check()
+		sample.Store(`{"engine":{"model":"Compact.strata","gen":1},"live":{"state":"generating"},"hardware":{"gpu_util":0,"gpu_pcie_rx_mb":123.5,"disk_read_mb":-1,"raw":"private"},"requests":[{"prompt":"private"}]}`)
+		time.Sleep(800 * time.Millisecond)
+		synctest.Wait()
+		first := map[string]any{"gpuUtilPercent": float64(0), "gpuPcieRxMiBPerSecond": 123.5}
+		check(first)
+		// Idle probes do not add a sample or erase the preceding observation.
+		sample.Store(`{"engine":{"model":"Compact.strata","gen":1},"live":{"state":"idle"},"hardware":{"gpu_util":12}}`)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		check(first)
+		sample.Store(`{"engine":{"model":"Compact.strata","gen":2},"live":{"state":"generating"},"hardware":{"gpu_util":"unknown","disk_read_mb":0}}`)
+		time.Sleep(800 * time.Millisecond)
+		synctest.Wait()
+		check(map[string]any{"hostDiskReadMiBPerSecond": float64(0)})
+		ready.Store(false)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if manager.APIReady() {
+			t.Fatal("readiness loss did not take effect")
+		}
+		check()
+		ready.Store(true)
+		sample.Store(`{"engine":{"model":"Compact.strata","gen":2},"live":{"state":"idle"}}`)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if !manager.APIReady() {
+			t.Fatal("restored profile never became ready")
+		}
+		check()
+		sample.Store(`{"engine":{"model":"Compact.strata","gen":2},"live":{"state":"generating"},"hardware":{"gpu_util":50}}`)
+		time.Sleep(16 * time.Second)
+		synctest.Wait()
+		recent := make([]map[string]any, 12)
+		for i := range recent {
+			recent[i] = map[string]any{"gpuUtilPercent": float64(50)}
+		}
+		check(recent...)
+		sample.Store(`{"engine":{"model":"Compact.strata","gen":2},"live":{"state":"idle"}}`)
+		time.Sleep(46 * time.Second)
+		synctest.Wait()
+		check()
 	})
 }

@@ -164,6 +164,7 @@ A `reloadNonce` echo acknowledges acceptance, not runtime readiness. An accepted
 - `vllmVersion` — the installed vLLM version (read from the node's completion marker, so it can disagree with the desired selection mid-upgrade) when the node runs a direct vLLM profile.
 - `strataReleaseVersion`, `strataControlVersion`, and `strataEngineVersion` report the verified bundle and components. `strataContextWindow`, `strataDrafting`, and `strataVision` report effective settings. Readiness requires 262,144 observed context tokens or the higher configured window, even in Auto. ([REQ-RUN-027](../../sdd/spec/runtime-profiles.md#req-run-027-managed-native-strata-lifecycle))
 - [`strataPlacement`](#native-strata-placement) — optional typed startup observations for a ready native Strata launch. See the shared placement contract for heartbeat validation.
+- [`strataDecodeSamples`](#native-strata-decode-samples) — optional, recent native Strata generation observations. Unsupported readings remain absent. ([REQ-OBS-017](../../sdd/spec/observability.md#req-obs-017-native-strata-decode-observations))
 - `strataFailedProfileId` and `strataFailedProfileVersion`, when present together, identify the Strata profile generation that reported `lastError`. They do not indicate readiness. Older agents may omit both. ([REQ-OBS-012](../../sdd/spec/observability.md#req-obs-012-runtime-status-detail-surface))
 - `platform` and `cudaAvailable` — observed host OS and NVIDIA CUDA probe results; absent when the agent has not probed. ([REQ-NODE-016](../../sdd/spec/node-agent.md#req-node-016-direct-runtime-backend-identity))
 - The scheduler's vLLM capability gate fails closed on absent capabilities, so an observed `false` is a real answer distinct from "not reported". ([REQ-SCH-003](../../sdd/spec/state-scheduling.md#req-sch-003-node-eligibility-and-scheduler-miss-responses))
@@ -522,7 +523,7 @@ GET /api/v1/status
 
 **Notes:** `lastSpeedTest`, when present, carries `{ at, requestId, model, nodeId?, requestedPromptTokens, requestedMaxTokens, promptTokens, completionTokens, promptTokensEstimated, completionTokensEstimated, promptTokensPerSecond, generationTokensPerSecond, timeToFirstTokenMs, generationMs, totalMs, cacheTokens? }`; `lastSpeedTests` maps each resolved profile id to its own latest summary of the same shape, and `lastSpeedTest` is the newest entry (a record stored before the per-model map existed surfaces as the seed entry). Add `?detail=full` or `?include=details` to include the same redacted operational details the console needs for automation: per-node runtime installs/metrics, profile readiness, profile metadata, mesh health, and stage/layer ownership. The detailed shape still excludes secrets.
 
-Detailed status may include [native Strata placement diagnostics](#native-strata-placement) under `details.nodes[].metrics.strataPlacement`.
+Detailed status may include [native Strata placement](#native-strata-placement) and [decode observations](#native-strata-decode-samples) in `details.nodes[].metrics`.
 
 Detailed status includes `details.nodes[].metrics.strataRecovery` when reported, with the [same values as the node list](#get-apiv1nodes).
 
@@ -632,9 +633,24 @@ Log-derived reserve and RAM/SSD placement are reported only when the agent can a
 
 If both `ssdExperts` and `nonVramExperts` are present, `ssdExperts` must not exceed `nonVramExperts`. If `pinnedRamExperts` is present, both inputs are required and it must equal `nonVramExperts - ssdExperts`. Invalid reports receive HTTP `400` with `error: "invalid_heartbeat"` and `metrics` in `fields`.
 
+<a id="native-strata-decode-samples"></a>
+
+**Native Strata decode observations.** Node list, node detail, and full automation status may include `metrics.strataDecodeSamples` for a serving native Strata assignment. Each observation pairs Strata's latest hardware snapshot with a probe that reported generation in progress. Console status does not expose this field. ([REQ-OBS-017](../../sdd/spec/observability.md#req-obs-017-native-strata-decode-observations))
+
+| Field | Meaning |
+| --- | --- |
+| `observedAt` | Agent's probe time in Unix milliseconds, not a sensor timestamp or request identifier. |
+| `gpuUtilPercent` | GPU utilization, 0 to 100. |
+| `gpuPcieRxMiBPerSecond` | Traffic received by the GPU over PCIe, in MiB/s. |
+| `hostDiskReadMiBPerSecond` | Host-wide disk read rate in MiB/s, not a measure of Strata's own SSD reads. |
+
+An observation can contain any subset of the readings; omitted readings are unknown, not zero. Device and host rates include other workloads. Mesh omits observations older than 45 seconds or ahead of the router clock, and hides the field when nothing fresh remains or the assignment is no longer serving. Agent heartbeats may carry observations after a request ends; compare `observedAt` with the benchmark's generation window. ([REQ-OBS-017](../../sdd/spec/observability.md#req-obs-017-native-strata-decode-observations))
+
+**Heartbeat validation:** Send the field only with the same ready Strata identity fields as [placement](#native-strata-placement). The array must contain 1–12 observations with strictly increasing positive safe-integer `observedAt` values and at least one finite, non-negative reading per observation. Unknown fields and out-of-range readings receive HTTP `400` with `error: "invalid_heartbeat"` and `metrics` in `fields`. Older agents may omit the field. ([REQ-OBS-017](../../sdd/spec/observability.md#req-obs-017-native-strata-decode-observations))
+
 ### GET /api/v1/nodes/{id}
 
-Returns a single node projection with [native Strata placement diagnostics](#native-strata-placement) when available.
+Returns a single node projection with [native Strata placement](#native-strata-placement) and [decode observations](#native-strata-decode-samples) when available.
 
 ```http
 GET /api/v1/nodes/{id}

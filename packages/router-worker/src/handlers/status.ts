@@ -63,7 +63,11 @@ export async function handleAdminStatus(deps: RouterDeps, requestId: string, now
   const runtimeVersions = await desiredRuntimeVersions(deps.store)
   const lastSpeedTests = await storedSpeedTests(deps.store)
   const lastSpeedTest = newestSpeedTest(lastSpeedTests)
-  const statusNodes = nodes.map((node) => ({ ...node, displayStatus: nodeDisplayStatus(node, { profiles, now, env: deps.env }), runtimeInstall: runtimeBinaryStatus(node, runtimeVersions) }))
+  const statusNodes = nodes.map((node) => {
+    const { metrics, ...other } = node
+    const { strataDecodeSamples: _decodeSamples, ...consoleMetrics } = metrics ?? {}
+    return { ...other, ...(metrics ? { metrics: consoleMetrics } : {}), displayStatus: nodeDisplayStatus(node, { profiles, now, env: deps.env }), runtimeInstall: runtimeBinaryStatus(node, runtimeVersions) }
+  })
   // The read-only user role sees the live operational picture (nodes, profiles,
   // mesh health, throughput) but never configuration state or the admin action log:
   // those carry gateway/domain internals and operator emails and stay admin-only,
@@ -205,6 +209,13 @@ export function toApiNode(node: NodeRecord, runtimeVersions?: RuntimeBinaryVersi
   if (metrics?.strataPlacement && (node.runtime !== 'strata' || displayStatus !== 'Serving')) {
     const { strataPlacement: _placement, ...otherMetrics } = metrics
     metrics = otherMetrics
+  }
+  if (metrics?.strataDecodeSamples) {
+    const { strataDecodeSamples, ...otherMetrics } = metrics
+    const samples = readiness && node.runtime === 'strata' && displayStatus === 'Serving'
+      ? strataDecodeSamples.filter(({ observedAt }) => observedAt <= readiness.now && readiness.now - observedAt <= 45_000)
+      : []
+    metrics = samples.length ? { ...otherMetrics, strataDecodeSamples: samples } : otherMetrics
   }
   return {
     id: node.id,
