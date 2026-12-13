@@ -9,10 +9,6 @@ import (
 
 // Only the fields used for the diagnostic are decoded from native telemetry.
 type strataTimingSnapshot struct {
-	Instance struct {
-		ID    string `json:"id"`
-		State string `json:"state"`
-	} `json:"instance"`
 	Activity struct {
 		LastSeq *uint64 `json:"last_seq"`
 		Events  []struct {
@@ -30,6 +26,25 @@ type strataTimingSnapshot struct {
 	} `json:"work"`
 }
 
+type strataTimingSample struct {
+	at       time.Time
+	snapshot strataTimingSnapshot
+}
+
+const strataTimingFreshness = 3 * time.Second
+const strataTimingRetention = 10 * time.Second
+
+func freshBatchSample(target LongContextTarget, now time.Time) *strataTimingSample {
+	if target.Timing == nil || target.Context.Err() != nil {
+		return nil
+	}
+	sample := target.Timing()
+	if sample == nil || sample.at.After(now) || now.Sub(sample.at) > strataTimingFreshness {
+		return nil
+	}
+	return sample
+}
+
 type strataTimingRow struct {
 	Order        int    `json:"order"`
 	Slot         *int   `json:"slot,omitempty"`
@@ -39,18 +54,23 @@ type strataTimingRow struct {
 }
 
 type strataBatchTiming struct {
-	since    time.Time
-	seq      uint64
-	capacity int
-	invalid  bool
-	ids      []string
-	rows     []strataTimingRow
+	since        time.Time
+	seq          uint64
+	capacity     int
+	invalid      bool
+	ids          []string
+	rows         []strataTimingRow
+	phases       [4][3]float64
+	slotConflict [4]bool
 }
 
 // Observe the exclusive lease window, not a purported join with Mesh stream IDs.
 // A missed event window or extra queue activity makes the timeline ambiguous.
 func (t *strataBatchTiming) observe(s strataTimingSnapshot, now time.Time) bool {
+	origin := float64(t.since.UnixNano()) / 1e9
+	observedAt := float64(now.UnixNano()) / 1e9
 	if t.invalid || s.Activity.LastSeq == nil || len(s.Activity.Events) > 32 || len(s.Work.Requests) > 50 {
+		t.invalid = true
 		return false
 	}
 	if *s.Activity.LastSeq < t.seq {
@@ -69,12 +89,15 @@ func (t *strataBatchTiming) observe(s strataTimingSnapshot, now time.Time) bool 
 		if e.Phase != "queued" && e.Phase != "reading" && e.Phase != "first_token" {
 			continue
 		}
-		ms := e.At*1000 - float64(t.since.UnixMilli())
-		if !(ms >= 0 && ms <= float64(now.Sub(t.since).Milliseconds()+1)) || len(e.ID) != 12 {
+		// Compare on the same clock before quantizing the public offset.
+		if e.At > 0 && e.At < origin && t.index(e.ID) < 0 {
+			continue // between the cached baseline and verified admission
+		}
+		if !(e.At >= origin && e.At <= observedAt) || len(e.ID) != 12 {
 			t.invalid = true
 			return false
 		}
-		offset := int64(ms)
+		offset := int64((e.At - origin) * 1000)
 		index := t.index(e.ID)
 		if e.Phase == "queued" {
 			if index >= 0 || len(t.rows) == t.capacity {
@@ -82,23 +105,28 @@ func (t *strataBatchTiming) observe(s strataTimingSnapshot, now time.Time) bool 
 				return false
 			}
 			t.ids = append(t.ids, e.ID)
+			t.phases[len(t.rows)][0] = e.At
 			t.rows = append(t.rows, strataTimingRow{Order: len(t.rows) + 1, QueuedMS: offset})
 			continue
 		}
-		if index < 0 || offset < t.rows[index].QueuedMS {
+		if index < 0 || e.At < t.phases[index][0] {
 			t.invalid = true
 			return false
 		}
+		phases := &t.phases[index]
 		row := &t.rows[index]
-		if e.Phase == "reading" && row.ReadingMS == nil && row.FirstTokenMS == nil {
-			row.ReadingMS = &offset
-		}
-		if e.Phase == "first_token" && row.FirstTokenMS == nil {
-			if row.ReadingMS != nil && offset < *row.ReadingMS {
+		if e.Phase == "reading" {
+			if (phases[1] != 0 && phases[1] != e.At) || phases[2] != 0 {
 				t.invalid = true
 				return false
 			}
-			row.FirstTokenMS = &offset
+			phases[1], row.ReadingMS = e.At, &offset
+		} else {
+			if (phases[2] != 0 && phases[2] != e.At) || e.At < phases[1] {
+				t.invalid = true
+				return false
+			}
+			phases[2], row.FirstTokenMS = e.At, &offset
 		}
 	}
 	if t.seq != *s.Activity.LastSeq {
@@ -108,7 +136,11 @@ func (t *strataBatchTiming) observe(s strataTimingSnapshot, now time.Time) bool 
 	for _, request := range s.Work.Requests {
 		if index := t.index(request.ID); index >= 0 && request.Slot != nil && *request.Slot >= 0 && *request.Slot < 4 {
 			row := &t.rows[index]
-			if row.Slot == nil {
+			if row.Slot != nil && *row.Slot != *request.Slot {
+				t.slotConflict[index] = true
+				row.Slot = nil
+			}
+			if !t.slotConflict[index] {
 				row.Slot = request.Slot
 			}
 		}
@@ -125,45 +157,64 @@ func (t *strataBatchTiming) index(id string) int {
 	return -1
 }
 
+type completedStrataTiming struct {
+	id     string
+	ctx    context.Context
+	until  time.Time
+	rows   []strataTimingRow
+}
+
+func (b *proxyBatch) timingRows(now time.Time) ([]strataTimingRow, bool) {
+	if b.timing == nil || !b.started || b.ctx.Err() != nil {
+		return nil, false
+	}
+	if sample := freshBatchSample(b.target, now); sample != nil {
+		b.timing.observe(sample.snapshot, sample.at)
+	}
+	if b.timing.invalid {
+		return nil, true
+	}
+	return append([]strataTimingRow(nil), b.timing.rows...), false
+}
+
+// Called under the generation lock while the lease is still exclusive. Keep
+// one sanitized result, not a reservation or a handle to native telemetry.
+func (g *activeRequestGeneration) retainBatchTiming(b *proxyBatch, now time.Time) {
+	rows, _ := b.timingRows(now)
+	if !g.retired && len(rows) != 0 {
+		g.completedTiming = completedStrataTiming{id: b.id, ctx: b.target.Context, until: now.Add(strataTimingRetention), rows: rows}
+	}
+}
+
 func serveProxyBatchTiming(w http.ResponseWriter, r *http.Request, g *activeRequestGeneration, id string) {
-	g.mu.Lock()
-	b := g.batch
-	if b == nil || b.id != id || !b.ready || !b.started || g.retired || b.ctx.Err() != nil {
-		g.mu.Unlock()
-		w.WriteHeader(http.StatusNotFound)
-		return
-	}
-	if b.timing == nil {
-		g.mu.Unlock()
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	g.mu.Unlock()
-
-	ctx, cancel := context.WithTimeout(b.ctx, proxyBatchProbeTimeout)
-	defer cancel()
-	stopOnDisconnect := context.AfterFunc(r.Context(), cancel)
-	defer stopOnDisconnect()
-	snapshot, ok := b.target.Timing(ctx)
-
+	release := r.Method == http.MethodDelete
 	g.mu.Lock()
 	var rows []strataTimingRow
-	current := g.batch == b && !g.retired && b.ctx.Err() == nil
-	if ok && current && b.timing.observe(snapshot, time.Now()) {
-		rows = append(rows, b.timing.rows...)
+	status := http.StatusNoContent
+	now := time.Now()
+	if b := g.batch; b != nil && b.id == id && !g.retired {
+		if b.ready && r.Header.Get(proxyBatchTimingHeader) == "1" {
+			var invalid bool
+			rows, invalid = b.timingRows(now)
+			if invalid && !release {
+				status = http.StatusConflict
+			}
+		}
+		if release {
+			b.remaining = 0
+			g.pruneBatchLocked(now)
+		}
+	} else if c := g.completedTiming; !g.retired && c.id == id && now.Before(c.until) && c.ctx.Err() == nil && r.Header.Get(proxyBatchTimingHeader) == "1" {
+		rows = c.rows
+		if release {
+			g.completedTiming = completedStrataTiming{}
+		}
+	} else if !release {
+		status = http.StatusNotFound
 	}
-	invalid := b.timing.invalid
 	g.mu.Unlock()
-	if !current {
-		w.WriteHeader(http.StatusNotFound)
-		return
-	}
-	if !ok || invalid {
-		w.WriteHeader(http.StatusConflict)
-		return
-	}
 	if len(rows) == 0 {
-		w.WriteHeader(http.StatusNoContent)
+		w.WriteHeader(status)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

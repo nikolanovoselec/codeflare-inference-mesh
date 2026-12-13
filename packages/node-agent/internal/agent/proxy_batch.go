@@ -24,7 +24,7 @@ type LongContextTarget struct {
 	URL     string
 	Context context.Context
 	Idle    func(context.Context) (bool, error)
-	Timing  func(context.Context) (strataTimingSnapshot, bool)
+	Timing  func() *strataTimingSample
 }
 
 type longContextProvider interface {
@@ -89,6 +89,7 @@ func (g *activeRequestGeneration) drainBatch(b *proxyBatch) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.batch == b {
+		g.retainBatchTiming(b, time.Now())
 		g.batch = nil
 	}
 	b.cancel()
@@ -146,18 +147,8 @@ func serveProxyBatch(w http.ResponseWriter, r *http.Request, g *activeRequestGen
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	if r.Method == http.MethodGet {
+	if r.Method == http.MethodGet || r.Method == http.MethodDelete {
 		serveProxyBatchTiming(w, r, g, id)
-		return
-	}
-	if r.Method == http.MethodDelete {
-		g.mu.Lock()
-		if g.batch != nil && g.batch.id == id {
-			g.batch.remaining = 0
-			g.pruneBatchLocked(time.Now())
-		}
-		g.mu.Unlock()
-		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	version, err := strconv.Atoi(r.Header.Get(proxyBatchHeader + "-version"))
@@ -194,12 +185,6 @@ func serveProxyBatch(w http.ResponseWriter, r *http.Request, g *activeRequestGen
 	probeCtx, stopProbe := context.WithCancel(ctx)
 	stopOnDisconnect := context.AfterFunc(r.Context(), stopProbe)
 	idle, probeErr := probeBatchIdle(probeCtx, target)
-	var timing *strataBatchTiming
-	if idle && probeErr == nil && target.Timing != nil && r.Header.Get(proxyBatchTimingHeader) == "1" {
-		if snap, ok := target.Timing(probeCtx); ok {
-			timing = &strataBatchTiming{since: time.Now(), seq: *snap.Activity.LastSeq, capacity: streams}
-		}
-	}
 	stopOnDisconnect()
 	stopProbe()
 
@@ -218,8 +203,8 @@ func serveProxyBatch(w http.ResponseWriter, r *http.Request, g *activeRequestGen
 		return
 	}
 	b.ready = true
-	b.timing = timing
-	if timing != nil {
+	if sample := freshBatchSample(target, time.Now()); r.Header.Get(proxyBatchTimingHeader) == "1" && sample != nil {
+		b.timing = &strataBatchTiming{since: time.Now(), seq: *sample.snapshot.Activity.LastSeq, capacity: streams}
 		w.Header().Set(proxyBatchTimingHeader, "1")
 	}
 	w.Header().Set(proxyBatchHeader+"-verified", id)

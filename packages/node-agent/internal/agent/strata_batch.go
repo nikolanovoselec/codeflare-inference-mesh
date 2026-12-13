@@ -17,12 +17,9 @@ func (m *StrataManager) LongContextTarget(profileID string, version int) (LongCo
 	if m.batchContext == nil {
 		m.batchContext, m.cancelBatchContext = context.WithCancel(context.Background())
 	}
-	url, model, instance := m.lifetime.target, m.profile.UpstreamModel, m.lifetime.instance
-	return LongContextTarget{URL: url, Context: m.batchContext, Timing: func(ctx context.Context) (strataTimingSnapshot, bool) {
-		var snap strataTimingSnapshot
-		err := m.strataProbe(ctx, url, "/v1/telemetry", &snap)
-		return snap, err == nil && instance != "" && snap.Instance.ID == instance && snap.Instance.State == "ready" && snap.Activity.LastSeq != nil
-	}, Idle: func(ctx context.Context) (bool, error) {
+	lifetime := m.lifetime
+	url, model := lifetime.target, m.profile.UpstreamModel
+	return LongContextTarget{URL: url, Context: m.batchContext, Timing: lifetime.timing.Load, Idle: func(ctx context.Context) (bool, error) {
 		var status struct {
 			Service  string `json:"service"`
 			Model    string `json:"model"`

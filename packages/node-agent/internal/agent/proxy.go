@@ -13,10 +13,11 @@ import (
 )
 
 type activeRequestGeneration struct {
-	mu      sync.Mutex
-	value   int
-	batch   *proxyBatch
-	retired bool
+	mu              sync.Mutex
+	value           int
+	batch           *proxyBatch
+	retired         bool
+	completedTiming completedStrataTiming
 }
 
 type ActiveCounter struct {

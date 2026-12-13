@@ -15,6 +15,7 @@ import (
  "strconv"
  "strings"
  "sync"
+ "sync/atomic"
  "syscall"
  "time"
 )
@@ -47,7 +48,7 @@ type strataLifetime struct {
 	done             chan struct{}
 	proc             meshProcess
 	target           string
-	instance         string
+	timing           atomic.Pointer[strataTimingSample]
 	blocked          bool
 	stopping         bool
 	assignmentPaused bool
@@ -194,6 +195,7 @@ func (m *StrataManager) Metrics()NodeMetrics{
 }
 
 func (m *StrataManager) clearReady(){
+ if m.lifetime != nil {m.lifetime.timing.Store(nil)}
  if m.cancelBatchContext != nil {
   m.cancelBatchContext()
   m.batchContext, m.cancelBatchContext = nil, nil
@@ -382,7 +384,7 @@ func (m *StrataManager) serveStrata(ctx context.Context,run *strataLifetime,p Mo
     }else{
      if !hasReady{check.Stop();hasReady=true}
      run.served = true
-     run.instance = instance
+     run.timing.Store(observations.timing)
      unloadSamples=0
      if readySince.IsZero() {readySince=time.Now()}
      if *retried && time.Since(readySince)>=strataStableServing {*retried=false}
@@ -468,6 +470,7 @@ type strataStatus struct {
 type strataLiveObservations struct {
  placement strataPlacementObservation
  decode strataDecodeObservations
+ timing *strataTimingSample
 }
 
 func (m *StrataManager) pollStrataLive(ctx context.Context,target,instance string,p ModelProfile,visionHint,nativePackName string,observations *strataLiveObservations)(NodeMetrics,error){
@@ -506,10 +509,20 @@ func (m *StrataManager) pollStrataLive(ctx context.Context,target,instance strin
  }
  if err:=m.strataProbe(ctx,target,"/metrics",&metrics);err!=nil{return fail(err.Error())}
  sampledAt:=time.Now()
- var telemetry struct{ Instance struct{ID string `json:"id"`; State string `json:"state"`} `json:"instance"` }
+ observations.timing=nil
+ var telemetry struct{
+  Instance struct{ID string `json:"id"`; State string `json:"state"`} `json:"instance"`
+  Activity json.RawMessage `json:"activity"`
+  Work json.RawMessage `json:"work"`
+ }
  if err:=m.strataProbe(ctx,target,"/v1/telemetry",&telemetry);err!=nil{return fail(err.Error())}
  if telemetry.Instance.ID!=instance{return fail("telemetry instance ID does not match the supervised launch")}
  if telemetry.Instance.State!="ready"{return fail("telemetry instance state is not ready")}
+ if nativePackName!="" && p.Strata.Parallel==4 {
+  sample:=&strataTimingSample{at:time.Now()}
+  if json.Unmarshal(telemetry.Activity,&sample.snapshot.Activity)==nil && sample.snapshot.Activity.LastSeq!=nil &&
+   (len(telemetry.Work)==0 || json.Unmarshal(telemetry.Work,&sample.snapshot.Work)==nil){observations.timing=sample}
+ }
  if metrics.Engine.Model!=p.UpstreamModel && (nativePackName=="" || metrics.Engine.Model!=nativePackName){return fail("engine model name does not match the profile or its launched native pack")}
  draft:=metrics.Engine.Drafting
  // An explicit choice must match the engine, which may fall back.

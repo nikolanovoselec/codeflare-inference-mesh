@@ -44,7 +44,10 @@ async function readStrataTiming(response: Response, streams: number): Promise<{ 
         (slot !== undefined && !uint(slot, 0, 3)) ||
         (readingMs !== undefined && !uint(readingMs, queuedMs, DEADLINE_MS)) ||
         (firstTokenMs !== undefined && !uint(firstTokenMs, readingMs ?? queuedMs, DEADLINE_MS))) return
-      requests.push({ order, slot, queuedMs, readingMs, firstTokenMs })
+      requests.push({ order, queuedMs,
+        ...(slot === undefined ? {} : { slot }),
+        ...(readingMs === undefined ? {} : { readingMs }),
+        ...(firstTokenMs === undefined ? {} : { firstTokenMs }) })
     }
     return { requests }
   } finally {
@@ -130,18 +133,22 @@ export async function runLongContextTest(deps: InferenceDeps, request: Request, 
   admissionHeaders.set('x-inference-mesh-batch-version', String(profile.version))
   admissionHeaders.set('x-inference-mesh-batch-timing', '1')
   const admissionUrl = meshUrl(node, '/internal/long-context', deps.env)
-  const reserve = async (method: 'PUT' | 'DELETE') => {
-    const response = await deps.mesh.fetch(admissionUrl, { method, headers: admissionHeaders, redirect: 'manual', signal: AbortSignal.timeout(10_000) })
-    void response.body?.cancel().catch(() => undefined)
-    return { status: response.status, verified: response.headers.get('x-inference-mesh-batch-verified') === batchId,
-      timing: response.headers.get('x-inference-mesh-batch-timing') === '1' }
-  }
-  const release = () => reserve('DELETE').catch(() => undefined)
-  const admission = await reserve('PUT').catch(() => undefined)
-  if (admission?.status !== 204 || !admission.verified) {
-    if (!admission || admission.status === 204) await release() // the reservation may exist on the node
+  const control = (method: 'PUT' | 'DELETE') => deps.mesh.fetch(admissionUrl, { method, headers: admissionHeaders, redirect: 'manual', signal: AbortSignal.timeout(10_000) })
+  const admission = await control('PUT').catch(() => undefined)
+  void admission?.body?.cancel().catch(() => undefined)
+  if (admission?.status !== 204 || admission.headers.get('x-inference-mesh-batch-verified') !== batchId) {
+    if (!admission || admission.status === 204) {
+      const response = await control('DELETE').catch(() => undefined) // the reservation may exist on the node
+      void response?.body?.cancel().catch(() => undefined)
+    }
     if (admission?.status === 409) return json({ error: 'long_context_requires_one_idle_node', requestId }, 409, requestId)
     return json({ error: 'long_context_admission_unavailable', requestId }, 503, requestId)
+  }
+  const timingEnabled = admission.headers.get('x-inference-mesh-batch-timing') === '1'
+  const release = async () => {
+    const response = await control('DELETE')
+    if (timingEnabled && response.status === 200) return readStrataTiming(response, streams)
+    void response.body?.cancel().catch(() => undefined)
   }
   const batch = new AbortController()
   const startedAt = Date.now()
@@ -150,20 +157,11 @@ export async function runLongContextTest(deps: InferenceDeps, request: Request, 
   let deadline: ReturnType<typeof setTimeout>
   let sampling: ReturnType<typeof setInterval> | undefined
   let timingPending: Promise<void> | undefined
-  let strataTiming: { requests: StrataTimingRow[] } | undefined
-  let timingInvalid = false
   const sampleTiming = () => {
-    if (!admission.timing || timingInvalid || batch.signal.aborted) return
+    if (batch.signal.aborted) return
     return timingPending ??= (async () => {
       const response = await deps.mesh.fetch(admissionUrl, { method: 'GET', headers: admissionHeaders, redirect: 'manual', signal: AbortSignal.any([batch.signal, AbortSignal.timeout(2500)]) })
-      if (response.status === 200) {
-        const timing = await readStrataTiming(response, streams)
-        if (timing) strataTiming = timing
-        else { strataTiming = undefined; timingInvalid = true }
-      } else {
-        void response.body?.cancel().catch(() => undefined)
-        if (response.status === 409) { strataTiming = undefined; timingInvalid = true }
-      }
+      void response.body?.cancel().catch(() => undefined)
     })().catch(() => undefined).finally(() => { timingPending = undefined })
   }
   const stop = () => {
@@ -216,7 +214,7 @@ export async function runLongContextTest(deps: InferenceDeps, request: Request, 
   // document for existing console and automation clients; a disconnected reader cancels the batch.
   let cancelled = false
   let releasing: ReturnType<typeof release> | undefined
-  const releaseOnce = () => releasing ??= release()
+  const releaseOnce = () => releasing ??= release().catch(() => undefined)
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
       controller.enqueue(encoder.encode('\n'))
@@ -226,12 +224,10 @@ export async function runLongContextTest(deps: InferenceDeps, request: Request, 
       deadline = setTimeout(() => batch.abort(), DEADLINE_MS)
       request.signal.addEventListener('abort', stop, { once: true })
       if (request.signal.aborted) stop()
-      if (admission.timing) sampling = setInterval(() => { void sampleTiming() }, 1000)
+      if (timingEnabled) sampling = setInterval(() => { void sampleTiming() }, 1000)
       void Promise.all(Array.from({ length: streams }, (_, slot) => run(slot))).then(async results => {
-        clearInterval(sampling)
-        await sampleTiming()
         stop()
-        await releaseOnce()
+        const strataTiming = await releaseOnce()
         if (cancelled) return
         const first = results.flatMap(row => row.firstContentMs === undefined ? [] : [row.firstContentMs])
         const last = results.flatMap(row => row.lastContentMs === undefined ? [] : [row.lastContentMs])

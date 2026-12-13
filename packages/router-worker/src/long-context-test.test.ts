@@ -11,6 +11,9 @@ async function fixture(promptTokens = 262144, complete = true, busy = false, ove
   const forwarded: { prompt: string; maxTokens: number }[] = []
   const encoder = new TextEncoder()
   const sse = (v: unknown) => encoder.encode(`data: ${JSON.stringify(v)}\n\n`)
+  let expectedDispatches = 0
+  let allDispatched = Promise.resolve()
+  let dispatchReady: (() => void) | undefined
   const text = sse({ choices: [{ delta: evidence.reasoningOnly ? { reasoning_content: 'abc' } : { content: 'abc' } }] })
   const mesh = {
     fetch: async (_url: string, init: RequestInit) => {
@@ -19,19 +22,26 @@ async function fixture(promptTokens = 262144, complete = true, busy = false, ove
         const headers = new Headers(init.headers)
         const id = headers.get('x-inference-mesh-batch')
         admissions.push({ method: init.method, id })
-        if (init.method === 'GET') return Response.json(evidence.strataTiming)
+        if (init.method === 'GET') return new Response(null, { status: 204 })
+        if (init.method === 'DELETE' && evidence.strataTiming !== undefined) return Response.json(evidence.strataTiming)
         if (init.method === 'PUT' && (headers.get('x-inference-mesh-batch-profile') !== profile.id || headers.get('x-inference-mesh-batch-version') !== String(profile.version))) {
           return new Response(null, { status: 409 })
+        }
+        if (init.method === 'PUT') {
+          expectedDispatches = forwarded.length + Number(headers.get('x-inference-mesh-batch-streams'))
+          allDispatched = new Promise<void>(resolve => { dispatchReady = resolve })
         }
         return new Response(null, { status: 204, ...(!evidence.legacyAdmission && id ? { headers: { 'x-inference-mesh-batch-verified': id, ...(evidence.strataTiming === undefined ? {} : { 'x-inference-mesh-batch-timing': '1' }) } } : {}) })
       }
       const body = JSON.parse(String(init.body))
       forwarded.push({ prompt: body.messages[0].content, maxTokens: body.max_tokens })
+      if (forwarded.length === expectedDispatches) dispatchReady?.()
       const firstStream = forwarded.length === 1
       const offset = overlap ? 0 : (forwarded.length - 1) * 40
       const timers: ReturnType<typeof setTimeout>[] = []
+      let cancelled = false
       return new Response(new ReadableStream<Uint8Array>({
-        cancel() { timers.forEach(clearTimeout) },
+        cancel() { cancelled = true; timers.forEach(clearTimeout) },
         start(controller) {
           if (evidence.contentOverflow) {
             const carriedReasoning = evidence.contentOverflow === 'carried-reasoning'
@@ -49,24 +59,29 @@ async function fixture(promptTokens = 262144, complete = true, busy = false, ove
           if (evidence.earlierCache !== undefined) controller.enqueue(sse({ timings: { cache_n: evidence.earlierCache } }))
           if (offset === 0 && !evidence.quiet && !(firstStream && evidence.crossing)) controller.enqueue(text)
           else if (offset > 0) timers.push(setTimeout(() => controller.enqueue(text), offset))
-          timers.push(setTimeout(() => {
-            if (firstStream && evidence.disconnect) { controller.error(new Error('upstream disconnected')); return }
-            if (firstStream && evidence.oversized) { controller.enqueue(encoder.encode('x'.repeat(1_100_000))); controller.close(); return }
-            if (firstStream && evidence.crossing) { controller.enqueue(encoder.encode(new TextDecoder().decode(text) + 'x'.repeat(1_100_000))); controller.close(); return }
-            if (!evidence.quiet && !evidence.singleContent) controller.enqueue(text)
-            const finalize = () => {
-              if (complete) {
-                for (const timings of evidence.timingFrames ?? []) controller.enqueue(sse({ timings }))
-                controller.enqueue(sse({ choices: [{ finish_reason: 'length' }],
-                  ...(!evidence.noUsage ? { usage: { prompt_tokens: promptTokens, completion_tokens: evidence.completion ?? 512, prompt_tokens_details: evidence.cache === 'missing' ? {} : { cached_tokens: evidence.cache === undefined ? 0 : evidence.cache } } } : {}),
-                  ...((evidence.timingCache !== undefined || evidence.generationRate !== undefined || evidence.promptRate !== undefined) ? { timings: { cache_n: evidence.timingCache, predicted_per_second: evidence.generationRate, prompt_per_second: evidence.promptRate } } : {}) }))
-                if (!evidence.noDone) controller.enqueue(encoder.encode('data: [DONE]\n\n'))
+          // Delay synthetic completion until all requests have reached the fixture;
+          // prompt construction time must not decide the overlap assertion.
+          void allDispatched.then(() => {
+            if (cancelled) return
+            timers.push(setTimeout(() => {
+              if (firstStream && evidence.disconnect) { controller.error(new Error('upstream disconnected')); return }
+              if (firstStream && evidence.oversized) { controller.enqueue(encoder.encode('x'.repeat(1_100_000))); controller.close(); return }
+              if (firstStream && evidence.crossing) { controller.enqueue(encoder.encode(new TextDecoder().decode(text) + 'x'.repeat(1_100_000))); controller.close(); return }
+              if (!evidence.quiet && !evidence.singleContent) controller.enqueue(text)
+              const finalize = () => {
+                if (complete) {
+                  for (const timings of evidence.timingFrames ?? []) controller.enqueue(sse({ timings }))
+                  controller.enqueue(sse({ choices: [{ finish_reason: 'length' }],
+                    ...(!evidence.noUsage ? { usage: { prompt_tokens: promptTokens, completion_tokens: evidence.completion ?? 512, prompt_tokens_details: evidence.cache === 'missing' ? {} : { cached_tokens: evidence.cache === undefined ? 0 : evidence.cache } } } : {}),
+                    ...((evidence.timingCache !== undefined || evidence.generationRate !== undefined || evidence.promptRate !== undefined) ? { timings: { cache_n: evidence.timingCache, predicted_per_second: evidence.generationRate, prompt_per_second: evidence.promptRate } } : {}) }))
+                  if (!evidence.noDone) controller.enqueue(encoder.encode('data: [DONE]\n\n'))
+                }
+                controller.close()
               }
-              controller.close()
-            }
-            if (evidence.finalizationDelayMs) timers.push(setTimeout(finalize, evidence.finalizationDelayMs))
-            else finalize()
-          }, offset + (overlap ? 45 : 10)))
+              if (evidence.finalizationDelayMs) timers.push(setTimeout(finalize, evidence.finalizationDelayMs))
+              else finalize()
+            }, offset + (overlap ? 45 : 10)))
+          })
         }
       }))
     }
@@ -94,16 +109,27 @@ describe('long-context speed test', () => {
   })
 
   it('REQ-API-009 reports optional Strata phases without attributing them to Mesh streams', async () => {
-    const observation = { requests: [{ order: 1, slot: 0, queuedMs: 12, readingMs: 24, firstTokenMs: 90 }] }
-    const { test } = await fixture(262144, true, false, true, { strataTiming: observation })
-    const calibration = { promptChars: 8192, streams: 1 }
-    const result = await (await test(calibration)).json()
-    expect(result).toMatchObject({ qualified: false, results: [{ complete: true }], strataTiming: observation })
+    const requests = [{ order: 1, slot: 0, queuedMs: 12, readingMs: 24, firstTokenMs: 90 }, { order: 2, queuedMs: 13 }]
+    const { test } = await fixture(262144, true, false, true, { strataTiming: {
+      requests: [{ ...requests[0], nativeId: 'private' }, { ...requests[1], requestId: 'not-a-mesh-stream' }]
+    } })
+    const result = await (await test(options)).json() as { results: unknown[]; strataTiming?: unknown }
+    expect(result.strataTiming).toEqual({ requests })
+    expect(result.results).toHaveLength(4)
+    for (const row of result.results) {
+      expect(row).toMatchObject({ complete: true, requestId: expect.any(String) })
+      for (const field of ['strataTiming', 'slot', 'order', 'queuedMs', 'readingMs', 'firstTokenMs', 'nativeId']) {
+        expect(row).not.toHaveProperty(field)
+      }
+    }
 
-    const bad = await fixture(262144, true, false, true, { strataTiming: { requests: [{ order: 1, slot: 8, queuedMs: -1 }] } })
-    const rejected = await (await bad.test(calibration)).json()
-    expect(rejected).toMatchObject({ qualified: false, results: [{ complete: true }] })
-    expect(rejected).not.toHaveProperty('strataTiming')
+    const calibration = { promptChars: 8192, streams: 1 }
+    for (const strataTiming of [undefined, { requests: [{ order: 1, slot: 8, queuedMs: -1 }] }]) {
+      const testCase = await fixture(262144, true, false, true, { strataTiming })
+      const rejected = await (await testCase.test(calibration)).json()
+      expect(rejected).toMatchObject({ qualified: false, results: [{ complete: true }] })
+      expect(rejected).not.toHaveProperty('strataTiming')
+    }
   })
 
   it('REQ-API-009 qualifies only observed four-stream long-context overlap', async () => {

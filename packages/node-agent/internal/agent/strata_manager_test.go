@@ -347,6 +347,8 @@ type strataLiveFixture struct {
 	inference                   *atomic.Int32
 	batchStatus                 string
 	batchTelemetry              string
+	timingGate                   <-chan struct{}
+	timingEntered                chan<- struct{}
 }
 
 func (f strataLiveFixture) serve(w http.ResponseWriter, r *http.Request) {
@@ -378,6 +380,17 @@ func (f strataLiveFixture) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		fmt.Fprintf(w, `{"service":"strata","model":%q,"loaded":%t,"context":{"max_positions":%d},"activity":{"in_flight":%d},"vision":{"enabled":%t,"available":%t,"error":null}}`, f.model, f.loaded, f.statusContext, inFlight, f.vision, f.vision)
 	case "/v1/telemetry":
+		if f.timingGate != nil {
+			select {
+			case f.timingEntered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-f.timingGate:
+			case <-r.Context().Done():
+				return
+			}
+		}
 		if f.batchTelemetry != "" {
 			fmt.Fprint(w, f.batchTelemetry)
 			return
@@ -1365,7 +1378,7 @@ func TestREQAPI009StrataProxyVerifiesLiveAssignmentAndIdle(t *testing.T) {
 	const model = "qwen4-35b-a3b:Compact"
 	const status = `{"service":"strata","model":"qwen4-35b-a3b:Compact","loaded":true,"context":{"max_positions":280576},"concurrency":{"serving":4},"activity":%s}`
 	var live atomic.Pointer[strataLiveFixture]
-	initial := strataLiveFixture{model: model, modelState: "loaded", drafting: "off", instanceID: "10bf71f2392a46cc95e5f87d068a0a2e", modelContext: 280576, statusContext: 280576, loaded: true}
+	initial := strataLiveFixture{model: model, modelState: "loaded", drafting: "off", instanceID: "10bf71f2392a46cc95e5f87d068a0a2e", modelContext: 280576, statusContext: 280576, loaded: true, batchTelemetry: `{"instance":{"id":"10bf71f2392a46cc95e5f87d068a0a2e","state":"ready"},"activity":{"last_seq":10}}`}
 	live.Store(&initial)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { live.Load().serve(w, r) }))
 	defer server.Close()
@@ -1374,7 +1387,7 @@ func TestREQAPI009StrataProxyVerifiesLiveAssignmentAndIdle(t *testing.T) {
 	profile.ContextWindow = 280576
 	launches := make(chan strataLaunch, 1)
 	manager := managerWithStrataFixture(t, profile, "component:strata-q4-lite/strata-q4-lite", []string{"--model", "Compact.strata", "--max-ctx", "280576"}, false, launches)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	if err := manager.Start(ctx); err != nil {
 		t.Fatal(err)
@@ -1413,6 +1426,50 @@ func TestREQAPI009StrataProxyVerifiesLiveAssignmentAndIdle(t *testing.T) {
 	}
 	proxy.ServeHTTP(httptest.NewRecorder(), makeBatchRequest(ctx, http.MethodDelete, "/internal/long-context", id))
 
+	t.Run("a stalled telemetry response does not block a short batch", func(t *testing.T) {
+		gate, entered := make(chan struct{}), make(chan struct{}, 1)
+		defer close(gate)
+		snapshot := initial
+		snapshot.batchStatus = fmt.Sprintf(status, `{"in_flight":0}`)
+		snapshot.timingGate, snapshot.timingEntered = gate, entered
+		live.Store(&snapshot)
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal("readiness telemetry did not reach the gate")
+		}
+		const path = "/internal/long-context"
+		const batch = "cccccccccccccccccccccccccccccccc"
+		shortCtx, stop := context.WithTimeout(ctx, time.Second)
+		defer stop()
+		r := makeBatchRequest(shortCtx, http.MethodPut, path, batch)
+		r.Header.Set("x-inference-mesh-batch-profile", profile.ID)
+		r.Header.Set("x-inference-mesh-batch-version", fmt.Sprint(profile.Version))
+		r.Header.Set("x-inference-mesh-batch-timing", "1")
+		w := httptest.NewRecorder()
+		proxy.ServeHTTP(w, r)
+		if w.Code != http.StatusNoContent || w.Header().Get("x-inference-mesh-batch-verified") != batch {
+			t.Fatalf("optional timing interfered with admission: %d", w.Code)
+		}
+		w = httptest.NewRecorder()
+		proxy.ServeHTTP(deadlineRecorder{w}, makeBatchRequest(shortCtx, http.MethodPost, "/v1/chat/completions", batch))
+		if w.Code != http.StatusNotFound { // fixture's native inference response
+			t.Fatalf("short batch did not reach inference: %d", w.Code)
+		}
+		release := makeBatchRequest(shortCtx, http.MethodDelete, path, batch)
+		release.Header.Set("x-inference-mesh-batch-timing", "1")
+		w = httptest.NewRecorder()
+		proxy.ServeHTTP(w, release)
+		if w.Code != http.StatusNoContent || w.Body.Len() != 0 {
+			t.Fatalf("unexpected result without captured timing: %d %s", w.Code, w.Body.String())
+		}
+		awaitStrata(t, ctx, "short batch should drain", func() bool {
+			w := httptest.NewRecorder()
+			proxy.ServeHTTP(w, makeBatchRequest(ctx, http.MethodPost, "/v1/chat/completions", ""))
+			return w.Code == http.StatusNotFound
+		})
+	})
+
 	t.Run("reports only observed Strata phases for the matching live lease", func(t *testing.T) {
 		const path = "/internal/long-context"
 		const batch = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -1449,7 +1506,11 @@ func TestREQAPI009StrataProxyVerifiesLiveAssignmentAndIdle(t *testing.T) {
 		sample := snapshot
 		sample.batchTelemetry = fmt.Sprintf(`{"instance":{"id":%q,"state":"ready"},"activity":{"last_seq":13,"events":[{"seq":10,"request_id":"older","event":"queued","at":%.6f},{"seq":11,"request_id":"1234abcd5678","event":"queued","at":%.6f},{"seq":12,"request_id":"1234abcd5678","event":"reading","at":%.6f},{"seq":13,"request_id":"1234abcd5678","event":"first_token","at":%.6f}]},"work":{"requests":[{"id":"1234abcd5678","slot":0,"prompt":"not exposed"}]}}`, initial.instanceID, at, at, at, at)
 		live.Store(&sample)
-		response := request(http.MethodGet, batch, true)
+		var response *httptest.ResponseRecorder
+		awaitStrata(t, ctx, "native phases not captured", func() bool {
+			response = request(http.MethodGet, batch, true)
+			return response.Code == http.StatusOK
+		})
 		var payload map[string][]map[string]int
 		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &payload) != nil || len(payload["requests"]) != 1 {
 			t.Fatalf("unexpected timing result: %d %s", response.Code, response.Body.String())
@@ -1458,12 +1519,33 @@ func TestREQAPI009StrataProxyVerifiesLiveAssignmentAndIdle(t *testing.T) {
 		if slot, ok := row["slot"]; !ok || slot != 0 || row["order"] != 1 || len(row) != 5 || strings.Contains(response.Body.String(), "1234abcd5678") || strings.Contains(response.Body.String(), "not exposed") {
 			t.Fatalf("expected only projected phases and observed slot: %s", response.Body.String())
 		}
-		wrong := sample
-		wrong.batchTelemetry = strings.Replace(wrong.batchTelemetry, initial.instanceID, "different-instance", 1)
-		live.Store(&wrong)
-		if got := request(http.MethodGet, batch, true); got.Code != http.StatusConflict {
-			t.Fatalf("replacement instance timing lookup: %d", got.Code)
+		conflict := sample
+		conflict.batchTelemetry = strings.Replace(conflict.batchTelemetry, `"slot":0,"prompt":"not exposed"}`, `"slot":0},{"id":"1234abcd5678","slot":1}`, 1)
+		live.Store(&conflict)
+		awaitStrata(t, ctx, "conflicting slot should be omitted", func() bool {
+			response = request(http.MethodGet, batch, true)
+			var data map[string][]map[string]int
+			if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &data) != nil || len(data["requests"]) != 1 {
+				return false
+			}
+			row := data["requests"][0]
+			_, hasSlot := row["slot"]
+			_, hasFirstToken := row["firstTokenMs"]
+			return !hasSlot && hasFirstToken && row["order"] == 1
+		})
+
+		// Finish the remaining handlers, then prove ordinary traffic is admitted
+		// before taking the completed projection through release.
+		for range 3 {
+			proxy.ServeHTTP(deadlineRecorder{httptest.NewRecorder()}, makeBatchRequest(ctx, http.MethodPost, "/v1/chat/completions", batch))
 		}
-		request(http.MethodDelete, batch, true)
+		awaitStrata(t, ctx, "lease should drain normally", func() bool {
+			w := httptest.NewRecorder()
+			proxy.ServeHTTP(w, makeBatchRequest(ctx, http.MethodPost, "/v1/chat/completions", ""))
+			return w.Code == http.StatusNotFound // fixture's native inference response
+		})
+		if got := request(http.MethodDelete, batch, true); got.Code != http.StatusOK || got.Body.String() != response.Body.String() {
+			t.Fatalf("release after ordinary drain lost timing: %d %s", got.Code, got.Body.String())
+		}
 	})
 }
