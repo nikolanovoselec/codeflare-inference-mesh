@@ -240,8 +240,10 @@ export async function measureSpeedStream(
       try {
         const parsed = JSON.parse(data) as { choices?: Array<{ delta?: { content?: string; reasoning_content?: string }; finish_reason?: unknown }>; usage?: Record<string, unknown>; timings?: Record<string, unknown> }
         const readContent = () => parsed.choices?.map(choice => choice.delta?.content ?? choice.delta?.reasoning_content ?? '').join('') ?? ''
-        const observedContent = observation ? readContent() : undefined
-        if (observation && observedContent !== undefined && outputChars + observedContent.length > maxOutputChars) {
+        const observedChars = observation ? parsed.choices?.reduce((chars, { delta }) => chars
+          + (typeof delta?.content === 'string' ? delta.content.length : 0)
+          + (typeof delta?.reasoning_content === 'string' ? delta.reasoning_content.length : 0), 0) ?? 0 : undefined
+        if (observation && observedChars !== undefined && outputChars + observedChars > maxOutputChars) {
           observation.capped = true
           break
         }
@@ -256,15 +258,15 @@ export async function measureSpeedStream(
         if (parsed.timings) upstreamTimings = parsed.timings
         const reason = parsed.choices?.[0]?.finish_reason
         if (observation && typeof reason === 'string') observation.finishReason = reason
-        const content = observedContent ?? readContent()
-        if (content) {
+        const frameChars = observedChars ?? readContent().length
+        if (frameChars > 0) {
           if (firstTokenAt === 0) firstTokenAt = Date.now()
           if (observation) {
             observation.firstContentAt ??= completedAt
             observation.lastContentAt = completedAt
           }
           chunks += 1
-          outputChars += content.length
+          outputChars += frameChars
         }
       } catch {
         // Ignore keep-alives and non-OpenAI SSE lines.
