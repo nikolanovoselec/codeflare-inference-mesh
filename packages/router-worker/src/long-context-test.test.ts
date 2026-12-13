@@ -3,7 +3,7 @@ import { buildCustomProfile } from './profiles'
 import { bearer, mintKey, routerFixture } from './router-test-support'
 import { nodeFixture } from './test-helpers'
 
-type Evidence = { contentOverflow?: 'content' | 'mixed' | 'empty-content'; finalizationDelayMs?: number; timingFrames?: readonly Record<string, number>[]; singleContent?: boolean; promptRate?: number; legacyAdmission?: boolean; generationRate?: number;  earlyDone?: boolean; earlierCache?: number; quiet?: boolean; crossing?: boolean;  noDone?: boolean; noUsage?: boolean; completion?: number; cache?: unknown; timingCache?: unknown; oversized?: boolean; disconnect?: boolean; denied?: boolean }
+type Evidence = { contentOverflow?: 'content' | 'mixed' | 'empty-content' | 'carried-reasoning'; finalizationDelayMs?: number; timingFrames?: readonly Record<string, number>[]; singleContent?: boolean; promptRate?: number; legacyAdmission?: boolean; generationRate?: number;  earlyDone?: boolean; earlierCache?: number; quiet?: boolean; crossing?: boolean;  noDone?: boolean; noUsage?: boolean; completion?: number; cache?: unknown; timingCache?: unknown; oversized?: boolean; disconnect?: boolean; denied?: boolean }
 
 async function fixture(promptTokens = 262144, complete = true, busy = false, overlap = true, evidence: Evidence = {}) {
   const model = 'qwen4-35b-a3b-compact'
@@ -33,9 +33,11 @@ async function fixture(promptTokens = 262144, complete = true, busy = false, ove
         cancel() { timers.forEach(clearTimeout) },
         start(controller) {
           if (evidence.contentOverflow) {
-            controller.enqueue(sse({ choices: [{ delta: { content: 'x'.repeat(evidence.contentOverflow === 'mixed' ? 32_767 : 32_768) } }], usage: { prompt_tokens: 262144, completion_tokens: 12 }, timings: { cache_n: 0, prompt_per_second: 123, predicted_per_second: 42 } }))
+            const carriedReasoning = evidence.contentOverflow === 'carried-reasoning'
+            const firstDelta = { content: 'x'.repeat(evidence.contentOverflow === 'mixed' || carriedReasoning ? 32_767 : 32_768), ...(carriedReasoning ? { reasoning_content: 'z' } : {}) }
+            controller.enqueue(sse({ choices: [{ delta: firstDelta }], usage: { prompt_tokens: 262144, completion_tokens: 12 }, timings: { cache_n: 0, prompt_per_second: 123, predicted_per_second: 42 } }))
             timers.push(setTimeout(() => {
-              const delta = { content: evidence.contentOverflow === 'empty-content' ? '' : 'y', ...(evidence.contentOverflow !== 'content' ? { reasoning_content: 'z' } : {}) }
+              const delta = { content: evidence.contentOverflow === 'empty-content' ? '' : 'y', ...(!carriedReasoning && evidence.contentOverflow !== 'content' ? { reasoning_content: 'z' } : {}) }
               controller.enqueue(sse({ choices: [{ delta, finish_reason: 'length' }], usage: { prompt_tokens: 100, completion_tokens: 20 }, timings: { cache_n: 9, prompt_per_second: 500, predicted_per_second: 600 } }))
               controller.enqueue(encoder.encode('data: [DONE]\n\n'))
               controller.close()
@@ -164,7 +166,7 @@ describe('long-context speed test', () => {
   })
 
   it('REQ-API-009 preserves accepted measurements when the next frame exceeds the content limit', async () => {
-    for (const contentOverflow of ['content', 'mixed', 'empty-content'] as const) {
+    for (const contentOverflow of ['content', 'mixed', 'empty-content', 'carried-reasoning'] as const) {
       const { test } = await fixture(262144, true, false, true, { contentOverflow })
       const response = await test({ promptChars: 8192, streams: 1 })
       const { results: [row], qualified } = await response.json() as { results: [{ firstContentMs: number }]; qualified: boolean }

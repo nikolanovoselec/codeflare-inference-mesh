@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { DEFAULT_MODEL_PROFILES } from './profiles'
 import { StoreScheduler } from './scheduler'
 import { measureSpeedStream, runSpeedTest } from './speed-test'
@@ -30,6 +30,32 @@ describe('speed test stream measurement', () => {
       expect(result.outputChars).toBe(5)
       expect(evidence.done === true && evidence.capped !== true).toBe(complete)
       if (!complete) expect(evidence.capped).toBe(true)
+    }
+  })
+
+  it('REQ-API-009 separates ordinary wall-clock timings from upstream throughput', async () => {
+    const startedAt = 1_700_000_000_000
+    let now = startedAt
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    try {
+      const encoder = new TextEncoder()
+      const events = [
+        { at: 100, data: sseChunk('hello') },
+        { at: 350, data: encoder.encode('data: {"usage":{"prompt_tokens":200,"completion_tokens":10},"timings":{"prompt_ms":50,"predicted_ms":20}}\n\ndata: [DONE]\n\n') }
+      ]
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          const event = events.shift()
+          if (!event) { controller.close(); return }
+          now = startedAt + event.at
+          controller.enqueue(event.data)
+        }
+      }, { highWaterMark: 0 })
+      const result = await measureSpeedStream(stream, startedAt, 64)
+      expect(result.timingsMs).toEqual({ timeToFirstToken: 100, generation: 250, total: 350 })
+      expect(result.throughput).toEqual({ promptTokensPerSecond: 4000, generationTokensPerSecond: 500 })
+    } finally {
+      clock.mockRestore()
     }
   })
 

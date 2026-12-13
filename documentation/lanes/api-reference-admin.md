@@ -271,7 +271,7 @@ Ordinary Speed Test:
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | Speed test result, partial if the deadline elapsed. | `{ model, nodeId?, cacheTokens?, promptChars, requestedPromptTokens, requestedMaxTokens, timingsMs, tokens, throughput, chunks, outputChars, usage, upstreamTimings, timedOut }`. `timingsMs` is end-to-end wall-clock; `throughput` prefers llama.cpp upstream timing fields when present (`upstreamTimings.prompt_per_second` / `predicted_per_second`) and otherwise falls back to wall-clock estimates. |
+| `200` | Speed test result, partial if the deadline elapsed. | `{ model, nodeId?, cacheTokens?, promptChars, requestedPromptTokens, requestedMaxTokens, timingsMs, tokens, throughput, chunks, outputChars, usage, upstreamTimings, timedOut }`. `timingsMs` is end-to-end wall-clock; Each `throughput` rate uses the reported upstream rate (`prompt_per_second` or `predicted_per_second`), then derives from the corresponding positive upstream duration (`prompt_ms` or `predicted_ms`), then falls back to router wall-clock timing. |
 | `401` | No valid console role resolved for the caller. | Error object. |
 | `404` | No profile matched the model. | `{ "error": "no-profile", "requestId": string }` |
 | `502` | The selected node could not be reached over Mesh transport. | `{ "error": "node_unreachable", "requestId": string }` |
