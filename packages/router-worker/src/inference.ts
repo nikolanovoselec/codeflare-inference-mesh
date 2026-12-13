@@ -74,7 +74,7 @@ async function runDirectInference(deps: InferenceDeps, input: { body: Record<str
   response.headers.set('x-inference-mesh-session-node', decision.node.id)
   return response
 }
-export async function forwardInference(deps: InferenceDeps, input: { body: Record<string, unknown>; requestHeaders: Headers; requestId: string; signal?: AbortSignal }, node: NodeRecord, profile: ModelProfile): Promise<Response> {
+export async function forwardInference(deps: InferenceDeps, input: { body: Record<string, unknown>; requestHeaders: Headers; requestId: string; signal?: AbortSignal; batchId?: string }, node: NodeRecord, profile: ModelProfile): Promise<Response> {
   const upstreamToken = await resolveUpstreamToken(deps)
   if (!upstreamToken) return json({ error: 'upstream_token_missing', requestId: input.requestId }, 503, input.requestId)
 
@@ -83,9 +83,11 @@ export async function forwardInference(deps: InferenceDeps, input: { body: Recor
   const rewritten = JSON.stringify({ ...withSamplingDefaults(input.body, profile), model: profile.upstreamModel })
   let upstream: Response
   try {
+    const headers = approvedNodeHeaders(input.requestHeaders, upstreamToken, input.requestId)
+    if (input.batchId) headers.set('x-inference-mesh-batch', input.batchId)
     upstream = await deps.mesh.fetch(meshUrl(node, '/v1/chat/completions', deps.env), {
       method: 'POST',
-      headers: approvedNodeHeaders(input.requestHeaders, upstreamToken, input.requestId),
+      headers,
       body: rewritten,
       redirect: 'manual',
       ...(input.signal ? { signal: input.signal } : {})

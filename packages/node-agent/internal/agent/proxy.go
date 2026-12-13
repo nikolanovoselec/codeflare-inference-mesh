@@ -1,17 +1,20 @@
 package agent
 
 import (
+	"context"
 	"crypto/subtle"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"strings"
-	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type activeRequestGeneration struct {
-	value int64
+	mu    sync.Mutex
+	value int
+	batch *proxyBatch
 }
 
 type ActiveCounter struct {
@@ -30,23 +33,28 @@ func (c *ActiveCounter) generation() *activeRequestGeneration {
 }
 
 func (c *ActiveCounter) Inc() {
-	atomic.AddInt64(&c.generation().value, 1)
+	g := c.generation()
+	g.mu.Lock()
+	g.value++
+	g.mu.Unlock()
 }
 
 func (c *ActiveCounter) Dec() {
-	atomic.AddInt64(&c.generation().value, -1)
+	g := c.generation()
+	g.mu.Lock()
+	g.value--
+	g.mu.Unlock()
 }
 
 // Begin counts one request against the current runtime generation and returns
 // an idempotent completion function bound to that generation. A late completion
 // from an old runtime therefore cannot decrement the replacement runtime's count.
 func (c *ActiveCounter) Begin() func() {
-	generation := c.generation()
-	atomic.AddInt64(&generation.value, 1)
-	var once sync.Once
-	return func() {
-		once.Do(func() { atomic.AddInt64(&generation.value, -1) })
-	}
+	g := c.generation()
+	g.mu.Lock()
+	finish := g.beginLocked()
+	g.mu.Unlock()
+	return finish
 }
 
 // Reset starts request accounting for a replacement runtime. Existing handlers
@@ -56,7 +64,10 @@ func (c *ActiveCounter) Reset() {
 }
 
 func (c *ActiveCounter) Value() int {
-	return int(atomic.LoadInt64(&c.generation().value))
+	g := c.generation()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.value
 }
 
 type RuntimeTargetProvider interface {
@@ -69,7 +80,7 @@ func (s staticTarget) TargetURL() string { return string(s) }
 
 // ProxyHandler guards the local runtime API: only /v1/chat/completions is
 // forwarded, only with the upstream bearer token, and never with credential
-// headers. The target may be a fixed string or a RuntimeTargetProvider; providers
+// or batch admission headers. The private batch control is handled locally. The target may be a fixed string or a RuntimeTargetProvider; providers
 // are read per request so runtime/profile switches do not rebuild the HTTP server.
 func ProxyHandler(targetInput any, upstreamToken string, counters ...*ActiveCounter) (http.Handler, error) {
 	provider, err := targetProvider(targetInput)
@@ -77,7 +88,7 @@ func ProxyHandler(targetInput any, upstreamToken string, counters ...*ActiveCoun
 		return nil, err
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if req.URL.Path != "/v1/chat/completions" {
+		if req.URL.Path != "/v1/chat/completions" && req.URL.Path != proxyBatchPath {
 			http.NotFound(w, req)
 			return
 		}
@@ -85,9 +96,30 @@ func ProxyHandler(targetInput any, upstreamToken string, counters ...*ActiveCoun
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+		var generation *activeRequestGeneration
 		if len(counters) > 0 && counters[0] != nil {
-			finish := counters[0].Begin()
+			generation = counters[0].generation()
+		}
+		if req.URL.Path == proxyBatchPath {
+			serveProxyBatch(w, req, generation, provider)
+			return
+		}
+		batchID := req.Header.Get(proxyBatchHeader)
+		if generation != nil {
+			finish, expires := generation.admit(batchID, time.Now())
+			if finish == nil {
+				http.Error(w, "node_reserved_or_batch_not_admitted", http.StatusConflict)
+				return
+			}
 			defer finish()
+			if !expires.IsZero() {
+				ctx, cancel := context.WithDeadline(req.Context(), expires)
+				defer cancel()
+				req = req.WithContext(ctx)
+			}
+		} else if batchID != "" {
+			http.Error(w, "batch_admission_unavailable", http.StatusServiceUnavailable)
+			return
 		}
 		targetText := strings.TrimRight(provider.TargetURL(), "/")
 		if targetText == "" {
@@ -127,7 +159,7 @@ func targetProvider(input any) (RuntimeTargetProvider, error) {
 func filterRuntimeHeaders(headers http.Header) {
 	for name := range headers {
 		lower := strings.ToLower(name)
-		if lower == "authorization" || lower == "x-api-key" || strings.HasPrefix(lower, "cf-") || strings.Contains(lower, "api-token") {
+		if lower == "authorization" || lower == "x-api-key" || lower == proxyBatchHeader || lower == proxyBatchStreamsHeader || strings.HasPrefix(lower, "cf-") || strings.Contains(lower, "api-token") {
 			delete(headers, name)
 		}
 	}

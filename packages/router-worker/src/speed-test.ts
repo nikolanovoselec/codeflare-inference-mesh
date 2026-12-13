@@ -21,7 +21,7 @@ export interface SpeedTestBody {
   readonly promptTokens?: unknown
   readonly maxTokens?: unknown
 }
-interface SpeedTestMeasurement {
+export interface SpeedTestMeasurement {
   readonly timingsMs: { readonly timeToFirstToken: number; readonly generation: number; readonly total: number }
   readonly tokens: { readonly prompt: number; readonly completion: number; readonly promptEstimated: boolean; readonly completionEstimated: boolean }
   readonly throughput: { readonly promptTokensPerSecond: number; readonly generationTokensPerSecond: number }
@@ -172,13 +172,15 @@ export async function measureSpeedStream(
   fallbackPromptTokens: number,
   deadlineMs: number = SPEED_TEST_DEADLINE_MS,
   maxOutputChars: number = SPEED_TEST_MAX_OUTPUT_CHARS,
-  observation?: SpeedStreamObservation
+  observation?: SpeedStreamObservation,
+  maxWireBytes?: number
 ): Promise<SpeedTestMeasurement> {
   const reader = body.getReader()
   const decoder = new TextDecoder()
   let buffered = ''
   let firstTokenAt = 0
   let completedAt = startedAt
+  let wireBytes = 0
   let outputChars = 0
   let chunks = 0
   let usage: Record<string, unknown> | undefined
@@ -202,6 +204,11 @@ export async function measureSpeedStream(
       break
     }
     if (chunk.done) break
+    if (maxWireBytes !== undefined && (wireBytes += chunk.value.byteLength) > maxWireBytes) {
+      if (observation) observation.capped = true
+      void reader.cancel().catch(() => undefined)
+      break
+    }
     buffered += decoder.decode(chunk.value, { stream: true })
     const lines = buffered.split('\n')
     buffered = lines.pop() ?? ''

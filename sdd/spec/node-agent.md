@@ -127,6 +127,8 @@ This domain covers the local cross-platform service that registers nodes, proxie
 4. Runtime failures return an OpenAI-style error envelope and preserve an appropriate HTTP status. <!-- @impl: packages/node-agent/internal/agent/proxy.go::ProxyAnchors --> <!-- @test: packages/node-agent/internal/agent/agent_node_test.go (TestREQNODE003UpstreamProxyEnforcesBearerAndStreams) -->
 5. The proxy does not expose node credentials, setup tokens, or admin tokens to the local runtime. <!-- @impl: packages/node-agent/internal/agent/proxy.go::ProxyAnchors --> <!-- @test: packages/node-agent/internal/agent/agent_node_test.go (TestREQNODE003UpstreamProxyEnforcesBearerAndStreams) -->
 
+6. The authenticated private proxy admits a long-context batch only against its live idle count. Ordinary requests and competing batches cannot enter until the reservation is released or expires and admitted streams have drained. <!-- @impl: packages/node-agent/internal/agent/proxy.go::ProxyHandler --> <!-- @impl: packages/node-agent/internal/agent/proxy_batch.go::serveProxyBatch --> <!-- @test: packages/node-agent/internal/agent/proxy_batch_test.go (TestREQAPI009ProxyReservesLiveIdleNode) --> <!-- @test: packages/node-agent/internal/agent/proxy_batch_test.go (TestREQAPI009ProxyBatchLeaseExpiresAndRequiresBearer) -->
+
 **Constraints:** [CON-SEC-001](constraints.md#con-sec-001-separate-credential-classes), [CON-RUNTIME-001](constraints.md#con-runtime-001-runtime-boundaries)
 
 **Priority:** P0

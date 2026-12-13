@@ -197,6 +197,23 @@ describe('Access-first setup and host gating contracts', () => {
   })
 
 
+  it('REQ-ADM-034 refuses the long-context test for a verified console viewer', async () => {
+    resetJwksCache()
+    const key = await accessTestKey('key-1')
+    const store = new MemoryStore()
+    await store.putConfig('access_config', roleConfig({ adminGroups: ['admins'], userGroups: ['viewers'] }))
+    const forwarded: { request?: Request } = {}
+    const { router } = routerFixture({ store, mesh: makeMesh(forwarded), jwksFetcher: accessJwksFetcher([key.jwk]), identityFetcher: identityGroupsFetcher(['viewers']) })
+    const jwt = await signAccessJwt(key, accessPayload({ email: 'viewer@example.com' }))
+    const response = await router(new Request(`https://${HOST}/admin/playground/speed-test`, {
+      method: 'POST', headers: { 'cf-access-jwt-assertion': jwt, origin: `https://${HOST}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'qwen4-35b-a3b-compact', longContext: { streams: 4, promptChars: 8192 } })
+    }))
+    expect(response.status).toBe(403)
+    expect(await response.json()).toMatchObject({ error: 'forbidden' })
+    expect(forwarded.request).toBeUndefined()
+  })
+
   it('REQ-SEC-010 resolves the admin role from an admin group and lets admins write config', async () => {
     const { router, key } = await roleRouter(roleConfig({ adminGroups: ['admins'], userGroups: ['viewers'] }), ['admins', 'viewers'])
     const jwt = await signAccessJwt(key, accessPayload({ email: 'person@example.com' }))

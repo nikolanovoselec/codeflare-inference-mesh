@@ -1,12 +1,36 @@
+import { approvedNodeHeaders } from './auth'
 import { cleanString, json } from './http'
-import { forwardInference, type InferenceDeps } from './inference'
-import { eligibleDirectNodes } from './scheduler'
-import { measureSpeedStream, speedTestPromptOfLength, type SpeedStreamObservation } from './speed-test'
+import { forwardInference, resolveUpstreamToken, type InferenceDeps } from './inference'
+import { eligibleDirectNodes, meshUrl } from './scheduler'
+import { measureSpeedStream, speedTestPromptOfLength, type SpeedStreamObservation, type SpeedTestMeasurement } from './speed-test'
 
 const TARGET_PROMPT_TOKENS = 262_144
 const MAX_OUTPUT_TOKENS = 512
 const DEADLINE_MS = 15 * 60_000
 const MAX_OUTPUT_CHARS = 32_768
+const MAX_SSE_BYTES = 1_048_576
+
+interface StreamResult extends Partial<Pick<SpeedTestMeasurement, 'timingsMs' | 'tokens' | 'throughput'>> {
+  requestId: string
+  status: number
+  complete: boolean
+  timedOut: boolean
+  elapsedMs: number
+  finishReason?: string
+  firstContentMs?: number
+  lastContentMs?: number
+  cacheTokens?: number
+  limitExceeded?: boolean
+}
+
+function observedCache(measured: SpeedTestMeasurement): number | undefined {
+  const details = measured.usage?.prompt_tokens_details
+  if (details !== undefined && (!details || typeof details !== 'object' || Array.isArray(details))) return
+  const measurements = [measured.upstreamTimings?.cache_n, (details as { cached_tokens?: unknown } | undefined)?.cached_tokens]
+    .filter(n => n !== undefined)
+  const first = measurements[0]
+  if (typeof first === 'number' && Number.isSafeInteger(first) && first >= 0 && measurements.every(n => n === first)) return first
+}
 
 function optionsOf(raw: unknown) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return
@@ -33,6 +57,25 @@ export async function runLongContextTest(deps: InferenceDeps, request: Request, 
   if (nodes.length !== 1 || !node || node.inFlight !== 0 || node.metrics?.activeRequests !== 0) {
     return json({ error: 'long_context_requires_one_idle_node', requestId }, 409, requestId)
   }
+  const upstreamToken = await resolveUpstreamToken(deps)
+  if (!upstreamToken) return json({ error: 'long_context_admission_unavailable', requestId }, 503, requestId)
+  const batchId = crypto.randomUUID().replaceAll('-', '')
+  const admissionHeaders = approvedNodeHeaders(new Headers(), upstreamToken, requestId)
+  admissionHeaders.set('x-inference-mesh-batch', batchId)
+  admissionHeaders.set('x-inference-mesh-batch-streams', String(streams))
+  const admissionUrl = meshUrl(node, '/internal/long-context', deps.env)
+  const reserve = async (method: 'PUT' | 'DELETE') => {
+    const response = await deps.mesh.fetch(admissionUrl, { method, headers: admissionHeaders, redirect: 'manual', signal: AbortSignal.timeout(10_000) })
+    void response.body?.cancel().catch(() => undefined)
+    return response.status
+  }
+  const release = () => reserve('DELETE').catch(() => undefined)
+  const admission = await reserve('PUT').catch(() => undefined)
+  if (admission !== 204) {
+    if (admission === undefined) await release() // the request may have reached the node
+    if (admission === 409) return json({ error: 'long_context_requires_one_idle_node', requestId }, 409, requestId)
+    return json({ error: 'long_context_admission_unavailable', requestId }, 503, requestId)
+  }
   const batch = new AbortController()
   const startedAt = Date.now()
   const encoder = new TextEncoder()
@@ -45,38 +88,48 @@ export async function runLongContextTest(deps: InferenceDeps, request: Request, 
     request.signal.removeEventListener('abort', stop)
   }
 
-  const run = async (slot: number) => {
+  const run = async (slot: number): Promise<StreamResult> => {
     const streamId = `${requestId}-${slot + 1}`
     const start = Date.now()
     const observation: SpeedStreamObservation = {}
+    const timing = () => ({
+      elapsedMs: Date.now() - start,
+      ...(observation.firstContentAt === undefined ? {} : { firstContentMs: observation.firstContentAt - startedAt }),
+      ...(observation.lastContentAt === undefined ? {} : { lastContentMs: observation.lastContentAt - startedAt })
+    })
+    const failed = (status: number): StreamResult => ({ requestId: streamId, status, complete: false, timedOut: batch.signal.aborted, ...timing() })
+    if (batch.signal.aborted) return failed(502)
     try {
       const upstream = await forwardInference(deps, { body: {
         model, stream: true, stream_options: { include_usage: true }, max_tokens: MAX_OUTPUT_TOKENS,
         messages: [{ role: 'user', content: speedTestPromptOfLength(promptChars, streamId) }]
-      }, requestHeaders: request.headers, requestId: streamId, signal: batch.signal }, node, profile)
+      }, requestHeaders: request.headers, requestId: streamId, signal: batch.signal, batchId }, node, profile)
       if (!upstream.ok || !upstream.body) {
         void upstream.body?.cancel().catch(() => undefined)
-        return { requestId: streamId, status: upstream.status, complete: false, timedOut: batch.signal.aborted }
+        return failed(upstream.status)
       }
-      const measured = await measureSpeedStream(upstream.body, start, 0, DEADLINE_MS - (start - startedAt), MAX_OUTPUT_CHARS, observation)
-      const offset = (at?: number) => at === undefined ? undefined : at - startedAt
-      const cache = measured.upstreamTimings?.cache_n ?? (measured.usage?.prompt_tokens_details as { cached_tokens?: unknown } | undefined)?.cached_tokens
+      const measured = await measureSpeedStream(upstream.body, start, 0, DEADLINE_MS - (start - startedAt), MAX_OUTPUT_CHARS, observation, MAX_SSE_BYTES)
+      const cache = observedCache(measured)
       const timedOut = measured.timedOut || batch.signal.aborted
       return {
         requestId: streamId, status: upstream.status, timedOut,
         complete: !timedOut && !observation.capped && observation.done === true && (observation.finishReason === 'stop' || observation.finishReason === 'length'),
         ...(observation.finishReason ? { finishReason: observation.finishReason } : {}),
-        firstContentMs: offset(observation.firstContentAt), lastContentMs: offset(observation.lastContentAt),
+        ...timing(),
+        ...(observation.capped ? { limitExceeded: true } : {}),
         timingsMs: measured.timingsMs, tokens: measured.tokens, throughput: measured.throughput,
-        ...(typeof cache === 'number' && Number.isSafeInteger(cache) && cache >= 0 ? { cacheTokens: cache } : {})
+        ...(cache !== undefined ? { cacheTokens: cache } : {})
       }
     } catch {
-      return { requestId: streamId, status: 502, complete: false, timedOut: batch.signal.aborted }
+      return failed(502)
     }
   }
 
   // Flush JSON whitespace while the model ingests the prompts. The result remains one JSON
   // document for existing console and automation clients; a disconnected reader cancels the batch.
+  let cancelled = false
+  let releasing: ReturnType<typeof release> | undefined
+  const releaseOnce = () => releasing ??= release()
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
       controller.enqueue(encoder.encode('\n'))
@@ -86,20 +139,29 @@ export async function runLongContextTest(deps: InferenceDeps, request: Request, 
       deadline = setTimeout(() => batch.abort(), DEADLINE_MS)
       request.signal.addEventListener('abort', stop, { once: true })
       if (request.signal.aborted) stop()
-      void Promise.all(Array.from({ length: streams }, (_, slot) => run(slot))).then(results => {
+      void Promise.all(Array.from({ length: streams }, (_, slot) => run(slot))).then(async results => {
+        stop()
+        await releaseOnce()
+        if (cancelled) return
         const first = results.flatMap(row => row.firstContentMs === undefined ? [] : [row.firstContentMs])
         const last = results.flatMap(row => row.lastContentMs === undefined ? [] : [row.lastContentMs])
         const visible = first.length === streams && last.length === streams
         const overlapMs = visible ? Math.max(0, Math.min(...last) - Math.max(...first)) : 0
-        const observed = results.every(row => row.complete && row.tokens && !row.tokens.promptEstimated && !row.tokens.completionEstimated && row.tokens.prompt >= TARGET_PROMPT_TOKENS && row.tokens.completion > 0 && row.cacheTokens === 0)
+        const observed = results.every(row => row.complete && row.tokens && !row.tokens.promptEstimated && !row.tokens.completionEstimated && Number.isSafeInteger(row.tokens.prompt) && row.tokens.prompt >= TARGET_PROMPT_TOKENS && Number.isSafeInteger(row.tokens.completion) && row.tokens.completion > 0 && row.cacheTokens === 0)
         const qualified = streams === 4 && observed && overlapMs > 0
         const span = visible ? Math.max(...last) - Math.min(...first) : 0
         const output = results.reduce((sum, row) => sum + (row.tokens?.completion ?? 0), 0)
         controller.enqueue(encoder.encode(JSON.stringify({ requestId, model, nodeId: node.id, profileId: profile.id, profileVersion: profile.version, promptChars, streams, targetPromptTokens: TARGET_PROMPT_TOKENS, maxTokens: MAX_OUTPUT_TOKENS, overlapMs, qualified, ...(qualified && span > 0 ? { aggregateTokensPerSecond: Math.round(output * 10000 / span) / 10 } : {}), results })))
         controller.close()
-      }).catch(error => controller.error(error)).finally(stop)
+      }).catch(error => {
+        if (!cancelled) controller.error(error)
+      }).finally(() => { stop(); return releaseOnce() })
     },
-    cancel: stop
+    cancel() {
+      cancelled = true
+      stop()
+      return releaseOnce().then(() => undefined)
+    }
   })
   return new Response(body, { headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-inference-mesh-request-id': requestId } })
 }

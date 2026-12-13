@@ -3,7 +3,9 @@ import { buildCustomProfile } from './profiles'
 import { bearer, mintKey, routerFixture } from './router-test-support'
 import { nodeFixture } from './test-helpers'
 
-async function fixture(promptTokens = 262144, complete = true, busy = false, overlap = true) {
+type Evidence = { noDone?: boolean; noUsage?: boolean; completion?: number; cache?: unknown; timingCache?: unknown; oversized?: boolean; disconnect?: boolean; denied?: boolean }
+
+async function fixture(promptTokens = 262144, complete = true, busy = false, overlap = true, evidence: Evidence = {}) {
   const model = 'qwen4-35b-a3b-compact'
   const forwarded: { prompt: string; maxTokens: number }[] = []
   const encoder = new TextEncoder()
@@ -11,18 +13,24 @@ async function fixture(promptTokens = 262144, complete = true, busy = false, ove
   const text = sse({ choices: [{ delta: { content: 'abc' } }] })
   const mesh = {
     fetch: async (_url: string, init: RequestInit) => {
+      if (new URL(_url).pathname === '/internal/long-context') return new Response(null, { status: evidence.denied ? 404 : 204 })
       const body = JSON.parse(String(init.body))
       forwarded.push({ prompt: body.messages[0].content, maxTokens: body.max_tokens })
+      const firstStream = forwarded.length === 1
       const offset = overlap ? 0 : (forwarded.length - 1) * 40
       return new Response(new ReadableStream<Uint8Array>({
         start(controller) {
           if (offset === 0) controller.enqueue(text)
           else setTimeout(() => controller.enqueue(text), offset)
           setTimeout(() => {
+            if (firstStream && evidence.disconnect) { controller.error(new Error('upstream disconnected')); return }
+            if (firstStream && evidence.oversized) { controller.enqueue(encoder.encode('x'.repeat(1_100_000))); controller.close(); return }
             controller.enqueue(text)
             if (complete) {
-              controller.enqueue(sse({ choices: [{ finish_reason: 'length' }], usage: { prompt_tokens: promptTokens, completion_tokens: 512, prompt_tokens_details: { cached_tokens: 0 } } }))
-              controller.enqueue(encoder.encode('data: [DONE]\n\n'))
+              controller.enqueue(sse({ choices: [{ finish_reason: 'length' }],
+                ...(!evidence.noUsage ? { usage: { prompt_tokens: promptTokens, completion_tokens: evidence.completion ?? 512, prompt_tokens_details: evidence.cache === 'missing' ? {} : { cached_tokens: evidence.cache === undefined ? 0 : evidence.cache } } } : {}),
+                ...(evidence.timingCache !== undefined ? { timings: { cache_n: evidence.timingCache } } : {}) }))
+              if (!evidence.noDone) controller.enqueue(encoder.encode('data: [DONE]\n\n'))
             }
             controller.close()
           }, offset + (overlap ? 45 : 10))
@@ -82,4 +90,43 @@ describe('long-context speed test', () => {
       expect(await store.getConfig('last_speed_tests')).toBeUndefined()
     }
   })
+
+  it('REQ-API-009 fails closed when live admission is unavailable', async () => {
+    const { test, forwarded } = await fixture(262144, true, false, true, { denied: true })
+    const res = await test(options)
+    expect(res.status).toBe(503)
+    expect(await res.json()).toMatchObject({ error: 'long_context_admission_unavailable' })
+    expect(forwarded).toEqual([])
+  })
+
+  it('REQ-API-009 requires independent terminal, token and cache evidence', async () => {
+    for (const [evidence, expected] of [
+      [{ noDone: true }, { complete: false }],
+      [{ noUsage: true, timingCache: 0 }, { complete: true, cacheTokens: 0, tokens: { promptEstimated: true, completionEstimated: true } }],
+      [{ completion: 0 }, { complete: true, tokens: { completion: 0, completionEstimated: false } }],
+      [{ cache: 2 }, { complete: true, cacheTokens: 2 }],
+      [{ cache: 'missing' }, { complete: true }],
+      [{ cache: 2, timingCache: 0 }, { complete: true }],
+      [{ cache: null, timingCache: 0 }, { complete: true }]
+    ] as const) {
+      const { test } = await fixture(262144, true, false, true, evidence)
+      const body = await (await test(options)).json() as { results: unknown[] }
+      expect(body).toMatchObject({ qualified: false })
+      for (const row of body.results) {
+        expect(row).toMatchObject(expected)
+        if ('cache' in evidence && (evidence.cache !== 2 || 'timingCache' in evidence)) expect(row).not.toHaveProperty('cacheTokens')
+      }
+    }
+  })
+
+  it('REQ-API-009 bounds oversized streams and retains failure timing', async () => {
+    for (const evidence of [{ oversized: true }, { disconnect: true }]) {
+      const { test } = await fixture(262144, true, false, true, evidence)
+      const body = await (await test(options)).json() as { results: unknown[] }
+      expect(body).toMatchObject({ qualified: false })
+      expect(body.results[0]).toMatchObject({ complete: false, elapsedMs: expect.any(Number), firstContentMs: expect.any(Number), lastContentMs: expect.any(Number), ...(evidence.oversized ? { limitExceeded: true } : {}) })
+      for (const row of body.results.slice(1)) expect(row).toMatchObject({ complete: true })
+    }
+  })
+
 })
