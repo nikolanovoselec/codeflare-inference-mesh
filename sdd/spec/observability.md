@@ -394,6 +394,29 @@ This domain covers response metadata, admin status, node metrics, mesh health, a
 
 ---
 
+### REQ-OBS-016: Native Strata expert placement diagnostics
+
+**Intent:** Let operators tune memory placement without requesting node logs or confusing configured reserve with observed reserve.
+
+**Applies To:** Automation, Node Agent
+
+**Acceptance Criteria:**
+
+1. A verified ready native Strata launch reports observed GPU and non-GPU expert counts and, when reported, startup VRAM reserve and the split between pinned RAM and SSD. Missing or invalid observations are omitted, never inferred from profile settings. Not-ready or superseded launches do not report placement. <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::serveStrata --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS016NativeStrataReportsObservedExpertPlacement) --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS016NativeStrataOmitsUnobservedPlacementAfterRestart) -->
+2. Authenticated Mesh node and detailed status endpoints project only typed placement fields from the heartbeat. Missing diagnostics remain backward compatible; malformed diagnostics or a report without a ready loaded Strata profile are rejected. Raw logs are not published. <!-- @impl: packages/router-worker/src/handlers/node-protocol.ts::validNodeMetrics --> <!-- @test: packages/router-worker/src/router-api-nodes.test.ts (REQ-OBS-016 validates and projects ready Strata placement) -->
+
+**Constraints:** [CON-RUNTIME-001](constraints.md#con-runtime-001-runtime-boundaries)
+
+**Priority:** P1
+
+**Dependencies:** [REQ-OBS-014](#req-obs-014-admin-runtime-diagnostics)
+
+**Verification:** Automated: [Native manager](../../packages/node-agent/internal/agent/strata_manager_test.go), [Status API](../../packages/router-worker/src/router-api-nodes.test.ts)
+
+**Status:** Implemented
+
+---
+
 ## Related documentation
 
 - [documentation/lanes/observability.md](../../documentation/lanes/observability.md)

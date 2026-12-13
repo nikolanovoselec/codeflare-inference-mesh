@@ -521,6 +521,8 @@ GET /api/v1/status
 
 **Notes:** `lastSpeedTest`, when present, carries `{ at, requestId, model, nodeId?, requestedPromptTokens, requestedMaxTokens, promptTokens, completionTokens, promptTokensEstimated, completionTokensEstimated, promptTokensPerSecond, generationTokensPerSecond, timeToFirstTokenMs, generationMs, totalMs, cacheTokens? }`; `lastSpeedTests` maps each resolved profile id to its own latest summary of the same shape, and `lastSpeedTest` is the newest entry (a record stored before the per-model map existed surfaces as the seed entry). Add `?detail=full` or `?include=details` to include the same redacted operational details the console needs for automation: per-node runtime installs/metrics, profile readiness, profile metadata, mesh health, and stage/layer ownership. The detailed shape still excludes secrets.
 
+A ready native Strata node may include `metrics.strataPlacement` in node detail and full status. `vramExperts` and `nonVramExperts` are observed startup counts. If Strata reports the split, `pinnedRamExperts` and `ssdExperts` break down the non-VRAM count (including observed zero). `effectiveReserveMib` is the observed startup VRAM floor, not the requested setting. Optional values are omitted when not observed. Raw engine logs are not included.
+
 Detailed status includes `details.nodes[].metrics.strataRecovery` when reported, with the [same values as the node list](#get-apiv1nodes).
 
 **Implements:** [REQ-API-002](../../sdd/spec/control-plane-api.md#req-api-002-control-plane-access-and-status)

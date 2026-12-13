@@ -79,6 +79,29 @@ describe('control-plane API: node listing and lifecycle', () => {
     }
   })
 
+  it('REQ-OBS-016 validates and projects ready Strata placement', async () => {
+    const { router, store } = routerFixture()
+    const key = await mintKey(router)
+    await store.upsertNode(nodeFixture({ nodeTokenVerifier: await hashToken('node-secret') }))
+    const base = { runtimeKind: 'strata', runtimeState: 'ready', activeRequests: 0, apiReady: true, loadedProfileId: 'compact', loadedProfileVersion: 14 }
+    const placement = { vramExperts: 8000, nonVramExperts: 2240, pinnedRamExperts: 2000, ssdExperts: 240, effectiveReserveMib: 2480 }
+    const heartbeat = async (metrics: Record<string, unknown>) => router(new Request('https://router.test/node/heartbeat', {
+      method: 'POST', headers: { ...bearer('node-secret'), 'content-type': 'application/json' },
+      body: heartbeatBody({ runtime: 'strata', activeProfileIds: ['compact'], metrics })
+    }))
+    expect((await heartbeat({ ...base, strataPlacement: placement })).status).toBe(200)
+    for (const strataPlacement of [{ ...placement, log: 'private raw log' }, { ...placement, pinnedRamExperts: -1 }, { ...placement, ssdExperts: 5000 }]) {
+      expect((await heartbeat({ ...base, strataPlacement })).status).toBe(400)
+    }
+    expect((await heartbeat({ ...base, apiReady: false, strataPlacement: placement })).status).toBe(400)
+    const get = (path: string) => router(new Request(`https://router.test${path}`, { headers: bearer(key.token) }))
+    expect(await (await get('/api/v1/nodes/node-a')).json()).toMatchObject({ node: { metrics: { strataPlacement: placement } } })
+    expect(await (await get('/api/v1/status?detail=full')).json()).toMatchObject({ details: { nodes: [{ id: 'node-a', metrics: { strataPlacement: placement } }] } })
+    expect((await router(new Request('https://router.test/api/v1/nodes/node-a'))).status).toBe(401)
+    expect((await heartbeat(base)).status).toBe(200)
+    expect((await (await get('/api/v1/nodes/node-a')).json() as { node: { metrics: unknown } }).node.metrics).not.toHaveProperty('strataPlacement')
+  })
+
   it('REQ-API-002 REQ-ADM-030 deactivates and reactivates a node over the automation API', async () => {
     const { router, store } = routerFixture()
     await store.upsertNode(nodeFixture())

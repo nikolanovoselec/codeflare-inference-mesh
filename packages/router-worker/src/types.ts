@@ -275,6 +275,13 @@ export interface NodeMetrics {
   readonly strataControlVersion?: string
   readonly strataEngineVersion?: string
   readonly strataRecovery?: 'unloaded' | 'restarting' | 'recovered' | 'failed'
+  readonly strataPlacement?: {
+    readonly vramExperts: number
+    readonly nonVramExperts: number
+    readonly pinnedRamExperts?: number
+    readonly ssdExperts?: number
+    readonly effectiveReserveMib?: number
+  }
   readonly strataContextWindow?: number
   readonly strataDrafting?: 'off' | 'mtp' | 'dflash2'
   readonly strataVision?: 'off' | 'cpu' | 'gpu'

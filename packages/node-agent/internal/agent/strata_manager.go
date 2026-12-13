@@ -269,6 +269,21 @@ func (m *StrataManager) serveStrata(ctx context.Context,run *strataLifetime,p Mo
  if device:=strataFlagValue(private.Args,"--vision-device");nativePackName!="" && strataFlagValue(private.Args,"--vision")!="" && oneOf(device,"cpu","gpu"){visionHint=device}
  dir,err:=os.MkdirTemp(prepared.root,".serve-");if err!=nil{return err};defer os.RemoveAll(dir)
  cfg:=filepath.Join(dir,"profile.json")
+ placementLog:=""
+ var stderr io.Writer=&m.log
+ if nativePackName!="" {
+  // Control owns its child process log. Point it at a private, per-launch
+  // file; never use a path from the prepared config or expose its contents.
+  // Control can echo the engine log on failure. Keep that stderr local.
+  stderr=os.Stderr
+  placementLog=filepath.Join(dir,"engine.log")
+  if err:=writeStrataPrivateFile(placementLog,nil);err!=nil{return err}
+  var config map[string]json.RawMessage
+  if err:=json.Unmarshal(rendered,&config);err!=nil{return err}
+  config["log"],_=json.Marshal(placementLog)
+  rendered,err=json.Marshal(config)
+  if err!=nil{return err}
+ }
  if err:=writeStrataPrivateFile(cfg,rendered);err!=nil{return err}
  port:=p.Strata.BindPort
  if port==0{
@@ -283,7 +298,7 @@ func (m *StrataManager) serveStrata(ctx context.Context,run *strataLifetime,p Mo
  started:=time.Now().Truncate(time.Millisecond)
  m.mu.Lock()
  if ctx.Err()!=nil || run.stopping || run.blocked{m.mu.Unlock();return ctx.Err()}
- proc,err:=m.launch(ctx,prepared.control,args,prepared.env,&m.log)
+ proc,err:=m.launch(ctx,prepared.control,args,prepared.env,stderr)
  if err!=nil{m.mu.Unlock();return fmt.Errorf("start Strata Control: %w",err)}
  run.proc,run.target=proc,target
  if !run.blocked{m.state="starting"}
@@ -295,6 +310,7 @@ func (m *StrataManager) serveStrata(ctx context.Context,run *strataLifetime,p Mo
  tick:=time.NewTicker(400*time.Millisecond);defer tick.Stop()
  check:=time.NewTimer(45*time.Minute);defer check.Stop()
  var instance string
+ var placement strataPlacementObservation
  hasReady:=false
  var readySince, unloadedSince time.Time
  var unloadEpoch uint64
@@ -318,11 +334,12 @@ func (m *StrataManager) serveStrata(ctx context.Context,run *strataLifetime,p Mo
    if err==nil && instance!="" && id!=instance{err=fmt.Errorf("Strata instance changed outside agent supervision")}
    if err==nil {
     instance=id
-    live,err=m.pollStrataLive(ctx,target,instance,p,visionHint,nativePackName)
+    live,err=m.pollStrataLive(ctx,target,instance,p,visionHint,nativePackName,placementLog,&placement)
    }
    m.mu.Lock()
    if !run.blocked && run.observationEpoch == observationEpoch {
     if err!=nil{
+     placement=strataPlacementObservation{}
      m.clearReady();m.state="starting";m.lastError=err.Error()
      if hasReady {check.Reset(45*time.Minute);hasReady=false}
      readySince=time.Time{}
@@ -437,7 +454,12 @@ type strataStatus struct {
  Concurrency struct {Serving int `json:"serving"`} `json:"concurrency"`
 }
 
-func (m *StrataManager) pollStrataLive(ctx context.Context,target,instance string,p ModelProfile,visionHint,nativePackName string)(NodeMetrics,error){
+type strataPlacementObservation struct {
+ gen int
+ value *StrataPlacement
+}
+
+func (m *StrataManager) pollStrataLive(ctx context.Context,target,instance string,p ModelProfile,visionHint,nativePackName,placementLog string,placement *strataPlacementObservation)(NodeMetrics,error){
  fail:=func(why string)(NodeMetrics,error){return NodeMetrics{},fmt.Errorf("Strata not ready: %s",why)}
  var list struct {Data []struct {
   ID string `json:"id"`
@@ -466,7 +488,7 @@ func (m *StrataManager) pollStrataLive(ctx context.Context,target,instance strin
  if ctxMax < max(strataMinContext, strataContext(p)) { return fail("effective context is below the Strata minimum or requested window") }
  if p.Strata.Parallel>0 && status.Concurrency.Serving>0 && status.Concurrency.Serving!=p.Strata.Parallel{return fail("effective parallelism differs")}
  var metrics struct {
-  Engine struct {Model string `json:"model"`; Drafting string `json:"drafting"`; Images json.RawMessage `json:"images"`; VisionDevice string `json:"vision_device"`; VisionNote string `json:"vision_note"`} `json:"engine"`
+  Engine struct {Model string `json:"model"`; Drafting string `json:"drafting"`; Images json.RawMessage `json:"images"`; VisionDevice string `json:"vision_device"`; VisionNote string `json:"vision_note"`; Generation json.RawMessage `json:"gen"`; VRAMExperts json.RawMessage `json:"vram_experts"`; HostExperts json.RawMessage `json:"host_experts"`} `json:"engine"`
  }
  if err:=m.strataProbe(ctx,target,"/metrics",&metrics);err!=nil{return fail(err.Error())}
  var telemetry struct{ Instance struct{ID string `json:"id"`; State string `json:"state"`} `json:"instance"` }
@@ -506,7 +528,19 @@ func (m *StrataManager) pollStrataLive(ctx context.Context,target,instance strin
   }
  }
  if asked:=p.Strata.Vision;!oneOf(asked,"","auto") && vision!=asked{return fail("effective vision differs from explicit selection")}
- return NodeMetrics{LoadedModel:p.UpstreamModel,LoadedProfileID:p.ID,LoadedProfileVersion:p.Version,ReadyModels:[]string{p.UpstreamModel},APIReady:true,StrataContextWindow:ctxMax,StrataDrafting:draft,StrataVision:vision},nil
+ var observed *StrataPlacement
+ if nativePackName!="" {
+  observed=observedStrataPlacement(metrics.Engine.VRAMExperts,metrics.Engine.HostExperts)
+  gen:=strataPlacementNumber(string(metrics.Engine.Generation))
+  if observed!=nil && gen!=nil && *gen>0 {
+   if placement.value==nil || placement.gen!=*gen || placement.value.VRAMExperts!=observed.VRAMExperts || placement.value.NonVRAMExperts!=observed.NonVRAMExperts {
+    readStrataPlacementLog(placementLog,observed)
+    *placement=strataPlacementObservation{gen:*gen,value:observed}
+   }
+   observed=placement.value
+  }else{*placement=strataPlacementObservation{}}
+ }
+ return NodeMetrics{StrataPlacement:observed,LoadedModel:p.UpstreamModel,LoadedProfileID:p.ID,LoadedProfileVersion:p.Version,ReadyModels:[]string{p.UpstreamModel},APIReady:true,StrataContextWindow:ctxMax,StrataDrafting:draft,StrataVision:vision},nil
 }
 
 func (m *StrataManager) Inflight(ctx context.Context)int{

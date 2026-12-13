@@ -2,6 +2,8 @@
 
 ## 2026-12-13
 
+- The authenticated Mesh API can report native Strata startup expert placement and observed VRAM reserve without collecting node logs manually. ([REQ-OBS-016](observability.md#req-obs-016-native-strata-expert-placement-diagnostics))
+
 - Managed native Qwen4 setup keeps the standalone Strata engine when Control 0.1.79 would otherwise convert the model for its main engine. This preserves Mesh's native parallel-slot launch path. ([REQ-NODE-018](node-agent.md#req-node-018-strata-native-provisioning))
 
 ## 2026-12-12

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -608,7 +609,7 @@ func TestREQRUN027StrataReadinessEnforcesContextFloor(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(live.serve))
 			defer server.Close()
 			manager := NewStrataManager(profile, t.TempDir())
-			result, err := manager.pollStrataLive(context.Background(), server.URL, instance, profile, "", "")
+			result, err := manager.pollStrataLive(context.Background(), server.URL, instance, profile, "", "", "", &strataPlacementObservation{})
 			if tc.ready {
 				if err != nil || !result.APIReady || result.StrataContextWindow != min(tc.models, tc.status) {
 					t.Fatalf("qualifying live context did not yield ready metrics: %+v, %v", result, err)
@@ -979,5 +980,84 @@ func TestREQOBS015StrataExitClearsUnloadedObservation(t *testing.T) {
 	awaitStrata(t, ctx, "Control exit not observed", func() bool { return manager.State() == "failed" })
 	if got := metrics(); got.StrataRecovery != "" || got.APIReady || got.LastError == "" {
 		t.Errorf("Control exit still reports live recovery evidence: %+v", got)
+	}
+}
+
+func TestREQOBS016NativeStrataReportsObservedExpertPlacement(t *testing.T) {
+	const ref = "qwen4-35b-a3b:Compact"
+	const instance = "10bf71f2392a46cc95e5f87d068a0a2e"
+	var state atomic.Pointer[strataLiveFixture]
+	state.Store(&strataLiveFixture{model: ref, engineModel: "Compact.strata", instanceID: instance,
+		modelState: "loaded", modelContext: 280576, statusContext: 280576, loaded: true})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/metrics" {
+			fmt.Fprint(w, `{"engine":{"model":"Compact.strata","gen":1,"vram_experts":8000,"host_experts":2240}}`)
+			return
+		}
+		state.Load().serve(w, r)
+	}))
+	defer server.Close()
+	port := server.Listener.Addr().(*net.TCPAddr).Port
+	profile := strataProfileFixture(t, ref, fmt.Sprintf(`{"modelRef":%q,"bindPort":%d,"parallel":4,"contextWindow":280576,"vramReserveMib":2048}`, ref, port))
+	launches := make(chan strataLaunch, 1)
+	manager := managerWithStrataFixture(t, profile, "component:strata-q4-lite/strata-q4-lite", []string{"--model", "Compact.strata"}, false, launches)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := manager.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	launch := waitForStrataLaunch(t, ctx, launches)
+	path := strataArg(launch.argv, "--profile")
+	var config struct{ Log string `json:"log"` }
+	content, err := os.ReadFile(path)
+	if err != nil { t.Fatal(err) }
+	if err := json.Unmarshal(content, &config); err != nil { t.Fatal(err) }
+	if filepath.Dir(config.Log) != filepath.Dir(path) { t.Fatalf("missing private launch diagnostics file: %q", config.Log) }
+	const engineLog = `[strata] 2026-12-13 14:42:29 engine started: /private/strata --serve
+q4lite tier: 240 experts (2.3 %) stay in the model file (RAM budget 4096 MiB): read through a pinned ring of 1024 slots when a layer selects them
+q4lite tier: every expert is in VRAM or pinned RAM, nothing is read from the drive (RAM budget 4096 MiB)
+q4lite tier: 11000 of 14000 MiB of experts on the card (78.1 % of the experts), the rest in pinned RAM; floor 2480 MiB, 10.1 s
+`
+	if err := os.WriteFile(config.Log, []byte(engineLog), 0o600); err != nil { t.Fatal(err) }
+	publishStrataReadyFixture(t, launch, port, ref)
+	awaitStrata(t, ctx, "native profile not ready", manager.APIReady)
+	check := func(want map[string]any) {
+		t.Helper()
+		data, err := json.Marshal(manager.Metrics())
+		if err != nil { t.Fatal(err) }
+		var metrics map[string]any
+		if err := json.Unmarshal(data, &metrics); err != nil { t.Fatal(err) }
+		if got, exists := metrics["strataPlacement"]; (want == nil && exists) || (want != nil && !reflect.DeepEqual(got, want)) { t.Errorf("placement = %#v, want %#v", metrics["strataPlacement"], want) }
+	}
+	check(map[string]any{"vramExperts": float64(8000), "nonVramExperts": float64(2240), "pinnedRamExperts": float64(2000), "ssdExperts": float64(240), "effectiveReserveMib": float64(2480)})
+	if err := manager.Stop(ctx); err != nil { t.Fatal(err) }
+	check(nil)
+}
+
+func TestREQOBS016NativeStrataOmitsUnobservedPlacementAfterRestart(t *testing.T) {
+	const first = "[strata] 2026-12-13 14:42:29 engine started: /private/strata --serve\n" +
+		"q4lite tier: every expert is in VRAM or pinned RAM, nothing is read from the drive (RAM budget 4096 MiB)\n" +
+		"q4lite tier: 11000 of 14000 MiB of experts on the card (78.1 % of the experts), the rest in pinned RAM; floor 2480 MiB, 10.1 s\n"
+	path := filepath.Join(t.TempDir(), "engine.log")
+	for _, tc := range []struct {
+		name, log string
+		observed bool
+	}{
+		{"explicit no SSD", first, true},
+		{"new start without data", first + "[strata] 2026-12-13 14:43:29 engine started: /private/strata --serve\n", false},
+		{"start marker outside read window", first + strings.Repeat("unrelated output\n", 9000), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(tc.log), 0o600); err != nil { t.Fatal(err) }
+			placement := &StrataPlacement{VRAMExperts: 8000, NonVRAMExperts: 2240}
+			readStrataPlacementLog(path, placement)
+			if tc.observed {
+				if placement.EffectiveReserveMib == nil || *placement.EffectiveReserveMib != 2480 || placement.SSDExperts == nil || *placement.SSDExperts != 0 || placement.PinnedRAMExperts == nil || *placement.PinnedRAMExperts != 2240 {
+					t.Fatalf("expected explicit startup observations, got %+v", placement)
+				}
+			} else if placement.EffectiveReserveMib != nil || placement.SSDExperts != nil || placement.PinnedRAMExperts != nil {
+				t.Fatalf("unobserved values leaked from a previous launch: %+v", placement)
+			}
+		})
 	}
 }

@@ -252,6 +252,12 @@ function validNodeMetrics(metrics: unknown): boolean {
       typeof failedVersion !== 'number' || !Number.isSafeInteger(failedVersion) || failedVersion <= 0) return false
   }
   if (value.strataRecovery !== undefined && (value.runtimeKind !== 'strata' || !['unloaded', 'restarting', 'recovered', 'failed'].some((state) => state === value.strataRecovery))) return false
+  if (value.strataPlacement !== undefined && (
+    value.runtimeKind !== 'strata' || value.runtimeState !== 'ready' || value.apiReady !== true ||
+    typeof value.loadedProfileId !== 'string' || value.loadedProfileId.length === 0 ||
+    typeof value.loadedProfileVersion !== 'number' || !Number.isSafeInteger(value.loadedProfileVersion) || value.loadedProfileVersion <= 0 ||
+    !validStrataPlacement(value.strataPlacement)
+  )) return false
   const context = value.strataContextWindow
   if (context !== undefined && (typeof context !== 'number' || !Number.isSafeInteger(context) || context <= 0)) return false
   if (value.strataDrafting !== undefined && !['off', 'mtp', 'dflash2'].some((mode) => mode === value.strataDrafting)) return false
@@ -264,6 +270,16 @@ function validNodeMetrics(metrics: unknown): boolean {
     if (raw !== undefined && (typeof raw !== 'number' || !Number.isFinite(raw) || (raw < 0 && !(key === 'parallel' && raw === -1)))) return false
   }
   return true
+}
+
+function validStrataPlacement(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
+  const p = raw as Record<string, unknown>
+  const fields = ['vramExperts', 'nonVramExperts', 'pinnedRamExperts', 'ssdExperts', 'effectiveReserveMib']
+  const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
+  if (!Object.entries(p).every(([key, n]) => fields.includes(key) && count(n)) || !count(p.vramExperts) || !count(p.nonVramExperts)) return false
+  if (p.pinnedRamExperts === undefined && p.ssdExperts === undefined) return true
+  return count(p.pinnedRamExperts) && count(p.ssdExperts) && p.pinnedRamExperts + p.ssdExperts === p.nonVramExperts
 }
 
 function stableNodeId(displayName: string, meshIp: string): string {
