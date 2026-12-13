@@ -404,7 +404,7 @@ This domain covers response metadata, admin status, node metrics, mesh health, a
 
 1. The node agent reports startup expert counts and effective reserve observed for the verified native launch. It publishes late verified observations and omits unobserved or ambiguously attributed values. <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::pollStrataLive --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS016NativeStrataReportsObservedExpertPlacement) --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS016NativeStrataBoundsStartupLogEvidence) -->
 2. Optional capture failure does not alter launch or readiness. <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::serveStrata --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS016NativeStrataServesWithoutStartupCapture) -->
-3. Native Control exit and readiness timeout direct operators to local service logs. A timeout preserves an available bounded engine-log excerpt locally without publishing it. <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::serveStrata --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS016NativeStrataServesWithoutStartupCapture) --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS016NativeStrataTimeoutPointsToServiceLog) -->
+3. Native Control exit and readiness timeout direct operators to local service logs. A timeout preserves an available bounded engine-log excerpt locally without publishing it. <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::serveStrata --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS016NativeStrataServesWithoutStartupCapture) --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS016NativeStrataTimeoutPointsToServiceLog) --> <!-- @test: packages/node-agent/internal/agent/strata_manager_linux_test.go (TestREQOBS016NativeStrataTimeoutIgnoresCaptureFIFO) -->
 4. Authenticated Mesh node and detailed status endpoints project accepted placement only while its reported launch qualifies as serving. <!-- @impl: packages/router-worker/src/handlers/status.ts::toApiNode --> <!-- @test: packages/router-worker/src/router-api-nodes.test.ts (REQ-OBS-016 validates and projects ready Strata placement) -->
 5. Mesh accepts partial typed observations or omission on heartbeat, but rejects malformed placement and reports without a ready loaded Strata profile. <!-- @impl: packages/router-worker/src/handlers/node-protocol.ts::validNodeMetrics --> <!-- @test: packages/router-worker/src/router-api-nodes.test.ts (REQ-OBS-016 validates and projects ready Strata placement) -->
 
@@ -414,7 +414,7 @@ This domain covers response metadata, admin status, node metrics, mesh health, a
 
 **Dependencies:** None.
 
-**Verification:** Automated: [Native manager](../../packages/node-agent/internal/agent/strata_manager_test.go), [Status API](../../packages/router-worker/src/router-api-nodes.test.ts)
+**Verification:** Automated: [Native manager](../../packages/node-agent/internal/agent/strata_manager_test.go), [Linux timeout safety](../../packages/node-agent/internal/agent/strata_manager_linux_test.go), [Status API](../../packages/router-worker/src/router-api-nodes.test.ts)
 
 **Status:** Implemented
 

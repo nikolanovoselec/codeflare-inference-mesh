@@ -1061,12 +1061,37 @@ q4lite tier: 11000 of 14000 MiB of experts on the card (78.1 % of the experts), 
 	duringMetrics.Store(&appendDuringProbe)
 	awaitPlacement(map[string]any{"vramExperts": float64(8001), "nonVramExperts": float64(2239)})
 	release()
-	awaitPlacement(map[string]any{"vramExperts": float64(8001), "nonVramExperts": float64(2239), "pinnedRamExperts": float64(1999), "ssdExperts": float64(240), "effectiveReserveMib": float64(2480)})
+	verified := map[string]any{"vramExperts": float64(8001), "nonVramExperts": float64(2239), "pinnedRamExperts": float64(1999), "ssdExperts": float64(240), "effectiveReserveMib": float64(2480)}
+	awaitPlacement(verified)
 
 	// Counts from a later generation remain usable even when the log is
 	// still the same stable, single-attempt file that supplied the reserve.
 	engine.Store(`{"engine":{"model":"Compact.strata","gen":3,"vram_experts":9000,"host_experts":1240}}`)
 	awaitPlacement(map[string]any{"vramExperts": float64(9000), "nonVramExperts": float64(1240)})
+
+	// Restore generation 1 in the fixture to exercise a second attempt
+	// independently of the generation gate. Tag the first settled probe
+	// after the append with new counts so its published result is distinct.
+	engine.Store(`{"engine":{"model":"Compact.strata","gen":1,"vram_experts":8001,"host_experts":2239}}`)
+	awaitPlacement(verified)
+	settledSample := func() {
+		engine.Store(`{"engine":{"model":"Compact.strata","gen":1,"vram_experts":8002,"host_experts":2238}}`)
+	}
+	appendSecondStart := func() {
+		file, err := os.OpenFile(config.Log, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_, err = file.WriteString("[strata] 2026-12-13 14:43:29 engine started: /private/strata --serve\n")
+		closeErr := file.Close()
+		if err != nil || closeErr != nil {
+			t.Errorf("append second start: write=%v close=%v", err, closeErr)
+		}
+		duringMetrics.Store(&settledSample)
+	}
+	duringMetrics.Store(&appendSecondStart)
+	awaitPlacement(map[string]any{"vramExperts": float64(8002), "nonVramExperts": float64(2238)})
 
 	// One marker in a replacement does not prove that it belongs to this launch.
 	replacement := filepath.Join(filepath.Dir(config.Log), "replacement.log")
@@ -1155,53 +1180,54 @@ func TestREQOBS016NativeStrataServesWithoutStartupCapture(t *testing.T) {
 }
 
 func TestREQOBS016NativeStrataTimeoutPointsToServiceLog(t *testing.T) {
-	for _, replaced := range []bool{false, true} {
-		t.Run(fmt.Sprintf("capture replaced: %t", replaced), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				const model = "qwen4-35b-a3b:Compact"
-				p := strataProfileFixture(t, model, `{"modelRef":"qwen4-35b-a3b:Compact","bindPort":4600}`)
-				launches := make(chan strataLaunch, 1)
-				manager := managerWithStrataFixture(t, p, "component:strata-q4-lite/strata-q4-lite", []string{"--model", "Compact.strata"}, false, launches)
-				var journal strings.Builder
-				manager.nativeLog = &journal
-				ctx, cancel := context.WithTimeout(context.Background(), 46*time.Minute)
-				defer cancel()
-				if err := manager.Start(ctx); err != nil {
-					t.Fatal(err)
-				}
-				launch := waitForStrataLaunch(t, ctx, launches) // Control never publishes a ready record.
-				path := filepath.Join(filepath.Dir(strataArg(launch.argv, "--profile")), "engine.log")
-				const sentinel = "private native failure"
-				if err := os.WriteFile(path, []byte("old detail\n"+strings.Repeat("x", 4096)+"\x1b[2J"+sentinel+"\n"), 0o600); err != nil {
-					t.Fatal(err)
-				}
-				if replaced {
-					if err := os.Remove(path); err != nil {
-						t.Fatal(err)
-					}
-					if err := os.Mkdir(path, 0o700); err != nil {
-						t.Fatal(err)
-					}
-				}
-				time.Sleep(45*time.Minute + time.Second)
-				synctest.Wait()
-				got := manager.Metrics()
-				report, err := json.Marshal(got)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if got.APIReady || !strings.Contains(got.LastError, "readiness timed out") || !strings.Contains(got.LastError, "Check the node agent service log") || strings.Contains(string(report), sentinel) {
-					t.Fatalf("expected actionable native readiness timeout without private output, got %+v", got)
-				}
-				excerpt := journal.String()
-				if replaced {
-					if excerpt != "" {
-						t.Error("reported an excerpt from an unsuitable capture path")
-					}
-				} else if !strings.Contains(excerpt, `\x1b[2J`+sentinel+`\n`) || strings.Contains(excerpt, "old detail") || strings.ContainsRune(excerpt, '\x1b') || len(excerpt) > 4300 {
-					t.Errorf("unexpected local timeout excerpt (length %d)", len(excerpt))
-				}
-			})
-		})
-	}
+	checkNativeStrataTimeout(t, nil)
+}
+
+func checkNativeStrataTimeout(t *testing.T, replaceCapture func(string) error) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		const model = "qwen4-35b-a3b:Compact"
+		p := strataProfileFixture(t, model, `{"modelRef":"qwen4-35b-a3b:Compact","bindPort":4600}`)
+		launches := make(chan strataLaunch, 1)
+		manager := managerWithStrataFixture(t, p, "component:strata-q4-lite/strata-q4-lite", []string{"--model", "Compact.strata"}, false, launches)
+		var journal strings.Builder
+		manager.nativeLog = &journal
+		ctx, cancel := context.WithTimeout(context.Background(), 46*time.Minute)
+		defer cancel()
+		if err := manager.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		launch := waitForStrataLaunch(t, ctx, launches) // Control never publishes a ready record.
+		path := filepath.Join(filepath.Dir(strataArg(launch.argv, "--profile")), "engine.log")
+		const sentinel = "private native failure"
+		if err := os.WriteFile(path, []byte("old detail\n"+strings.Repeat("x", 4096)+"\x1b[2J"+sentinel+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if replaceCapture != nil {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := replaceCapture(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		time.Sleep(45*time.Minute + time.Second)
+		synctest.Wait()
+		got := manager.Metrics()
+		report, err := json.Marshal(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.APIReady || !strings.Contains(got.LastError, "readiness timed out") || !strings.Contains(got.LastError, "Check the node agent service log") || strings.Contains(string(report), sentinel) {
+			t.Fatalf("expected actionable native readiness timeout without private output, got %+v", got)
+		}
+		excerpt := journal.String()
+		if replaceCapture != nil {
+			if excerpt != "" {
+				t.Error("reported an excerpt from an unsuitable capture path")
+			}
+		} else if !strings.Contains(excerpt, `\x1b[2J`+sentinel+`\n`) || strings.Contains(excerpt, "old detail") || strings.ContainsRune(excerpt, '\x1b') || len(excerpt) > 4300 {
+			t.Errorf("unexpected local timeout excerpt (length %d)", len(excerpt))
+		}
+	})
 }
