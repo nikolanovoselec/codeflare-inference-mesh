@@ -9,6 +9,7 @@ import { createTokenRecord, hashToken } from './auth'
 import { describe, expect, it } from 'vitest'
 import { buildCustomProfile } from './profiles'
 import { nodeFixture } from './test-helpers'
+import type { NodeMetrics } from './types'
 
 describe('control-plane API: node listing and lifecycle', () => {
   it('REQ-API-002 exposes per-node runtime install status to automation callers', async () => {
@@ -168,6 +169,30 @@ describe('control-plane API: node listing and lifecycle', () => {
     const current = (await store.listProfiles()).find((p) => p.id === profile.id)!
     expect(await store.setProfileIfCurrent({ ...current, version: 15 }, current)).toBe(true)
     expect(await detail()).not.toHaveProperty('strataDecodeSamples')
+  })
+
+  it('REQ-OBS-017 omits malformed stored decode observations without breaking serving projections', async () => {
+    const { router, store } = routerFixture()
+    const profile = { ...buildCustomProfile({ modelRef: 'qwen4-35b-a3b:Compact', split: false, runtime: 'strata', strata: { modelRef: 'qwen4-35b-a3b:Compact', contextWindow: 280576, bindPort: 4600 }, existing: [] }), active: true, rolloutPercent: 100, version: 14 }
+    expect(await store.setProfile(profile)).toBe(true)
+    const key = await mintKey(router)
+    const node = nodeFixture({ runtime: 'strata', runtimeModel: profile.upstreamModel, publicModels: profile.publicAliases, activeProfileIds: [profile.id] })
+    const metrics = { runtimeKind: 'strata', runtimeState: 'ready', activeRequests: 0, apiReady: true, loadedProfileId: profile.id, loadedProfileVersion: 14, platform: 'linux', cudaAvailable: true, readyModels: [profile.upstreamModel], strataContextWindow: 327680 }
+    const routes = ['/api/v1/nodes/node-a', '/api/v1/nodes', '/api/v1/status?detail=full']
+    type Projection = { id: string; displayStatus: string; metrics: Record<string, unknown> }
+    for (const legacy of [{ observedAt: node.lastSeenAt, gpuUtilPercent: 10 }, [null], [{ observedAt: node.lastSeenAt, raw: 'private' }], false]) {
+      // Older heartbeat validation passed through unknown fields to storage.
+      await store.upsertNode({ ...node, metrics: { ...metrics, strataDecodeSamples: legacy } as unknown as NodeMetrics })
+      for (const path of routes) {
+        const res = await router(new Request(`https://router.test${path}`, { headers: bearer(key.token) }))
+        expect(res.status, path).toBe(200)
+        const body = await res.json() as { node?: Projection; nodes?: Projection[] | { total: number; online: number }; details?: { nodes: Projection[] } }
+        const list = body.details?.nodes ?? (Array.isArray(body.nodes) ? body.nodes : [])
+        const projected = body.node ?? list.find((n) => n.id === node.id)
+        expect(projected).toMatchObject({ id: node.id, displayStatus: 'Serving', metrics })
+        expect(projected?.metrics).not.toHaveProperty('strataDecodeSamples')
+      }
+    }
   })
 
   it('REQ-API-002 REQ-ADM-030 deactivates and reactivates a node over the automation API', async () => {

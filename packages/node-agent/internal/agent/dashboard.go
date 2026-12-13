@@ -31,6 +31,7 @@ func DashboardHandler(status func() DashboardStatus, controllers ...RuntimeContr
 		w.Header().Set("content-type", "application/json")
 		safe := status()
 		safe.Config = RedactedConfig(safe.Config)
+		safe.Metrics.StrataDecodeSamples = nil
 		_ = json.NewEncoder(w).Encode(safe)
 	})
 	mux.HandleFunc("/api/runtime/start", runtimeAction(status, controllers, func(ctx context.Context, controller RuntimeController) error { return controller.Start(ctx) }))

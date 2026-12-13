@@ -284,7 +284,7 @@ function validStrataPlacement(raw: unknown): boolean {
   return !count(p.nonVramExperts) || !count(p.ssdExperts) || p.ssdExperts <= p.nonVramExperts
 }
 
-function validStrataDecodeSamples(raw: unknown): boolean {
+export function validStrataDecodeSamples(raw: unknown): boolean {
   if (!Array.isArray(raw) || raw.length < 1 || raw.length > 12) return false
   let previous = 0
   for (const item of raw as unknown[]) {

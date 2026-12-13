@@ -31,6 +31,9 @@ func (o *strataDecodeObservations) observe(now time.Time, generation *int, rawLi
 		*o = strataDecodeObservations{generation: *generation}
 	}
 	at := now.UnixMilli()
+	if len(o.samples) != 0 && at < o.samples[len(o.samples)-1].ObservedAt {
+		o.samples = nil
+	}
 	first := 0
 	for first < len(o.samples) && at-o.samples[first].ObservedAt > 45_000 {
 		first++

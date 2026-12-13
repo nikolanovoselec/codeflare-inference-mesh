@@ -428,9 +428,11 @@ This domain covers response metadata, admin status, node metrics, mesh health, a
 
 **Acceptance Criteria:**
 
-1. The agent reports a bounded recent window of timestamped native Strata generation observations with verified GPU utilization, GPU PCIe receive rate, or host disk read rate. Missing values are omitted and do not affect readiness. <!-- @impl: packages/node-agent/internal/agent/strata_decode.go::observe --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS017StrataDecodeSamplesFollowReadyEngine) -->
+1. The agent reports a bounded recent window of timestamped native Strata generation observations with verified GPU utilization, GPU PCIe receive rate, or host disk read rate. It preserves observed zero and omits unavailable readings without affecting readiness. A backward clock step starts a new window. <!-- @impl: packages/node-agent/internal/agent/strata_decode.go::observe --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS017StrataDecodeSamplesFollowReadyEngine) --> <!-- @test: packages/node-agent/internal/agent/strata_decode_test.go (TestREQOBS017StrataDecodeResumesAfterClockRollback) -->
 2. Observations do not carry across a loss of readiness or engine generation change. <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::serveStrata --> <!-- @impl: packages/node-agent/internal/agent/strata_decode.go::observe --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS017StrataDecodeSamplesFollowReadyEngine) -->
-3. Mesh accepts optional typed observations on ready Strata heartbeats and exposes only fresh observations of a serving assignment in authenticated automation node projections. It rejects malformed observations and does not expose them through console status. <!-- @impl: packages/router-worker/src/handlers/node-protocol.ts::validStrataDecodeSamples --> <!-- @impl: packages/router-worker/src/handlers/status.ts::toApiNode --> <!-- @impl: packages/router-worker/src/handlers/status.ts::handleAdminStatus --> <!-- @test: packages/router-worker/src/router-api-nodes.test.ts (REQ-OBS-017 bounds decode observations to fresh authenticated serving projections) -->
+3. Mesh accepts optional typed observations on ready Strata heartbeats and rejects malformed observations. <!-- @impl: packages/router-worker/src/handlers/node-protocol.ts::validNodeMetrics --> <!-- @impl: packages/router-worker/src/handlers/node-protocol.ts::validStrataDecodeSamples --> <!-- @test: packages/router-worker/src/router-api-nodes.test.ts (REQ-OBS-017 bounds decode observations to fresh authenticated serving projections) -->
+4. Authenticated automation node projections expose only fresh observations of a serving assignment. Incompatible stored observations are omitted without affecting the rest of the response. <!-- @impl: packages/router-worker/src/handlers/status.ts::toApiNode --> <!-- @test: packages/router-worker/src/router-api-nodes.test.ts (REQ-OBS-017 bounds decode observations to fresh authenticated serving projections) --> <!-- @test: packages/router-worker/src/router-api-nodes.test.ts (REQ-OBS-017 omits malformed stored decode observations without breaking serving projections) -->
+5. Router console status and node-local dashboard status omit decode observations. <!-- @impl: packages/router-worker/src/handlers/status.ts::handleAdminStatus --> <!-- @impl: packages/node-agent/internal/agent/dashboard.go::DashboardHandler --> <!-- @test: packages/router-worker/src/router-api-nodes.test.ts (REQ-OBS-017 bounds decode observations to fresh authenticated serving projections) --> <!-- @test: packages/node-agent/internal/agent/agent_node_test.go (TestREQOBS017DashboardOmitsStrataDecodeSamples) -->
 
 **Constraints:** [CON-RUNTIME-001](constraints.md#con-runtime-001-runtime-boundaries)
 
@@ -438,7 +440,7 @@ This domain covers response metadata, admin status, node metrics, mesh health, a
 
 **Dependencies:** None.
 
-**Verification:** Automated: [Native manager](../../packages/node-agent/internal/agent/strata_manager_test.go), [Nodes API](../../packages/router-worker/src/router-api-nodes.test.ts).
+**Verification:** Automated: [Native manager](../../packages/node-agent/internal/agent/strata_manager_test.go), [Clock rollback](../../packages/node-agent/internal/agent/strata_decode_test.go), [Nodes API](../../packages/router-worker/src/router-api-nodes.test.ts), [Dashboard status](../../packages/node-agent/internal/agent/agent_node_test.go)
 
 **Status:** Planned
 

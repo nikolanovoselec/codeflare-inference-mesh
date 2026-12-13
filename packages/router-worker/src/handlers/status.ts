@@ -1,7 +1,7 @@
 /** The fleet picture the console and the automation API both read, and the settings that shape it. */
 import { desiredAgentVersion } from '../agent-versions'
 import { desiredRuntimeVersions, type RuntimeBinaryVersions } from '../runtime-versions'
-import { desiredRuntimeVersionsPayload } from './node-protocol'
+import { desiredRuntimeVersionsPayload, validStrataDecodeSamples } from './node-protocol'
 import { json, readJson } from '../http'
 import { listMeshes } from '../meshes'
 import { meshHealth } from '../mesh-state'
@@ -210,9 +210,10 @@ export function toApiNode(node: NodeRecord, runtimeVersions?: RuntimeBinaryVersi
     const { strataPlacement: _placement, ...otherMetrics } = metrics
     metrics = otherMetrics
   }
-  if (metrics?.strataDecodeSamples) {
+  if (metrics?.strataDecodeSamples !== undefined) {
     const { strataDecodeSamples, ...otherMetrics } = metrics
-    const samples = readiness && node.runtime === 'strata' && displayStatus === 'Serving'
+    // Older heartbeat validators could persist incompatible values for this key.
+    const samples = readiness && node.runtime === 'strata' && displayStatus === 'Serving' && validStrataDecodeSamples(strataDecodeSamples)
       ? strataDecodeSamples.filter(({ observedAt }) => observedAt <= readiness.now && readiness.now - observedAt <= 45_000)
       : []
     metrics = samples.length ? { ...otherMetrics, strataDecodeSamples: samples } : otherMetrics
