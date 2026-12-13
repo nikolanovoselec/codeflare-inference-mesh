@@ -728,8 +728,30 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
     expect(await saved()).toHaveProperty('experimentalJointPrefill', true)
     expect((await config(compact.id, { strata: { parallel: 2 } })).status).toBe(400)
     expect((await config(compact.id, { strata: { kv: 'fp16' } })).status).toBe(400)
+    expect((await config(compact.id, { name: 'Joint prefill experiment' })).status).toBe(200)
+    expect(await saved()).toHaveProperty('experimentalJointPrefill', true)
+    expect((await config(compact.id, { strata: { experimentalJointPrefill: false } })).status).toBe(200)
+    expect(await saved()).toHaveProperty('experimentalJointPrefill', false)
+    expect((await config(compact.id, { strata: { experimentalJointPrefill: true } })).status).toBe(200)
     expect((await config(compact.id, { strata: { experimentalJointPrefill: null } })).status).toBe(200)
     expect(await saved()).not.toHaveProperty('experimentalJointPrefill')
+  })
+
+  it.each(['inherited', 'explicit'] as const)('REQ-RUN-031: %s false does not block a compatible GGUF source change', async (mode) => {
+    const { create, config, list } = await setup()
+    const compact = await create({ modelRef: 'qwen4-35b-a3b:Compact', strata: { parallel: 4, kv: 'int8' } })
+    if (mode === 'inherited') {
+      expect((await config(compact.id, { strata: { experimentalJointPrefill: false } })).status).toBe(200)
+    }
+    const gguf = 'qwen4-35b-a3b:UD-IQ4_XS'
+    const edit = (value: object) => config(compact.id, { modelRef: gguf, strata: { parallel: 1, ...value } })
+    for (const invalid of [true, 'false']) {
+      expect((await edit({ experimentalJointPrefill: invalid })).status).toBe(400)
+    }
+    expect((await edit(mode === 'explicit' ? { experimentalJointPrefill: false } : {})).status).toBe(200)
+    const saved = (await list()).find(model => model.id === compact.id)
+    expect(saved).toMatchObject({ modelRef: gguf, strata: { modelRef: gguf, parallel: 1 } })
+    expect(saved?.strata).not.toHaveProperty('experimentalJointPrefill')
   })
 
   it('REQ-RUN-026: does not carry saved artifact paths and revision to a different source without explicit edits', async () => {

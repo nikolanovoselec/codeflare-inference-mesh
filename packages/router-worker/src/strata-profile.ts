@@ -141,6 +141,7 @@ export function resolveStrataSettings(input: {
     }
     const candidate = patch === undefined ? saved : patch
     if (!rule.sources.includes(source)) {
+      if (key === 'experimentalJointPrefill' && candidate === false) continue
       if (candidate != null && !auto(candidate)) return { error: `invalid_${key}` }
       continue
     }
