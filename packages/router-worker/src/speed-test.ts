@@ -164,6 +164,19 @@ export interface SpeedStreamObservation {
   finishReason?: string
   done?: boolean
   capped?: boolean
+  cacheTokens?: number
+  cacheInvalid?: boolean
+}
+
+function observeCache(observation: SpeedStreamObservation, usage?: Record<string, unknown>, timings?: Record<string, unknown>) {
+  const details = usage?.prompt_tokens_details
+  if (details !== undefined && (!details || typeof details !== 'object' || Array.isArray(details))) observation.cacheInvalid = true
+  for (const n of [timings?.cache_n, (details as { cached_tokens?: unknown } | undefined)?.cached_tokens]) {
+    if (n === undefined) continue
+    if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0 || (observation.cacheTokens !== undefined && observation.cacheTokens !== n)) {
+      observation.cacheInvalid = true
+    } else observation.cacheTokens = n
+  }
 }
 
 export async function measureSpeedStream(
@@ -204,12 +217,10 @@ export async function measureSpeedStream(
       break
     }
     if (chunk.done) break
-    if (maxWireBytes !== undefined && (wireBytes += chunk.value.byteLength) > maxWireBytes) {
-      if (observation) observation.capped = true
-      void reader.cancel().catch(() => undefined)
-      break
-    }
-    buffered += decoder.decode(chunk.value, { stream: true })
+    const bytes = chunk.value
+    const take = maxWireBytes === undefined ? bytes.byteLength : Math.min(bytes.byteLength, maxWireBytes - wireBytes)
+    wireBytes += take
+    buffered += decoder.decode(bytes.subarray(0, take), { stream: true })
     const lines = buffered.split('\n')
     buffered = lines.pop() ?? ''
     for (const raw of lines) {
@@ -217,12 +228,16 @@ export async function measureSpeedStream(
       if (!line.startsWith('data:')) continue
       const data = line.slice(5).trim()
       if (data === '[DONE]') {
-        if (observation) observation.done = true
+        if (observation) {
+          observation.done = true
+          break
+        }
         continue
       }
       if (!data) continue
       try {
         const parsed = JSON.parse(data) as { choices?: Array<{ delta?: { content?: string; reasoning_content?: string }; finish_reason?: unknown }>; usage?: Record<string, unknown>; timings?: Record<string, unknown> }
+        if (observation) observeCache(observation, parsed.usage, parsed.timings)
         if (parsed.usage) usage = parsed.usage
         if (parsed.timings) upstreamTimings = parsed.timings
         const reason = parsed.choices?.[0]?.finish_reason
@@ -240,6 +255,12 @@ export async function measureSpeedStream(
       } catch {
         // Ignore keep-alives and non-OpenAI SSE lines.
       }
+      if (observation && outputChars > maxOutputChars) break
+    }
+    if (observation && (take < bytes.byteLength || outputChars > maxOutputChars || observation.done)) {
+      if (take < bytes.byteLength || outputChars > maxOutputChars) observation.capped = true
+      void reader.cancel().catch(() => undefined)
+      break
     }
   }
   const reportedPromptTokens = usageNumber(usage, 'prompt_tokens')

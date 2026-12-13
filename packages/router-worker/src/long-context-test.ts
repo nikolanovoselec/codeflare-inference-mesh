@@ -23,15 +23,6 @@ interface StreamResult extends Partial<Pick<SpeedTestMeasurement, 'timingsMs' | 
   limitExceeded?: boolean
 }
 
-function observedCache(measured: SpeedTestMeasurement): number | undefined {
-  const details = measured.usage?.prompt_tokens_details
-  if (details !== undefined && (!details || typeof details !== 'object' || Array.isArray(details))) return
-  const measurements = [measured.upstreamTimings?.cache_n, (details as { cached_tokens?: unknown } | undefined)?.cached_tokens]
-    .filter(n => n !== undefined)
-  const first = measurements[0]
-  if (typeof first === 'number' && Number.isSafeInteger(first) && first >= 0 && measurements.every(n => n === first)) return first
-}
-
 function optionsOf(raw: unknown) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return
   const { promptChars, streams, ...other } = raw as Record<string, unknown>
@@ -63,6 +54,8 @@ export async function runLongContextTest(deps: InferenceDeps, request: Request, 
   const admissionHeaders = approvedNodeHeaders(new Headers(), upstreamToken, requestId)
   admissionHeaders.set('x-inference-mesh-batch', batchId)
   admissionHeaders.set('x-inference-mesh-batch-streams', String(streams))
+  admissionHeaders.set('x-inference-mesh-batch-profile', profile.id)
+  admissionHeaders.set('x-inference-mesh-batch-version', String(profile.version))
   const admissionUrl = meshUrl(node, '/internal/long-context', deps.env)
   const reserve = async (method: 'PUT' | 'DELETE') => {
     const response = await deps.mesh.fetch(admissionUrl, { method, headers: admissionHeaders, redirect: 'manual', signal: AbortSignal.timeout(10_000) })
@@ -109,7 +102,7 @@ export async function runLongContextTest(deps: InferenceDeps, request: Request, 
         return failed(upstream.status)
       }
       const measured = await measureSpeedStream(upstream.body, start, 0, DEADLINE_MS - (start - startedAt), MAX_OUTPUT_CHARS, observation, MAX_SSE_BYTES)
-      const cache = observedCache(measured)
+      const cache = observation.cacheInvalid ? undefined : observation.cacheTokens
       const timedOut = measured.timedOut || batch.signal.aborted
       return {
         requestId: streamId, status: upstream.status, timedOut,
@@ -117,7 +110,11 @@ export async function runLongContextTest(deps: InferenceDeps, request: Request, 
         ...(observation.finishReason ? { finishReason: observation.finishReason } : {}),
         ...timing(),
         ...(observation.capped ? { limitExceeded: true } : {}),
-        timingsMs: measured.timingsMs, tokens: measured.tokens, throughput: measured.throughput,
+        tokens: measured.tokens,
+        ...(observation.firstContentAt === undefined ? {} : {
+          timingsMs: measured.timingsMs,
+          ...(!measured.tokens.promptEstimated && !measured.tokens.completionEstimated ? { throughput: measured.throughput } : {})
+        }),
         ...(cache !== undefined ? { cacheTokens: cache } : {})
       }
     } catch {

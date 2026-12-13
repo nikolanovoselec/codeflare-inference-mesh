@@ -7,14 +7,16 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
 
 type activeRequestGeneration struct {
-	mu    sync.Mutex
-	value int
-	batch *proxyBatch
+	mu      sync.Mutex
+	value   int
+	batch   *proxyBatch
+	retired bool
 }
 
 type ActiveCounter struct {
@@ -60,7 +62,14 @@ func (c *ActiveCounter) Begin() func() {
 // Reset starts request accounting for a replacement runtime. Existing handlers
 // retain their old generation, so their deferred completions remain isolated.
 func (c *ActiveCounter) Reset() {
-	c.current.Store(&activeRequestGeneration{})
+	if prior := c.current.Swap(&activeRequestGeneration{}); prior != nil {
+		prior.mu.Lock()
+		prior.retired = true
+		if prior.batch != nil {
+			prior.batch.cancel()
+		}
+		prior.mu.Unlock()
+	}
 }
 
 func (c *ActiveCounter) Value() int {
@@ -105,23 +114,53 @@ func ProxyHandler(targetInput any, upstreamToken string, counters ...*ActiveCoun
 			return
 		}
 		batchID := req.Header.Get(proxyBatchHeader)
+		var targetText string
 		if generation != nil {
-			finish, expires := generation.admit(batchID, time.Now())
+			finish, lease := generation.admit(batchID, time.Now())
 			if finish == nil {
 				http.Error(w, "node_reserved_or_batch_not_admitted", http.StatusConflict)
 				return
 			}
 			defer finish()
-			if !expires.IsZero() {
-				ctx, cancel := context.WithDeadline(req.Context(), expires)
+			if lease != nil {
+				// Parent the upstream call to the verified runtime lease so
+				// revocation cancels the forwarding context synchronously.
+				parent := lease.ctx
+				if server := req.Context().Value(http.ServerContextKey); server != nil {
+					parent = context.WithValue(parent, http.ServerContextKey, server)
+				}
+				ctx, cancel := context.WithCancel(parent)
 				defer cancel()
+				stop := context.AfterFunc(req.Context(), cancel)
+				defer stop()
+				if ctx.Err() != nil || req.Context().Err() != nil {
+					http.Error(w, "batch_not_admitted", http.StatusConflict)
+					return
+				}
+				response := http.NewResponseController(w)
+				if err := response.SetWriteDeadline(lease.expires); err != nil {
+					http.Error(w, "batch_write_deadline_unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				defer response.SetWriteDeadline(time.Time{})
+				if ctx.Err() != nil || req.Context().Err() != nil {
+					http.Error(w, "batch_not_admitted", http.StatusConflict)
+					return
+				}
 				req = req.WithContext(ctx)
+				targetText = lease.target.URL
 			}
 		} else if batchID != "" {
 			http.Error(w, "batch_admission_unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		targetText := strings.TrimRight(provider.TargetURL(), "/")
+		if batchID == "" {
+			targetText = strings.TrimRight(provider.TargetURL(), "/")
+		}
+		if generation != nil && counters[0].generation() != generation {
+			http.Error(w, "runtime_replaced", http.StatusServiceUnavailable)
+			return
+		}
 		if targetText == "" {
 			http.Error(w, "runtime_unavailable", http.StatusServiceUnavailable)
 			return
@@ -159,7 +198,7 @@ func targetProvider(input any) (RuntimeTargetProvider, error) {
 func filterRuntimeHeaders(headers http.Header) {
 	for name := range headers {
 		lower := strings.ToLower(name)
-		if lower == "authorization" || lower == "x-api-key" || lower == proxyBatchHeader || lower == proxyBatchStreamsHeader || strings.HasPrefix(lower, "cf-") || strings.Contains(lower, "api-token") {
+		if lower == "authorization" || lower == "x-api-key" || lower == proxyBatchHeader || strings.HasPrefix(lower, proxyBatchHeader+"-") || strings.HasPrefix(lower, "cf-") || strings.Contains(lower, "api-token") {
 			delete(headers, name)
 		}
 	}

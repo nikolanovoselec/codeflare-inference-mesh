@@ -3,7 +3,7 @@ import { buildCustomProfile } from './profiles'
 import { bearer, mintKey, routerFixture } from './router-test-support'
 import { nodeFixture } from './test-helpers'
 
-type Evidence = { noDone?: boolean; noUsage?: boolean; completion?: number; cache?: unknown; timingCache?: unknown; oversized?: boolean; disconnect?: boolean; denied?: boolean }
+type Evidence = { earlyDone?: boolean; earlierCache?: number; quiet?: boolean; crossing?: boolean;  noDone?: boolean; noUsage?: boolean; completion?: number; cache?: unknown; timingCache?: unknown; oversized?: boolean; disconnect?: boolean; denied?: boolean }
 
 async function fixture(promptTokens = 262144, complete = true, busy = false, overlap = true, evidence: Evidence = {}) {
   const model = 'qwen4-35b-a3b-compact'
@@ -13,19 +13,31 @@ async function fixture(promptTokens = 262144, complete = true, busy = false, ove
   const text = sse({ choices: [{ delta: { content: 'abc' } }] })
   const mesh = {
     fetch: async (_url: string, init: RequestInit) => {
-      if (new URL(_url).pathname === '/internal/long-context') return new Response(null, { status: evidence.denied ? 404 : 204 })
+      if (new URL(_url).pathname === '/internal/long-context') {
+        if (evidence.denied) return new Response(null, { status: 404 })
+        const headers = new Headers(init.headers)
+        if (init.method === 'PUT' && (headers.get('x-inference-mesh-batch-profile') !== profile.id || headers.get('x-inference-mesh-batch-version') !== String(profile.version))) {
+          return new Response(null, { status: 409 })
+        }
+        return new Response(null, { status: 204 })
+      }
       const body = JSON.parse(String(init.body))
       forwarded.push({ prompt: body.messages[0].content, maxTokens: body.max_tokens })
       const firstStream = forwarded.length === 1
       const offset = overlap ? 0 : (forwarded.length - 1) * 40
+      const timers: ReturnType<typeof setTimeout>[] = []
       return new Response(new ReadableStream<Uint8Array>({
+        cancel() { timers.forEach(clearTimeout) },
         start(controller) {
-          if (offset === 0) controller.enqueue(text)
-          else setTimeout(() => controller.enqueue(text), offset)
-          setTimeout(() => {
+          if (evidence.earlyDone) controller.enqueue(encoder.encode('data: [DONE]\n\n'))
+          if (evidence.earlierCache !== undefined) controller.enqueue(sse({ timings: { cache_n: evidence.earlierCache } }))
+          if (offset === 0 && !evidence.quiet && !(firstStream && evidence.crossing)) controller.enqueue(text)
+          else if (offset > 0) timers.push(setTimeout(() => controller.enqueue(text), offset))
+          timers.push(setTimeout(() => {
             if (firstStream && evidence.disconnect) { controller.error(new Error('upstream disconnected')); return }
             if (firstStream && evidence.oversized) { controller.enqueue(encoder.encode('x'.repeat(1_100_000))); controller.close(); return }
-            controller.enqueue(text)
+            if (firstStream && evidence.crossing) { controller.enqueue(encoder.encode(new TextDecoder().decode(text) + 'x'.repeat(1_100_000))); controller.close(); return }
+            if (!evidence.quiet) controller.enqueue(text)
             if (complete) {
               controller.enqueue(sse({ choices: [{ finish_reason: 'length' }],
                 ...(!evidence.noUsage ? { usage: { prompt_tokens: promptTokens, completion_tokens: evidence.completion ?? 512, prompt_tokens_details: evidence.cache === 'missing' ? {} : { cached_tokens: evidence.cache === undefined ? 0 : evidence.cache } } } : {}),
@@ -33,7 +45,7 @@ async function fixture(promptTokens = 262144, complete = true, busy = false, ove
               if (!evidence.noDone) controller.enqueue(encoder.encode('data: [DONE]\n\n'))
             }
             controller.close()
-          }, offset + (overlap ? 45 : 10))
+          }, offset + (overlap ? 45 : 10)))
         }
       }))
     }
@@ -62,6 +74,8 @@ describe('long-context speed test', () => {
 
   it('REQ-API-009 qualifies only observed four-stream long-context overlap', async () => {
     const { test, forwarded, store } = await fixture()
+    const prior = { ['compact']: { requestId: 'prior-speed-test', generationTokensPerSecond: 100 } }
+    await store.putConfig('last_speed_tests', prior)
     const res = await test(options)
     expect(res.status).toBe(200)
     const result = await res.json() as { results: unknown[]; overlapMs: number }
@@ -71,7 +85,7 @@ describe('long-context speed test', () => {
     expect(result.overlapMs).toBeGreaterThan(0)
     expect(forwarded.map(x => x.prompt.length)).toEqual(Array(4).fill(options.promptChars))
     expect(new Set(forwarded.map(x => x.prompt.slice(0, 100))).size).toBe(4)
-    expect(await store.getConfig('last_speed_tests')).toBeUndefined()
+    expect(await store.getConfig('last_speed_tests')).toEqual(prior)
   })
 
   it('REQ-API-009 returns calibration without qualifying a single stream', async () => {
@@ -102,6 +116,8 @@ describe('long-context speed test', () => {
   it('REQ-API-009 requires independent terminal, token and cache evidence', async () => {
     for (const [evidence, expected] of [
       [{ noDone: true }, { complete: false }],
+      [{ earlyDone: true }, { complete: false }],
+      [{ earlierCache: 1, timingCache: 0 }, { complete: true }],
       [{ noUsage: true, timingCache: 0 }, { complete: true, cacheTokens: 0, tokens: { promptEstimated: true, completionEstimated: true } }],
       [{ completion: 0 }, { complete: true, tokens: { completion: 0, completionEstimated: false } }],
       [{ cache: 2 }, { complete: true, cacheTokens: 2 }],
@@ -114,19 +130,27 @@ describe('long-context speed test', () => {
       expect(body).toMatchObject({ qualified: false })
       for (const row of body.results) {
         expect(row).toMatchObject(expected)
-        if ('cache' in evidence && (evidence.cache !== 2 || 'timingCache' in evidence)) expect(row).not.toHaveProperty('cacheTokens')
+        if ('earlierCache' in evidence || ('cache' in evidence && (evidence.cache !== 2 || 'timingCache' in evidence))) expect(row).not.toHaveProperty('cacheTokens')
       }
     }
   })
 
   it('REQ-API-009 bounds oversized streams and retains failure timing', async () => {
-    for (const evidence of [{ oversized: true }, { disconnect: true }]) {
+    for (const evidence of [{ oversized: true }, { disconnect: true }, { crossing: true }]) {
       const { test } = await fixture(262144, true, false, true, evidence)
       const body = await (await test(options)).json() as { results: unknown[] }
       expect(body).toMatchObject({ qualified: false })
-      expect(body.results[0]).toMatchObject({ complete: false, elapsedMs: expect.any(Number), firstContentMs: expect.any(Number), lastContentMs: expect.any(Number), ...(evidence.oversized ? { limitExceeded: true } : {}) })
+      expect(body.results[0]).toMatchObject({ complete: false, elapsedMs: expect.any(Number), firstContentMs: expect.any(Number), lastContentMs: expect.any(Number), ...(evidence.oversized || evidence.crossing ? { limitExceeded: true } : {}) })
       for (const row of body.results.slice(1)) expect(row).toMatchObject({ complete: true })
     }
+  })
+
+  it('REQ-API-009 omits content timings without observed content', async () => {
+    const { test } = await fixture(262144, true, false, true, { quiet: true })
+    const body = await (await test({ promptChars: 8192, streams: 1 })).json() as { results: unknown[] }
+    expect(body.results[0]).toMatchObject({ elapsedMs: expect.any(Number), tokens: { prompt: 262144 } })
+    expect(body.results[0]).not.toHaveProperty('timingsMs')
+    expect(body.results[0]).not.toHaveProperty('throughput')
   })
 
 })

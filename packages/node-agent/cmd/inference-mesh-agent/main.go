@@ -171,7 +171,7 @@ func runService(args []string) error {
   launchInitialRuntime(serviceCtx, loop, cfg, profile, claimBootstrap, startRuntimeForProfile)
  }
  dashboardControllers := []agent.RuntimeController{&currentRuntimeController{loop: loop}}
- proxy, err := agent.ProxyHandler(runtimeTargetFunc(loop.runtimeTarget), cfg.UpstreamToken, activeRequests)
+ proxy, err := agent.ProxyHandler(loop, cfg.UpstreamToken, activeRequests)
 	if err != nil {
 		return err
 	}

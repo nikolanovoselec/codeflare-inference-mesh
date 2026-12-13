@@ -531,7 +531,7 @@ Detailed status includes `details.nodes[].metrics.strataRecovery` when reported,
 
 ### POST /api/v1/speed-test
 
-An ordinary Speed Test runs a bounded synthetic prompt through the router's direct scheduling path, returns prompt-ingestion and generation throughput for automation, and stores the result keyed by the resolved profile id in the per-model Speed Test map returned by status endpoints. This bypasses AI Gateway and measures the Worker → node-agent → runtime leg. The synthetic prompt starts with a per-request nonce so raw ingestion is not dominated by prompt-cache reuse.
+An ordinary Speed Test runs a bounded synthetic prompt through the router's direct scheduling path, returns prompt-ingestion and generation throughput for automation, and stores non-timeout results keyed by the resolved profile id in the per-model Speed Test map returned by status endpoints. This bypasses AI Gateway and measures the Worker → node-agent → runtime leg. The synthetic prompt starts with a per-request nonce so raw ingestion is not dominated by prompt-cache reuse.
 
 ```http
 POST /api/v1/speed-test
@@ -541,13 +541,15 @@ POST /api/v1/speed-test
 
 **Origin check:** n/a (automation-key bearer path; Access-backed mutation guard does not apply).
 
-**Ordinary request body:** Optional JSON body. `model` selects the callable model and defaults to `codeflare-mesh`. `promptTokens` is clamped from `64` to `8192` and defaults to `2048`; `maxTokens` is clamped from `16` to `512` and defaults to `160`.
+**Request body:** Without `longContext`, the ordinary test accepts an optional JSON body. `model` selects the callable model and defaults to `codeflare-mesh`. `promptTokens` is clamped from `64` to `8192` and defaults to `2048`; `maxTokens` is clamped from `16` to `512` and defaults to `160`.
 
-**Ordinary response**
+**Response**
+
+Ordinary Speed Test:
 
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | Speed test completed. | `{ model, nodeId?, cacheTokens?, promptChars, requestedPromptTokens, requestedMaxTokens, timingsMs, tokens, throughput, chunks, outputChars, usage, upstreamTimings }`. `timingsMs` is end-to-end wall-clock; `throughput` prefers llama.cpp upstream timing fields when present (`upstreamTimings.prompt_per_second` / `predicted_per_second`) and otherwise falls back to wall-clock estimates. |
+| `200` | Speed test result, partial if the deadline elapsed. | `{ model, nodeId?, cacheTokens?, promptChars, requestedPromptTokens, requestedMaxTokens, timingsMs, tokens, throughput, chunks, outputChars, usage, upstreamTimings, timedOut }`. `timingsMs` is end-to-end wall-clock; `throughput` prefers llama.cpp upstream timing fields when present (`upstreamTimings.prompt_per_second` / `predicted_per_second`) and otherwise falls back to wall-clock estimates. |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
 | `404` | No profile matched the model. | `no-profile` error body. |
 | `502` | The selected node could not be reached over Mesh transport. | `node_unreachable` error body. |
@@ -559,7 +561,7 @@ POST /api/v1/speed-test
 
 **Long-context request.** Send an explicit model alias with `longContext: { "promptChars": 131072, "streams": 1 }`. `promptChars` accepts integers from 8,192 to 1,850,000; `streams` accepts `1` for calibration or `4` for qualification. Each stream has its own synthetic prompt, a 512-token output cap, a 1 MiB incoming SSE byte ceiling and a 32,768-character content ceiling. Character count is exact; token count depends on the runtime. Inference has a deadline of at most 15 minutes. This mode does not update ordinary Speed Test history. <!-- @impl: packages/router-worker/src/long-context-test.ts::runLongContextTest -->
 
-**Admission.** The selected four-slot native Strata INT8 profile must have room for 262,144 prompt tokens and the output cap. The router selects one eligible node from heartbeat data. Before dispatch, a compatible node proxy must also grant an exclusive reservation against its live idle request count. Competing inference is rejected while the reservation is held; cleanup or expiry closes admission and the node waits for admitted requests to drain. The private lease expires at 15 minutes even if the router cannot release it. <!-- @impl: packages/node-agent/internal/agent/proxy_batch.go::serveProxyBatch -->
+**Admission.** The selected four-slot native Strata INT8 profile must have room for 262,144 prompt tokens and the output cap. The router requires exactly one eligible candidate with both heartbeat request counts at zero. It does not try alternate nodes. The compatible proxy must then confirm the current Strata assignment and idle state before dispatch. Ordinary inference is excluded while the reservation is held. When ending the batch, the proxy waits for its handlers and checks runtime drain within the 15-minute lease. <!-- @impl: packages/node-agent/internal/agent/proxy_batch.go::serveProxyBatch -->
 
 | Status | Long-context outcome |
 | --- | --- |
@@ -567,10 +569,12 @@ POST /api/v1/speed-test
 | `400` | Missing model or invalid `longContext` options (`invalid_long_context_test`). |
 | `401` | No valid automation key. |
 | `404` | No matching callable profile (`no-profile`). |
-| `409` | The profile cannot serve this test (`long_context_profile_ineligible`), or there is not exactly one eligible node with idle admission (`long_context_requires_one_idle_node`). |
+| `409` | The profile cannot serve this test (`long_context_profile_ineligible`), or the unique-candidate, heartbeat idle, or live admission check rejects the batch (`long_context_requires_one_idle_node`). |
 | `503` | Live admission is unavailable, including on an older node agent (`long_context_admission_unavailable`). |
 
-**Measurement.** The result includes `requestId`, `model`, `nodeId`, `profileId`, `profileVersion` (selected ready assignment), `promptChars`, `streams`, `targetPromptTokens`, `maxTokens`, `overlapMs`, `qualified`, and `results`. Each stream reports `requestId`, `status`, `complete`, `timedOut`, and `elapsedMs`, including on failure. Where measured, a stream also reports `timingsMs`, `tokens`, and `throughput`. Counts marked with `tokens.promptEstimated` or `tokens.completionEstimated` are diagnostic estimates only. `limitExceeded: true` marks an incomplete stream stopped by an output ceiling. `cacheTokens`, `finishReason`, `firstContentMs` and `lastContentMs` appear only when observed; content offsets are relative to batch start at the router. A missing, invalid or conflicting cache measurement is not a verified zero.
+**Measurement.** The result includes `requestId`, `model`, `nodeId`, `profileId`, `profileVersion` (the revision verified at admission), `promptChars`, `streams`, `targetPromptTokens`, `maxTokens`, `overlapMs`, `qualified`, and `results`. Each stream reports `requestId`, `status`, `complete`, `timedOut`, and `elapsedMs`, including on failure. When parsing returns a measurement, the row includes `tokens`, plus router wall-clock `timingsMs` if content was observed. `throughput` requires observed content and measured token counts. It prefers upstream rates and otherwise derives rates from elapsed times.
+
+Counts marked with `tokens.promptEstimated` or `tokens.completionEstimated` are diagnostic estimates only. `limitExceeded: true` marks an incomplete stream stopped by the incoming SSE byte ceiling or decoded content ceiling. `cacheTokens`, `finishReason`, `firstContentMs` and `lastContentMs` appear only when observed; content offsets are relative to batch start at the router. A missing, invalid or conflicting cache measurement is not a verified zero. Measurements after the stream terminator are ignored. <!-- @impl: packages/router-worker/src/speed-test.ts::measureSpeedStream -->
 
 **Qualification.** A passing batch has four complete streams, at least 262,144 measured input tokens each, an observed `cacheTokens: 0` and positive measured output in every stream. `overlapMs` is the interval common to all router-observed content spans, or zero when absent. A pass requires positive overlap. `aggregateTokensPerSecond` is returned on a pass and divides total output by the first-to-last content span across the batch; it is not a solo decode rate. ([REQ-API-009](../../sdd/spec/control-plane-api.md#req-api-009-programmatic-speed-test))
 

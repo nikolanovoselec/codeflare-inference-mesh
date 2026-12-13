@@ -34,6 +34,8 @@ type StrataManager struct {
  nativeLog io.Writer
  client *http.Client
  lifetime *strataLifetime
+ batchContext context.Context
+ cancelBatchContext context.CancelFunc
  state,lastError string
  live NodeMetrics
  compatible *bool
@@ -191,6 +193,10 @@ func (m *StrataManager) Metrics()NodeMetrics{
 }
 
 func (m *StrataManager) clearReady(){
+ if m.cancelBatchContext != nil {
+  m.cancelBatchContext()
+  m.batchContext, m.cancelBatchContext = nil, nil
+ }
  m.live=NodeMetrics{StrataReleaseVersion:m.live.StrataReleaseVersion, StrataControlVersion:m.live.StrataControlVersion, StrataEngineVersion:m.live.StrataEngineVersion, StrataRecovery:m.live.StrataRecovery}
 }
 

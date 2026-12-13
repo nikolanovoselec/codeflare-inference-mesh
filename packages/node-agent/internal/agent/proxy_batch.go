@@ -1,8 +1,10 @@
 package agent
 
 import (
+	"context"
 	"encoding/hex"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -12,21 +14,77 @@ const (
 	proxyBatchHeader        = "x-inference-mesh-batch"
 	proxyBatchStreamsHeader = "x-inference-mesh-batch-streams"
 	proxyBatchLifetime      = 15 * time.Minute
+	proxyBatchProbeTimeout  = 2 * time.Second
 )
 
-type proxyBatch struct {
-	id        string
-	expires   time.Time
-	remaining int
+// LongContextTarget identifies one live Strata assignment. Revoking readiness
+// cancels Context, even when a replacement reuses the same address.
+type LongContextTarget struct {
+	URL     string
+	Context context.Context
+	Idle    func(context.Context) (bool, error)
 }
 
-// The exclusive gate and ordinary request count share one generation lock.
-// A released or expired reservation cannot admit more requests. Keep ordinary
-// traffic out until all admitted handlers have returned, including after abort.
+type longContextProvider interface {
+	LongContextTarget(profileID string, version int) (LongContextTarget, bool)
+}
+
+type proxyBatch struct {
+	id         string
+	target     LongContextTarget
+	ctx        context.Context
+	cancel     context.CancelFunc
+	expires    time.Time
+	remaining int
+	ready      bool
+	started    bool
+	draining   bool
+}
+
+// All callers hold the same generation lock as ordinary request admission.
+// A completed or revoked batch cannot accept more requests. Once its proxy
+// handlers exit, wait for the runtime as well, but never beyond the lease.
 func (g *activeRequestGeneration) pruneBatchLocked(now time.Time) {
-	if g.batch != nil && g.value == 0 && (g.batch.remaining == 0 || !now.Before(g.batch.expires)) {
+	b := g.batch
+	if b == nil || g.value != 0 {
+		return
+	}
+	if !now.Before(b.expires) || b.ctx.Err() != nil || (b.remaining == 0 && !b.started) {
+		g.batch = nil
+		b.cancel()
+		return
+	}
+	if b.remaining == 0 && !b.draining {
+		b.draining = true
+		go g.drainBatch(b)
+	}
+}
+
+func (g *activeRequestGeneration) drainBatch(b *proxyBatch) {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for b.ctx.Err() == nil {
+		idle, err := probeBatchIdle(b.ctx, b.target)
+		if idle && err == nil {
+			break
+		}
+		select {
+		case <-b.ctx.Done():
+		case <-ticker.C:
+		}
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.batch == b {
 		g.batch = nil
 	}
+	b.cancel()
+}
+
+func probeBatchIdle(ctx context.Context, target LongContextTarget) (bool, error) {
+	probe, cancel := context.WithTimeout(ctx, proxyBatchProbeTimeout)
+	defer cancel()
+	return target.Idle(probe)
 }
 
 func (g *activeRequestGeneration) beginLocked() func() {
@@ -39,33 +97,35 @@ func (g *activeRequestGeneration) beginLocked() func() {
 	})
 }
 
-func (g *activeRequestGeneration) admit(id string, now time.Time) (func(), time.Time) {
+func (g *activeRequestGeneration) admit(id string, now time.Time) (func(), *proxyBatch) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.pruneBatchLocked(now)
+	if g.retired {
+		return nil, nil
+	}
 	if g.batch == nil && id == "" {
-		return g.beginLocked(), time.Time{}
+		return g.beginLocked(), nil
 	}
-	if g.batch == nil || id != g.batch.id || g.batch.remaining == 0 || !now.Before(g.batch.expires) {
-		return nil, time.Time{}
+	b := g.batch
+	if b == nil || !b.ready || id != b.id || b.remaining == 0 || !now.Before(b.expires) || b.ctx.Err() != nil {
+		return nil, nil
 	}
-	g.batch.remaining--
-	return g.beginLocked(), g.batch.expires
+	b.remaining--
+	b.started = true
+	return g.beginLocked(), b
 }
 
-// serveProxyBatch runs only after the same authenticated private proxy gate as
-// inference. It neither forwards a request nor accepts a client-defined lease.
+// serveProxyBatch runs behind the same private bearer gate as inference.
+// Reserve before probing runtime idleness, so a concurrent ordinary request
+// cannot enter between the live probe and the first synthetic stream.
 func serveProxyBatch(w http.ResponseWriter, r *http.Request, g *activeRequestGeneration, provider RuntimeTargetProvider) {
 	if r.Method != http.MethodPut && r.Method != http.MethodDelete {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
 	id := r.Header.Get(proxyBatchHeader)
-	if len(id) != 32 {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := hex.DecodeString(id); err != nil {
+	if _, err := hex.DecodeString(id); len(id) != 32 || err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -73,37 +133,67 @@ func serveProxyBatch(w http.ResponseWriter, r *http.Request, g *activeRequestGen
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	streams := 0
-	if r.Method == http.MethodPut {
-		switch r.Header.Get(proxyBatchStreamsHeader) {
-		case "1":
-			streams = 1
-		case "4":
-			streams = 4
-		default:
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		if provider.TargetURL() == "" {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	now := time.Now()
-	g.pruneBatchLocked(now)
 	if r.Method == http.MethodDelete {
+		g.mu.Lock()
 		if g.batch != nil && g.batch.id == id {
 			g.batch.remaining = 0
-			g.pruneBatchLocked(now)
+			g.pruneBatchLocked(time.Now())
 		}
-	} else {
-		if r.Context().Err() != nil || g.value != 0 || g.batch != nil {
-			w.WriteHeader(http.StatusConflict)
-			return
-		}
-		g.batch = &proxyBatch{id: id, expires: now.Add(proxyBatchLifetime), remaining: streams}
+		g.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+		return
 	}
+	version, err := strconv.Atoi(r.Header.Get(proxyBatchHeader + "-version"))
+	profile := r.Header.Get(proxyBatchHeader + "-profile")
+	streams, streamErr := strconv.Atoi(r.Header.Get(proxyBatchStreamsHeader))
+	if err != nil || version < 1 || profile == "" || streamErr != nil || (streams != 1 && streams != 4) {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	p, ok := provider.(longContextProvider)
+	if !ok {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	target, ok := p.LongContextTarget(profile, version)
+	if !ok || target.Context == nil || target.Idle == nil || target.URL == "" || target.Context.Err() != nil {
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
+	now := time.Now()
+	g.mu.Lock()
+	g.pruneBatchLocked(now)
+	if g.retired || r.Context().Err() != nil || g.value != 0 || g.batch != nil {
+		g.mu.Unlock()
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
+	expires := now.Add(proxyBatchLifetime)
+	ctx, cancel := context.WithDeadline(target.Context, expires)
+	b := &proxyBatch{id: id, target: target, ctx: ctx, cancel: cancel, expires: expires, remaining: streams}
+	g.batch = b
+	g.mu.Unlock()
+
+	probeCtx, stopProbe := context.WithCancel(ctx)
+	stopOnDisconnect := context.AfterFunc(r.Context(), stopProbe)
+	idle, probeErr := probeBatchIdle(probeCtx, target)
+	stopOnDisconnect()
+	stopProbe()
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.batch != b || b.remaining == 0 || g.retired || ctx.Err() != nil || r.Context().Err() != nil || !idle || probeErr != nil {
+		if g.batch == b {
+			g.batch = nil
+		}
+		cancel()
+		if probeErr != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		} else {
+			w.WriteHeader(http.StatusConflict)
+		}
+		return
+	}
+	b.ready = true
 	w.WriteHeader(http.StatusNoContent)
 }

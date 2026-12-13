@@ -115,19 +115,19 @@ This domain covers the local cross-platform service that registers nodes, proxie
 
 ### REQ-NODE-003: Upstream proxy
 
-**Intent:** The node agent must protect the local MeshLLM API from arbitrary Mesh callers while preserving OpenAI-compatible request and stream behavior for the router.
+**Intent:** The node agent must protect the local managed-runtime API from arbitrary Mesh callers while preserving OpenAI-compatible request and stream behavior for the router.
 
 **Applies To:** Node Agent
 
 **Acceptance Criteria:**
 
 1. Mesh-facing inference requests are rejected without the configured upstream bearer token. <!-- @impl: packages/node-agent/internal/agent/proxy.go::ProxyAnchors --> <!-- @test: packages/node-agent/internal/agent/agent_node_test.go (TestREQNODE003UpstreamProxyEnforcesBearerAndStreams) -->
-2. Valid requests are forwarded to the local MeshLLM API on the configured localhost API port. <!-- @impl: packages/node-agent/internal/agent/proxy.go::ProxyAnchors --> <!-- @test: packages/node-agent/internal/agent/agent_node_test.go (TestREQNODE003UpstreamProxyEnforcesBearerAndStreams) -->
+2. Valid requests are forwarded to the local managed-runtime API on the configured localhost API port. <!-- @impl: packages/node-agent/internal/agent/proxy.go::ProxyAnchors --> <!-- @test: packages/node-agent/internal/agent/agent_node_test.go (TestREQNODE003UpstreamProxyEnforcesBearerAndStreams) -->
 3. Streaming runtime responses are streamed back to the Worker without full buffering. <!-- @impl: packages/node-agent/internal/agent/proxy.go::ProxyAnchors --> <!-- @test: packages/node-agent/internal/agent/agent_node_test.go (TestREQNODE003UpstreamProxyEnforcesBearerAndStreams) -->
 4. Runtime failures return an OpenAI-style error envelope and preserve an appropriate HTTP status. <!-- @impl: packages/node-agent/internal/agent/proxy.go::ProxyAnchors --> <!-- @test: packages/node-agent/internal/agent/agent_node_test.go (TestREQNODE003UpstreamProxyEnforcesBearerAndStreams) -->
 5. The proxy does not expose node credentials, setup tokens, or admin tokens to the local runtime. <!-- @impl: packages/node-agent/internal/agent/proxy.go::ProxyAnchors --> <!-- @test: packages/node-agent/internal/agent/agent_node_test.go (TestREQNODE003UpstreamProxyEnforcesBearerAndStreams) -->
 
-6. The authenticated private proxy admits a long-context batch only against its live idle count. Ordinary requests and competing batches cannot enter until the reservation is released or expires and admitted streams have drained. <!-- @impl: packages/node-agent/internal/agent/proxy.go::ProxyHandler --> <!-- @impl: packages/node-agent/internal/agent/proxy_batch.go::serveProxyBatch --> <!-- @test: packages/node-agent/internal/agent/proxy_batch_test.go (TestREQAPI009ProxyReservesLiveIdleNode) --> <!-- @test: packages/node-agent/internal/agent/proxy_batch_test.go (TestREQAPI009ProxyBatchLeaseExpiresAndRequiresBearer) -->
+6. The authenticated private proxy admits a long-context batch only when its live proxy and native Strata assignment are idle. A stale assignment cannot admit or forward streams. Ordinary requests and competing batches cannot enter while the reservation remains held. Cancellation waits for drain up to the lease deadline. <!-- @impl: packages/node-agent/internal/agent/proxy.go::ProxyHandler --> <!-- @impl: packages/node-agent/internal/agent/proxy_batch.go::serveProxyBatch --> <!-- @test: packages/node-agent/internal/agent/proxy_batch_test.go (TestREQAPI009ProxyReservesLiveIdleNode) --> <!-- @test: packages/node-agent/internal/agent/proxy_batch_test.go (TestREQAPI009ProxyBatchLeaseExpiresAndRequiresBearer) --> <!-- @test: packages/node-agent/internal/agent/proxy_batch_test.go (TestREQAPI009ProxyRejectsStaleOrUnverifiedBatch) --> <!-- @test: packages/node-agent/internal/agent/proxy_batch_test.go (TestREQAPI009ProxyBoundsReservedResponseWrites) -->
 
 **Constraints:** [CON-SEC-001](constraints.md#con-sec-001-separate-credential-classes), [CON-RUNTIME-001](constraints.md#con-runtime-001-runtime-boundaries)
 
@@ -135,7 +135,7 @@ This domain covers the local cross-platform service that registers nodes, proxie
 
 **Dependencies:** [REQ-NODE-002](#req-node-002-node-claim-and-heartbeat)
 
-**Verification:** Automated test
+**Verification:** Automated: [Upstream proxy](../../packages/node-agent/internal/agent/agent_node_test.go), [live batch admission](../../packages/node-agent/internal/agent/proxy_batch_test.go)
 
 **Status:** Implemented
 
