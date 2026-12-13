@@ -39,21 +39,29 @@ describe('speed test stream measurement', () => {
     const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
     try {
       const encoder = new TextEncoder()
-      const events = [
-        { at: 100, data: sseChunk('hello') },
-        { at: 350, data: encoder.encode('data: {"usage":{"prompt_tokens":200,"completion_tokens":10},"timings":{"prompt_ms":50,"predicted_ms":20}}\n\ndata: [DONE]\n\n') }
-      ]
-      const stream = new ReadableStream<Uint8Array>({
-        pull(controller) {
-          const event = events.shift()
-          if (!event) { controller.close(); return }
-          now = startedAt + event.at
-          controller.enqueue(event.data)
-        }
-      }, { highWaterMark: 0 })
-      const result = await measureSpeedStream(stream, startedAt, 64)
-      expect(result.timingsMs).toEqual({ timeToFirstToken: 100, generation: 250, total: 350 })
-      expect(result.throughput).toEqual({ promptTokensPerSecond: 4000, generationTokensPerSecond: 500 })
+      for (const { label, timings, throughput } of [
+        { label: 'reported rates', timings: { prompt_per_second: 3000, predicted_per_second: 120, prompt_ms: 50, predicted_ms: 20 }, throughput: { promptTokensPerSecond: 3000, generationTokensPerSecond: 120 } },
+        { label: 'upstream durations', timings: { prompt_ms: 50, predicted_ms: 20 }, throughput: { promptTokensPerSecond: 4000, generationTokensPerSecond: 500 } },
+        { label: 'router wall clock', timings: { prompt_ms: 0, predicted_ms: -1 }, throughput: { promptTokensPerSecond: 2000, generationTokensPerSecond: 40 } }
+      ]) {
+        now = startedAt
+        const terminal = { usage: { prompt_tokens: 200, completion_tokens: 10 }, timings }
+        const events = [
+          { at: 100, data: sseChunk('hello') },
+          { at: 350, data: encoder.encode(`data: ${JSON.stringify(terminal)}\n\ndata: [DONE]\n\n`) }
+        ]
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            const event = events.shift()
+            if (!event) { controller.close(); return }
+            now = startedAt + event.at
+            controller.enqueue(event.data)
+          }
+        }, { highWaterMark: 0 })
+        const result = await measureSpeedStream(stream, startedAt, 64)
+        expect(result.timingsMs, label).toEqual({ timeToFirstToken: 100, generation: 250, total: 350 })
+        expect(result.throughput, label).toEqual(throughput)
+      }
     } finally {
       clock.mockRestore()
     }
