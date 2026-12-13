@@ -263,6 +263,8 @@ POST /admin/playground/speed-test
 
 **Request body:** Optional JSON body. `model` selects the callable model and defaults to `codeflare-mesh`. `promptTokens` bounds the synthetic prompt size from `64` to `8192` tokens and defaults to `2048`. `maxTokens` bounds generated output from `16` to `512` tokens and defaults to `160`.
 
+Administrators can also run the [long-context test](api-reference.md#long-context-speed-test) with the same `model` and `longContext` options, measurements, and errors as automation. A read-only viewer's long-context request receives `403 forbidden`; ordinary Speed Test access is unchanged. The Playground has a **Long-context test** control for the selected direct model. Calibrate with one stream before selecting four.
+
 **Response**
 
 | Status | Outcome | Body |

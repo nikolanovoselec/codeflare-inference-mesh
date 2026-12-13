@@ -301,6 +301,12 @@ ${field({ id: ADMIN_UI_PLAYGROUND.toolsId, label: 'Tools (JSON, optional)', cont
 ${field({ id: ADMIN_UI_PLAYGROUND.maxTokensId, label: 'Max tokens', control: textInput({ id: ADMIN_UI_PLAYGROUND.maxTokensId, name: 'maxTokens', type: 'number', min: 1, placeholder: '2048' }), hint: 'Cap on the response length so a runaway generation is bounded. Blank uses the model default.' })}
 <div class="form-actions">${button({ action: ADMIN_UI_PLAYGROUND.sendAction, label: 'Send prompt', variant: 'primary', out: ADMIN_UI_PLAYGROUND.outputId })}${button({ action: ADMIN_UI_PLAYGROUND.stopAction, label: 'Stop', variant: 'ghost', out: ADMIN_UI_PLAYGROUND.outputId })}</div>
 ${commandRow({ id: 'playground-speed', title: 'Direct router Speed Test', description: 'Runs one bounded request against the inference router, then refreshes the hero throughput summary.', chips: [{ kind: 'endpoint', label: 'POST /admin/playground/speed-test' }, { kind: 'scope', label: 'admin' }, { kind: 'status', label: 'direct' }], actions: button({ action: ADMIN_UI_PLAYGROUND.speedAction, label: 'Speed test', variant: 'ghost', out: ADMIN_UI_PLAYGROUND.speedOutputId }) })}
+<div class="subpanel">
+${commandRow({ id: 'playground-long-context', title: 'Long-context test', description: 'Calibrate with one synthetic request, then test four concurrent streams. Qualification requires at least 262,144 reported input tokens per stream. Use an idle four-slot native Strata node.', chips: [{ kind: 'scope', label: 'admin' }, { kind: 'status', label: 'direct' }], actions: button({ action: ADMIN_UI_PLAYGROUND.longAction, label: 'Run long-context test', variant: 'ghost', out: ADMIN_UI_PLAYGROUND.speedOutputId }) })}
+<div class="form-grid">
+${field({ id: ADMIN_UI_PLAYGROUND.longPromptCharsId, label: 'Synthetic prompt characters per stream', control: textInput({ id: ADMIN_UI_PLAYGROUND.longPromptCharsId, name: 'longPromptChars', type: 'number', value: '131072', min: 8192, max: 1850000 }), hint: 'Characters are not tokens. Use the reported token count to calibrate before increasing load.' })}
+${field({ id: ADMIN_UI_PLAYGROUND.longStreamsId, label: 'Streams', control: `<select id="${ADMIN_UI_PLAYGROUND.longStreamsId}"><option value="1">1 · Calibration</option><option value="4">4 · Concurrent</option></select>` })}
+</div></div>
 ${output({ id: ADMIN_UI_PLAYGROUND.outputId, kind: 'playground', pre: true })}
 ${output({ id: ADMIN_UI_PLAYGROUND.speedOutputId, kind: 'playground-speed', pre: true })}`
   })

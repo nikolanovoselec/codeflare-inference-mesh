@@ -555,6 +555,20 @@ POST /api/v1/speed-test
 
 **Implements:** [REQ-API-009](../../sdd/spec/control-plane-api.md#req-api-009-programmatic-speed-test), [REQ-ADM-034](../../sdd/spec/setup-admin.md#req-adm-034-direct-router-speed-test)
 
+<a id="long-context-speed-test"></a>
+
+**Long-context test.** To exercise the direct path beyond the ordinary Speed Test prompt cap, send an explicit model alias with `longContext: { "promptChars": 131072, "streams": 1 }`. `promptChars` must be an integer from 8,192 to 1,850,000; `streams` must be `1` for calibration or `4` for concurrent qualification. The server generates a distinct synthetic prompt for each stream. Character count is exact; token count depends on the runtime. In this mode the output cap is 512 per stream and the batch deadline is 15 minutes. The test requires one eligible, idle native Strata node serving a four-slot INT8 profile with room for at least 262,144 prompt tokens and the output cap. It does not change the profile or replace its stored ordinary Speed Test summary.
+
+| Status | Long-context outcome |
+| --- | --- |
+| `200` | Batch admitted; the response sends JSON whitespace while running and ends with the result object. Check each stream and `qualified`; the HTTP status alone does not mean inference succeeded. |
+| `400` | Missing model or invalid `longContext` options (`invalid_long_context_test`). |
+| `401` | No valid automation key. |
+| `404` | No matching callable profile (`no-profile`). |
+| `409` | The profile cannot serve this test (`long_context_profile_ineligible`) or there is not exactly one eligible, idle node (`long_context_requires_one_idle_node`). |
+
+The result includes `requestId`, `model`, `nodeId`, `profileId`, `profileVersion` (selected ready assignment), `promptChars`, `streams`, `targetPromptTokens`, `maxTokens`, `overlapMs`, `qualified`, and `results`. Each stream reports `requestId`, `status`, `complete` and `timedOut`. Results with a readable upstream stream also include `timingsMs`, `tokens`, and `throughput`; `cacheTokens`, `finishReason`, `firstContentMs` and `lastContentMs` are omitted when not observed. Content timestamps are offsets from batch start at the router. `overlapMs` is the interval common to all observed content spans, or zero when absent. A qualified batch requires four complete streams with positive overlap, zero reported cache reuse, at least 262,144 measured input tokens each, and nonzero measured output. `aggregateTokensPerSecond`, returned for a qualified batch, divides total output by the first-to-last content span across the batch. It is not a solo decode rate. ([REQ-API-009](../../sdd/spec/control-plane-api.md#req-api-009-programmatic-speed-test))
+
 ### POST /api/v1/enrollment-tokens
 
 Mints a node enrollment (setup) token for programmatic provisioning at scale. Accepts an automation key or an admin credential.

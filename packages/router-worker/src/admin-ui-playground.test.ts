@@ -126,6 +126,19 @@ describe('dashboard throughput trace and playground contracts', () => {
     expect(feedback).toContain(requestId)
   })
 
+  it('REQ-ADM-034 runs the long-context test from the playground', async () => {
+    expect(adminUiHtml('https://router.test', { view: 'dashboard', phase: 'complete', customDomain: 'router.test', recovery: false })).toContain('Long-context test')
+    const result = { qualified: false, results: [{ status: 200, tokens: { prompt: 260000 } }] }
+    const harness = await dashboardHarness({ respond: (path) => path === ADMIN_UI_PLAYGROUND.speedPath ? Response.json(result) : undefined })
+    harness.byId(ADMIN_UI_PLAYGROUND.selectId).value = 'qwen4-35b-a3b-compact'
+    harness.byId('playground-long-prompt-chars').value = '1700000'
+    harness.byId('playground-long-streams').value = '4'
+    await harness.clickAction('playground-long-context', { out: ADMIN_UI_PLAYGROUND.speedOutputId })
+    const call = harness.fetchCalls.find((entry) => entry.path === ADMIN_UI_PLAYGROUND.speedPath)
+    expect(JSON.parse(String(call?.init?.body))).toEqual({ model: 'qwen4-35b-a3b-compact', longContext: { promptChars: 1700000, streams: 4 } })
+    expect(JSON.parse(harness.byId(ADMIN_UI_PLAYGROUND.speedOutputId).textContent)).toEqual(result)
+  })
+
   it('REQ-ADM-034 runs a direct router speed test from the playground', async () => {
     const result = {
       model: 'qwen3.6:35b-a3b',

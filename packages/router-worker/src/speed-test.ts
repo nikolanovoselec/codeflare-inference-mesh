@@ -42,7 +42,7 @@ export async function runSpeedTest(deps: SpeedTestDeps, body: SpeedTestBody | un
   const model = cleanString(body?.model) ?? STABLE_PUBLIC_MODEL
   const promptTokens = boundedInt(body?.promptTokens, 64, 8192, 2048)
   const maxTokens = boundedInt(body?.maxTokens, 16, 512, 160)
-  const prompt = speedTestPrompt(promptTokens, requestId)
+  const prompt = speedTestPromptOfLength(promptTokens * 4 + SPEED_TEST_SUFFIX.length, requestId)
   const startedAt = Date.now()
   const upstream = await runInference(deps, {
     body: {
@@ -120,11 +120,13 @@ function boundedInt(value: unknown, min: number, max: number, fallback: number):
   if (typeof value !== 'number' || !Number.isInteger(value)) return fallback
   return Math.min(max, Math.max(min, value))
 }
-function speedTestPrompt(targetTokens: number, nonce: string): string {
+const SPEED_TEST_SUFFIX = '\nReturn a concise numbered list.'
+
+export function speedTestPromptOfLength(chars: number, nonce: string): string {
   const unit = 'Measure inference speed with stable repeated technical text, preserving exact identifiers and dependency edges. '
-  const approxChars = targetTokens * 4
+  const approxChars = chars - SPEED_TEST_SUFFIX.length
   const prefix = `Speed test nonce ${nonce}. `
-  return (prefix + unit.repeat(Math.max(1, Math.ceil(approxChars / unit.length)))).slice(0, approxChars) + '\nReturn a concise numbered list.'
+  return (prefix + unit.repeat(Math.max(1, Math.ceil(approxChars / unit.length)))).slice(0, approxChars) + SPEED_TEST_SUFFIX
 }
 /**
  * A speed test is bounded work, so the read is bounded too. Without a ceiling a node that
@@ -156,12 +158,21 @@ function readWithinDeadline(reader: ReadableStreamDefaultReader<Uint8Array>, dea
   })
 }
 
+export interface SpeedStreamObservation {
+  firstContentAt?: number
+  lastContentAt?: number
+  finishReason?: string
+  done?: boolean
+  capped?: boolean
+}
+
 export async function measureSpeedStream(
   body: ReadableStream<Uint8Array>,
   startedAt: number,
   fallbackPromptTokens: number,
   deadlineMs: number = SPEED_TEST_DEADLINE_MS,
-  maxOutputChars: number = SPEED_TEST_MAX_OUTPUT_CHARS
+  maxOutputChars: number = SPEED_TEST_MAX_OUTPUT_CHARS,
+  observation?: SpeedStreamObservation
 ): Promise<SpeedTestMeasurement> {
   const reader = body.getReader()
   const decoder = new TextDecoder()
@@ -178,6 +189,7 @@ export async function measureSpeedStream(
   let timedOut = false
   while (true) {
     if (outputChars > maxOutputChars) {
+      if (observation) observation.capped = true
       await reader.cancel().catch(() => undefined)
       completedAt = Date.now()
       break
@@ -197,14 +209,24 @@ export async function measureSpeedStream(
       const line = raw.trim()
       if (!line.startsWith('data:')) continue
       const data = line.slice(5).trim()
-      if (!data || data === '[DONE]') continue
+      if (data === '[DONE]') {
+        if (observation) observation.done = true
+        continue
+      }
+      if (!data) continue
       try {
-        const parsed = JSON.parse(data) as { choices?: Array<{ delta?: { content?: string; reasoning_content?: string } }>; usage?: Record<string, unknown>; timings?: Record<string, unknown> }
+        const parsed = JSON.parse(data) as { choices?: Array<{ delta?: { content?: string; reasoning_content?: string }; finish_reason?: unknown }>; usage?: Record<string, unknown>; timings?: Record<string, unknown> }
         if (parsed.usage) usage = parsed.usage
         if (parsed.timings) upstreamTimings = parsed.timings
+        const reason = parsed.choices?.[0]?.finish_reason
+        if (observation && typeof reason === 'string') observation.finishReason = reason
         const content = parsed.choices?.map((choice) => choice.delta?.content ?? choice.delta?.reasoning_content ?? '').join('') ?? ''
         if (content) {
           if (firstTokenAt === 0) firstTokenAt = Date.now()
+          if (observation) {
+            observation.firstContentAt ??= completedAt
+            observation.lastContentAt = completedAt
+          }
           chunks += 1
           outputChars += content.length
         }

@@ -2,6 +2,8 @@
 
 ## 2026-12-13
 
+- Mesh automation and the Playground can run a bounded native Strata long-context test and report actual token counts and overlap without replacing ordinary Speed Test results. ([REQ-API-009](control-plane-api.md#req-api-009-programmatic-speed-test), [REQ-ADM-034](setup-admin.md#req-adm-034-direct-router-speed-test))
+
 - Authenticated Mesh node projections can report recent native Strata generation observations for GPU utilization, incoming PCIe traffic, and host disk reads. ([REQ-OBS-017](observability.md#req-obs-017-native-strata-decode-observations))
 
 - The authenticated Mesh API can report native Strata startup expert placement and observed VRAM reserve without collecting node logs manually. ([REQ-OBS-016](observability.md#req-obs-016-native-strata-expert-placement-diagnostics))
