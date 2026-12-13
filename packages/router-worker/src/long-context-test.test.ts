@@ -3,7 +3,7 @@ import { buildCustomProfile } from './profiles'
 import { bearer, mintKey, routerFixture } from './router-test-support'
 import { nodeFixture } from './test-helpers'
 
-type Evidence = { contentOverflow?: 'content' | 'mixed' | 'empty-content' | 'carried-reasoning'; finalizationDelayMs?: number; timingFrames?: readonly Record<string, number>[]; singleContent?: boolean; promptRate?: number; legacyAdmission?: boolean; generationRate?: number;  earlyDone?: boolean; earlierCache?: number; quiet?: boolean; crossing?: boolean;  noDone?: boolean; noUsage?: boolean; completion?: number; cache?: unknown; timingCache?: unknown; oversized?: boolean; disconnect?: boolean; denied?: boolean }
+type Evidence = { reasoningOnly?: boolean; contentOverflow?: 'content' | 'mixed' | 'empty-content' | 'carried-reasoning'; finalizationDelayMs?: number; timingFrames?: readonly Record<string, number>[]; singleContent?: boolean; promptRate?: number; legacyAdmission?: boolean; generationRate?: number;  earlyDone?: boolean; earlierCache?: number; quiet?: boolean; crossing?: boolean;  noDone?: boolean; noUsage?: boolean; completion?: number; cache?: unknown; timingCache?: unknown; oversized?: boolean; disconnect?: boolean; denied?: boolean }
 
 async function fixture(promptTokens = 262144, complete = true, busy = false, overlap = true, evidence: Evidence = {}) {
   const model = 'qwen4-35b-a3b-compact'
@@ -11,7 +11,7 @@ async function fixture(promptTokens = 262144, complete = true, busy = false, ove
   const forwarded: { prompt: string; maxTokens: number }[] = []
   const encoder = new TextEncoder()
   const sse = (v: unknown) => encoder.encode(`data: ${JSON.stringify(v)}\n\n`)
-  const text = sse({ choices: [{ delta: { content: 'abc' } }] })
+  const text = sse({ choices: [{ delta: evidence.reasoningOnly ? { reasoning_content: 'abc' } : { content: 'abc' } }] })
   const mesh = {
     fetch: async (_url: string, init: RequestInit) => {
       if (new URL(_url).pathname === '/internal/long-context') {
@@ -216,16 +216,17 @@ describe('long-context speed test', () => {
     }
   })
 
-  it('REQ-API-009 excludes delayed termination from the measured generation interval', async () => {
-    for (const singleContent of [true, false]) {
-      const { test } = await fixture(262144, true, false, true, { singleContent, finalizationDelayMs: 40 })
+  it('REQ-API-009 measures content and reasoning spans without delayed termination', async () => {
+    for (const evidence of [{ singleContent: true }, {}, { reasoningOnly: true }]) {
+      const { test } = await fixture(262144, true, false, true, { ...evidence, finalizationDelayMs: 40 })
       const { results: [row] } = await (await test({ promptChars: 8192, streams: 1 })).json() as {
         results: [{ complete: boolean; elapsedMs: number; firstContentMs: number; lastContentMs: number }]
       }
       expect(row.complete).toBe(true)
       expect(row.elapsedMs - row.lastContentMs).toBeGreaterThanOrEqual(20)
       const span = row.lastContentMs - row.firstContentMs
-      if (singleContent) {
+      expect(row).toMatchObject({ tokens: { completion: 512, completionEstimated: false } })
+      if (evidence.singleContent) {
         expect(span).toBe(0)
         expect(row).not.toHaveProperty('timingsMs.generation')
         expect(row).not.toHaveProperty('throughput.generationTokensPerSecond')
