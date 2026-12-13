@@ -166,6 +166,8 @@ export interface SpeedStreamObservation {
   capped?: boolean
   cacheTokens?: number
   cacheInvalid?: boolean
+  promptRate?: number
+  generationRate?: number
 }
 
 function observeCache(observation: SpeedStreamObservation, usage?: Record<string, unknown>, timings?: Record<string, unknown>) {
@@ -237,7 +239,13 @@ export async function measureSpeedStream(
       if (!data) continue
       try {
         const parsed = JSON.parse(data) as { choices?: Array<{ delta?: { content?: string; reasoning_content?: string }; finish_reason?: unknown }>; usage?: Record<string, unknown>; timings?: Record<string, unknown> }
-        if (observation) observeCache(observation, parsed.usage, parsed.timings)
+        if (observation) {
+          observeCache(observation, parsed.usage, parsed.timings)
+          const promptRate = timingNumber(parsed.timings, 'prompt_per_second')
+          const generationRate = timingNumber(parsed.timings, 'predicted_per_second')
+          if (promptRate !== undefined && promptRate > 0) observation.promptRate = promptRate
+          if (generationRate !== undefined && generationRate > 0) observation.generationRate = generationRate
+        }
         if (parsed.usage) usage = parsed.usage
         if (parsed.timings) upstreamTimings = parsed.timings
         const reason = parsed.choices?.[0]?.finish_reason

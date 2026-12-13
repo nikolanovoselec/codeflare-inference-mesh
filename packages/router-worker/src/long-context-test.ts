@@ -32,13 +32,16 @@ function measuredRates(measured: SpeedTestMeasurement, observed: SpeedStreamObse
   const positive = (n: unknown) => typeof n === 'number' && Number.isFinite(n) && n > 0 ? n : undefined
   const generation = observed.firstContentAt === undefined || observed.lastContentAt === undefined
     ? undefined : positive(observed.lastContentAt - observed.firstContentAt)
-  const derive = (tokens: number, estimated: boolean, ms: number | undefined) =>
-    estimated || !Number.isSafeInteger(tokens) || tokens < 0 || ms === undefined ? undefined : Math.round(tokens * 10000 / ms) / 10
+  const derive = (tokens: number, estimated: boolean, ms: number | undefined) => {
+    if (estimated || !Number.isSafeInteger(tokens) || tokens < 0 || ms === undefined) return undefined
+    const rate = Math.round(tokens * 10000 / ms) / 10
+    return Number.isFinite(rate) ? rate : undefined
+  }
   const upstream = measured.upstreamTimings
-  const promptTokensPerSecond = positive(upstream?.prompt_per_second) ?? derive(
+  const promptTokensPerSecond = observed.promptRate ?? derive(
     measured.tokens.prompt, measured.tokens.promptEstimated, positive(upstream?.prompt_ms) ?? (hasContent ? positive(timeToFirstToken) : undefined)
   )
-  const generationTokensPerSecond = positive(upstream?.predicted_per_second) ?? derive(
+  const generationTokensPerSecond = observed.generationRate ?? derive(
     measured.tokens.completion, measured.tokens.completionEstimated, positive(upstream?.predicted_ms) ?? generation
   )
   return {

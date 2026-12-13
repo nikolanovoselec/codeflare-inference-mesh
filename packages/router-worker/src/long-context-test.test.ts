@@ -3,7 +3,7 @@ import { buildCustomProfile } from './profiles'
 import { bearer, mintKey, routerFixture } from './router-test-support'
 import { nodeFixture } from './test-helpers'
 
-type Evidence = { singleContent?: boolean; promptRate?: number; legacyAdmission?: boolean; generationRate?: number;  earlyDone?: boolean; earlierCache?: number; quiet?: boolean; crossing?: boolean;  noDone?: boolean; noUsage?: boolean; completion?: number; cache?: unknown; timingCache?: unknown; oversized?: boolean; disconnect?: boolean; denied?: boolean }
+type Evidence = { finalizationDelayMs?: number; timingFrames?: readonly Record<string, number>[]; singleContent?: boolean; promptRate?: number; legacyAdmission?: boolean; generationRate?: number;  earlyDone?: boolean; earlierCache?: number; quiet?: boolean; crossing?: boolean;  noDone?: boolean; noUsage?: boolean; completion?: number; cache?: unknown; timingCache?: unknown; oversized?: boolean; disconnect?: boolean; denied?: boolean }
 
 async function fixture(promptTokens = 262144, complete = true, busy = false, overlap = true, evidence: Evidence = {}) {
   const model = 'qwen4-35b-a3b-compact'
@@ -41,13 +41,18 @@ async function fixture(promptTokens = 262144, complete = true, busy = false, ove
             if (firstStream && evidence.oversized) { controller.enqueue(encoder.encode('x'.repeat(1_100_000))); controller.close(); return }
             if (firstStream && evidence.crossing) { controller.enqueue(encoder.encode(new TextDecoder().decode(text) + 'x'.repeat(1_100_000))); controller.close(); return }
             if (!evidence.quiet && !evidence.singleContent) controller.enqueue(text)
-            if (complete) {
-              controller.enqueue(sse({ choices: [{ finish_reason: 'length' }],
-                ...(!evidence.noUsage ? { usage: { prompt_tokens: promptTokens, completion_tokens: evidence.completion ?? 512, prompt_tokens_details: evidence.cache === 'missing' ? {} : { cached_tokens: evidence.cache === undefined ? 0 : evidence.cache } } } : {}),
-                ...((evidence.timingCache !== undefined || evidence.generationRate !== undefined || evidence.promptRate !== undefined) ? { timings: { cache_n: evidence.timingCache, predicted_per_second: evidence.generationRate, prompt_per_second: evidence.promptRate } } : {}) }))
-              if (!evidence.noDone) controller.enqueue(encoder.encode('data: [DONE]\n\n'))
+            const finalize = () => {
+              if (complete) {
+                for (const timings of evidence.timingFrames ?? []) controller.enqueue(sse({ timings }))
+                controller.enqueue(sse({ choices: [{ finish_reason: 'length' }],
+                  ...(!evidence.noUsage ? { usage: { prompt_tokens: promptTokens, completion_tokens: evidence.completion ?? 512, prompt_tokens_details: evidence.cache === 'missing' ? {} : { cached_tokens: evidence.cache === undefined ? 0 : evidence.cache } } } : {}),
+                  ...((evidence.timingCache !== undefined || evidence.generationRate !== undefined || evidence.promptRate !== undefined) ? { timings: { cache_n: evidence.timingCache, predicted_per_second: evidence.generationRate, prompt_per_second: evidence.promptRate } } : {}) }))
+                if (!evidence.noDone) controller.enqueue(encoder.encode('data: [DONE]\n\n'))
+              }
+              controller.close()
             }
-            controller.close()
+            if (evidence.finalizationDelayMs) timers.push(setTimeout(finalize, evidence.finalizationDelayMs))
+            else finalize()
           }, offset + (overlap ? 45 : 10)))
         }
       }))
@@ -183,12 +188,12 @@ describe('long-context speed test', () => {
 
   it('REQ-API-009 excludes delayed termination from the measured generation interval', async () => {
     for (const singleContent of [true, false]) {
-      const { test } = await fixture(262144, true, false, true, { singleContent })
+      const { test } = await fixture(262144, true, false, true, { singleContent, finalizationDelayMs: 40 })
       const { results: [row] } = await (await test({ promptChars: 8192, streams: 1 })).json() as {
         results: [{ complete: boolean; elapsedMs: number; firstContentMs: number; lastContentMs: number }]
       }
       expect(row.complete).toBe(true)
-      expect(row.elapsedMs).toBeGreaterThan(0)
+      expect(row.elapsedMs - row.lastContentMs).toBeGreaterThanOrEqual(20)
       const span = row.lastContentMs - row.firstContentMs
       if (singleContent) {
         expect(span).toBe(0)
@@ -210,6 +215,21 @@ describe('long-context speed test', () => {
       expect(row).toMatchObject({ tokens: { promptEstimated: true, completionEstimated: true } })
       expect(row).toHaveProperty('throughput', 'promptRate' in evidence ? { promptTokensPerSecond: 123 } : { generationTokensPerSecond: 42 })
     }
+  })
+
+  it('REQ-API-009 retains valid rates from separate timing frames', async () => {
+    const { test } = await fixture(262144, true, false, true, {
+      noUsage: true, timingFrames: [{ prompt_per_second: 123 }, { predicted_per_second: 42 }, { prompt_per_second: 0, predicted_per_second: -1 }]
+    })
+    const { results: [row] } = await (await test({ promptChars: 8192, streams: 1 })).json() as { results: [unknown] }
+    expect(row).toMatchObject({ tokens: { promptEstimated: true, completionEstimated: true }, throughput: { promptTokensPerSecond: 123, generationTokensPerSecond: 42 } })
+  })
+
+  it('REQ-API-009 omits non-finite derived rates from the response', async () => {
+    const { test } = await fixture(262144, true, false, true, { timingFrames: [{ predicted_ms: 1e-310 }] })
+    const { results: [row] } = await (await test({ promptChars: 8192, streams: 1 })).json() as { results: [unknown] }
+    expect(row).toMatchObject({ complete: true, tokens: { completion: 512, completionEstimated: false } })
+    expect(row).not.toHaveProperty('throughput.generationTokensPerSecond')
   })
 
 })
