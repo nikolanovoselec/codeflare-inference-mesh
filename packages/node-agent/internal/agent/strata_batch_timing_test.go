@@ -49,3 +49,23 @@ func TestREQOBS018TimingRejectsMalformedQueueEvidence(t *testing.T) {
 		t.Fatal("an invalid required queue timestamp must invalidate the timeline")
 	}
 }
+
+func TestREQOBS018TimingAcceptsRollingReplay(t *testing.T) {
+	start := time.Unix(1_700_000_000, 0)
+	timing := strataBatchTiming{since: start, capacity: 1}
+	for _, activity := range []string{
+		`{"last_seq":1,"events":[{"seq":1,"request_id":"aabbccddeeff","event":"queued","at":1700000000.001}]}`,
+		`{"last_seq":2,"events":[{"seq":1,"request_id":"aabbccddeeff","event":"queued","at":1700000000.001},{"seq":2,"request_id":"aabbccddeeff","event":"first_token","at":1700000000.011}]}`,
+	} {
+		var snapshot strataTimingSnapshot
+		if err := json.Unmarshal([]byte(`{"activity":`+activity+`}`), &snapshot); err != nil {
+			t.Fatal(err)
+		}
+		if !timing.observe(snapshot, start.Add(time.Second)) {
+			t.Fatal("rolling replay should preserve the timeline")
+		}
+	}
+	if len(timing.rows) != 1 || timing.rows[0].FirstTokenMS == nil {
+		t.Fatal("rolling replay should contribute the new phase to the original row")
+	}
+}

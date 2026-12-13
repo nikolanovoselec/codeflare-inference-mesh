@@ -23,6 +23,34 @@ type strataTimingSnapshot struct {
 	} `json:"work"`
 }
 
+// Validate sample-local attribution before publication or historical replay.
+// Continuity with the active lease is checked separately by observe.
+func (s strataTimingSnapshot) validActivity(observedAt float64) bool {
+	if s.Activity.LastSeq == nil || len(s.Activity.Events) > 32 {
+		return false
+	}
+	var previous uint64
+	for _, event := range s.Activity.Events {
+		if event.Seq <= previous || event.Seq > *s.Activity.LastSeq || event.Phase == "" {
+			return false
+		}
+		previous = event.Seq
+		if event.Phase == "queued" {
+			timestamp, ok := strataEventTimestamp(event.At)
+			if !ok || timestamp > observedAt || len(event.ID) != 12 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func strataEventTimestamp(raw json.RawMessage) (float64, bool) {
+	var timestamp float64
+	ok := json.Unmarshal(raw, &timestamp) == nil && timestamp > 0
+	return timestamp, ok
+}
+
 type strataTimingSample struct {
 	at        time.Time
 	invalidAt time.Time // Most recent malformed required metadata for this instance.
@@ -68,7 +96,7 @@ type strataBatchTiming struct {
 func (t *strataBatchTiming) observe(s strataTimingSnapshot, now time.Time) bool {
 	origin := float64(t.since.UnixNano()) / 1e9
 	observedAt := float64(now.UnixNano()) / 1e9
-	if t.invalid || s.Activity.LastSeq == nil || len(s.Activity.Events) > 32 {
+	if t.invalid || !s.validActivity(observedAt) {
 		t.invalid = true
 		return false
 	}
@@ -77,14 +105,10 @@ func (t *strataBatchTiming) observe(s strataTimingSnapshot, now time.Time) bool 
 		return false
 	}
 	for _, e := range s.Activity.Events {
-		if e.Seq == 0 {
-			t.invalid = true
-			return false
-		}
 		if e.Seq <= t.seq {
 			continue
 		}
-		if e.Seq != t.seq+1 || e.Seq > *s.Activity.LastSeq {
+		if e.Seq != t.seq+1 {
 			t.invalid = true
 			return false
 		}
@@ -93,8 +117,7 @@ func (t *strataBatchTiming) observe(s strataTimingSnapshot, now time.Time) bool 
 			continue
 		}
 		// Decode the timestamp locally; only a queue event requires it for attribution.
-		var timestamp float64
-		validTime := json.Unmarshal(e.At, &timestamp) == nil && timestamp > 0
+		timestamp, validTime := strataEventTimestamp(e.At)
 		// Compare on the same clock before quantizing the public offset.
 		index := t.index(e.ID)
 		if validTime && timestamp < origin && index < 0 {
@@ -102,7 +125,7 @@ func (t *strataBatchTiming) observe(s strataTimingSnapshot, now time.Time) bool 
 		}
 		inWindow := validTime && timestamp >= origin && timestamp <= observedAt
 		if e.Phase == "queued" {
-			if !inWindow || len(e.ID) != 12 || index >= 0 || len(t.rows) == t.capacity {
+			if !inWindow || index >= 0 || len(t.rows) == t.capacity {
 				t.invalid = true
 				return false
 			}

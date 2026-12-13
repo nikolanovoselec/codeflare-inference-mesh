@@ -525,13 +525,10 @@ func (m *StrataManager) pollStrataLive(ctx context.Context,target,instance strin
  if nativePackName!="" && p.Strata.Parallel==4 {
   sample:=&strataTimingSample{at:time.Now()}
   if len(telemetry.Activity)!=0 {
-   if err:=json.Unmarshal(telemetry.Activity,&sample.snapshot.Activity); err!=nil || sample.snapshot.Activity.LastSeq==nil {
+   if err:=json.Unmarshal(telemetry.Activity,&sample.snapshot.Activity); err!=nil || !sample.snapshot.validActivity(float64(sample.at.UnixNano())/1e9) {
     sample.invalidAt=sample.at
     sample.snapshot.Activity.LastSeq=nil
    } else {
-    for _, event:=range sample.snapshot.Activity.Events {
-     if event.Seq==0 {sample.invalidAt=sample.at;sample.snapshot.Activity.LastSeq=nil;break}
-    }
     if len(telemetry.Work)!=0 && json.Unmarshal(telemetry.Work,&sample.snapshot.Work)!=nil {sample.snapshot.Work.Requests=nil}
    }
   }

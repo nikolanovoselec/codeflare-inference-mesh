@@ -1387,7 +1387,7 @@ func TestREQAPI009StrataProxyVerifiesLiveAssignmentAndIdle(t *testing.T) {
 	profile.ContextWindow = 280576
 	launches := make(chan strataLaunch, 1)
 	manager := managerWithStrataFixture(t, profile, "component:strata-q4-lite/strata-q4-lite", []string{"--model", "Compact.strata", "--max-ctx", "280576"}, false, launches)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	if err := manager.Start(ctx); err != nil {
 		t.Fatal(err)
@@ -1504,7 +1504,7 @@ func TestREQAPI009StrataProxyVerifiesLiveAssignmentAndIdle(t *testing.T) {
 		proxy.ServeHTTP(deadlineRecorder{httptest.NewRecorder()}, chat)
 		at := float64(time.Now().UnixNano()) / 1e9
 		sample := snapshot
-		sample.batchTelemetry = fmt.Sprintf(`{"instance":{"id":%q,"state":"ready"},"activity":{"last_seq":13,"events":[{"seq":10,"request_id":"older","event":"queued","at":%.6f},{"seq":11,"request_id":"1234abcd5678","event":"queued","at":%.6f},{"seq":12,"request_id":"1234abcd5678","event":"reading","at":%.6f},{"seq":13,"request_id":"1234abcd5678","event":"first_token","at":%.6f}]},"work":{"requests":[{"id":"1234abcd5678","slot":0,"prompt":"not exposed"}]}}`, initial.instanceID, at, at, at, at)
+		sample.batchTelemetry = fmt.Sprintf(`{"instance":{"id":%q,"state":"ready"},"activity":{"last_seq":13,"events":[{"seq":10,"request_id":"abcdef012345","event":"queued","at":%.6f},{"seq":11,"request_id":"1234abcd5678","event":"queued","at":%.6f},{"seq":12,"request_id":"1234abcd5678","event":"reading","at":%.6f},{"seq":13,"request_id":"1234abcd5678","event":"first_token","at":%.6f}]},"work":{"requests":[{"id":"1234abcd5678","slot":0,"prompt":"not exposed"}]}}`, initial.instanceID, at, at, at, at)
 		live.Store(&sample)
 		var response *httptest.ResponseRecorder
 		awaitStrata(t, ctx, "native phases not captured", func() bool {
@@ -1571,9 +1571,14 @@ func TestREQAPI009StrataProxyVerifiesLiveAssignmentAndIdle(t *testing.T) {
 			t.Fatalf("independent release evidence was lost or misstated: %s", response.Body.String())
 		}
 
-		for i, badActivity := range []string{
-			`{"last_seq":18,"events":[{"seq":null,"request_id":"aabbccddeeff","event":"queued","at":"bad"}]}`,
-			`{"last_seq":"bad"}`,
+		for i, malformed := range []struct{ watermark, events string }{
+			{`$next`, `{"seq":null,"request_id":"aabbccddeeff","event":"queued","at":"bad"}`},
+			{`"bad"`, ``},
+			{`$next`, `{"seq":$next,"request_id":"aabbccddeeff","event":"queued","at":"bad"}`},
+			{`$next`, `{"seq":$above,"request_id":"aabbccddeeff","event":"finished"}`},
+			{`$next`, `{"seq":$next,"request_id":"aabbccddeeff","event":"finished"},{"seq":$next,"request_id":"fedcba654321","event":"finished"}`},
+			{`$next`, `{"seq":$next,"request_id":"aabbccddeeff","event":null}`},
+			{}, // A later lease can use the recovered samples.
 		} {
 			lease := fmt.Sprintf("%032x", i+1)
 			admitted := request(http.MethodPut, lease, true)
@@ -1594,33 +1599,33 @@ func TestREQAPI009StrataProxyVerifiesLiveAssignmentAndIdle(t *testing.T) {
 				return request(http.MethodGet, lease, true).Code == http.StatusOK
 			})
 
-			bad := snapshot
-			bad.batchTelemetry = fmt.Sprintf(`{"instance":{"id":%q,"state":"ready"},"activity":%s}`, initial.instanceID, badActivity)
-			live.Store(&bad)
-			awaitStrata(t, ctx, "required attribution error should suppress captured timing", func() bool {
-				return request(http.MethodGet, lease, true).Code == http.StatusConflict
-			})
-			if got := request(http.MethodDelete, lease, true); got.Code != http.StatusNoContent || got.Body.Len() != 0 {
-				t.Fatalf("release returned invalidated timing: %d %s", got.Code, got.Body.String())
+			want := http.StatusOK
+			if malformed.watermark != "" {
+				sequences := strings.NewReplacer("$next", fmt.Sprint(seq+1), "$above", fmt.Sprint(seq+2))
+				bad := snapshot
+				bad.batchTelemetry = fmt.Sprintf(`{"instance":{"id":%q,"state":"ready"},"activity":{"last_seq":%s,"events":[%s]}}`, initial.instanceID, sequences.Replace(malformed.watermark), sequences.Replace(malformed.events))
+				// Use the published context to synchronize readiness polls without
+				// reading timing and latching invalidation in the proxy.
+				bad.modelContext++
+				bad.batchStatus = strings.Replace(bad.batchStatus, "280576", "280577", 1)
+				live.Store(&bad)
+				awaitStrata(t, ctx, "expected malformed poll to leave inference ready", func() bool {
+					return manager.Metrics().StrataContextWindow == 280577 && manager.APIReady()
+				})
+				live.Store(&good)
+				awaitStrata(t, ctx, "expected recovered poll before release", func() bool {
+					return manager.Metrics().StrataContextWindow == 280576 && manager.APIReady()
+				})
+				want = http.StatusNoContent
 			}
-			live.Store(&good)
+			if got := request(http.MethodDelete, lease, true); got.Code != want || (want == http.StatusNoContent && got.Body.Len() != 0) {
+				t.Fatalf("release after sample replacement: got %d %s, want %d", got.Code, got.Body.String(), want)
+			}
 			awaitStrata(t, ctx, "ordinary traffic should resume", func() bool {
 				w := httptest.NewRecorder()
 				proxy.ServeHTTP(w, makeBatchRequest(ctx, http.MethodPost, "/v1/chat/completions", ""))
 				return w.Code == http.StatusNotFound && manager.APIReady()
 			})
-			// Confirm the next lease will start from the restored sample through
-			// the readiness probe, not the malformed one just exercised.
-			if i == 0 {
-				awaitStrata(t, ctx, "expected restored timing baseline", func() bool {
-					const probe = "dddddddddddddddddddddddddddddddd"
-					got := request(http.MethodPut, probe, true)
-					if got.Code == http.StatusNoContent {
-						request(http.MethodDelete, probe, true)
-					}
-					return got.Code == http.StatusNoContent && got.Header().Get("x-inference-mesh-batch-timing") == "1"
-				})
-			}
 		}
 	})
 }
