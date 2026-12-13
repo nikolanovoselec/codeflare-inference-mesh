@@ -301,11 +301,18 @@ func (m *StrataManager) serveStrata(ctx context.Context,run *strataLifetime,p Mo
  target:="http://127.0.0.1:"+portText
  ready:=filepath.Join(dir,"ready.json")
  args:=[]string{"serve","--profile",cfg,"--host","127.0.0.1","--port",portText,"--offline","--ready-file",ready}
+ env:=prepared.env
+ if p.Strata.ExperimentalJointPrefill {
+  if nativePackName=="" {return errors.New("joint prefill requires the native Compact engine")}
+  // Control v0.2.30 defaults to a 16K aggregate budget, below even one
+  // experimental long prompt. Bound the group to four and fit the 262K batch.
+  env=append(slices.Clone(env),"STRATA_COALESCE_PREFILL=4","STRATA_COALESCE_TOKENS=1050000","STRATA_COALESCE_WAIT_MS=250")
+ }
  // The ready file's time is compared with this launch, not merely its mtime.
  started:=time.Now().Truncate(time.Millisecond)
  m.mu.Lock()
  if ctx.Err()!=nil || run.stopping || run.blocked{m.mu.Unlock();return ctx.Err()}
- proc,err:=m.launch(ctx,prepared.control,args,prepared.env,stderr)
+ proc,err:=m.launch(ctx,prepared.control,args,env,stderr)
  if err!=nil{m.mu.Unlock();return fmt.Errorf("start Strata Control: %w",err)}
  run.proc,run.target=proc,target
  if !run.blocked{m.state="starting"}

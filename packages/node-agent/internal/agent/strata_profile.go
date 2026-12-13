@@ -23,6 +23,7 @@ type StrataSettings struct {
  ExpertCache *StrataExpertCache `json:"expertCache,omitempty"`
  PLEIO string `json:"pleIO,omitempty"`
  Prefill *int `json:"prefill,omitempty"`
+ ExperimentalJointPrefill bool `json:"experimentalJointPrefill,omitempty"`
  ConversationCacheMib *int `json:"conversationCacheMib,omitempty"`
  ConversationCacheMinFreeMib *int `json:"conversationCacheMinFreeMib,omitempty"`
  Drafting string `json:"drafting,omitempty"`
@@ -118,6 +119,7 @@ func validateStrataProfile(p ModelProfile) (strataModel, error) {
  if p.ContextWindow>0 && s.ContextWindow>0 && p.ContextWindow!=s.ContextWindow {return invalid("contextWindow mismatch")}
  if s.Parallel<0 || s.Parallel>16 || (!m.pack && s.Parallel>1) || (m.family=="qwen" && s.Parallel!=0) {return invalid("parallel")}
  if !oneOf(s.KV,"","auto","fp16","int8","fp8","k8v4","q4_0") {return invalid("kv")}
+ if s.ExperimentalJointPrefill && (!m.pack || m.build!="Compact" || s.Parallel!=4 || s.KV!="int8") {return invalid("experimentalJointPrefill")}
  if !oneOf(s.Drafting,"","auto","off","mtp","dflash2") {return invalid("drafting")}
  if !oneOf(s.Vision,"","auto","off","cpu","gpu") || (m.family==strataQwen4 && !m.pack && s.Vision=="gpu") {return invalid("vision")}
  if !oneOf(s.Effort,"","auto","off","low","high","xhigh") || (m.family=="qwen" && !oneOf(s.Effort,"","auto")) {return invalid("effort")}

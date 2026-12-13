@@ -717,6 +717,21 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
     expect(await create({ modelRef: 'qwen:IQ2_XS', strata: { contextWindow: 262144, vision: 'cpu', visionTokens: 300 } })).toMatchObject({ strata: { contextWindow: 262144, visionTokens: 300 } })
   })
 
+  it('REQ-RUN-031: joint prefill is opt-in and limited to four-slot INT8 Compact', async () => {
+    const { add, create, config, list } = await setup()
+    const compact = await create({ modelRef: 'qwen4-35b-a3b:Compact', strata: { parallel: 4, kv: 'int8' } })
+    const saved = async () => (await list()).find(model => model.id === compact.id)?.strata
+    expect(await saved()).not.toHaveProperty('experimentalJointPrefill')
+    expect((await config(compact.id, { strata: { experimentalJointPrefill: 'true' } })).status).toBe(400)
+    expect((await add({ modelRef: 'qwen4-35b-a3b:Balanced', strata: { parallel: 4, kv: 'int8', experimentalJointPrefill: true } })).status).toBe(400)
+    expect((await config(compact.id, { strata: { experimentalJointPrefill: true } })).status).toBe(200)
+    expect(await saved()).toHaveProperty('experimentalJointPrefill', true)
+    expect((await config(compact.id, { strata: { parallel: 2 } })).status).toBe(400)
+    expect((await config(compact.id, { strata: { kv: 'fp16' } })).status).toBe(400)
+    expect((await config(compact.id, { strata: { experimentalJointPrefill: null } })).status).toBe(200)
+    expect(await saved()).not.toHaveProperty('experimentalJointPrefill')
+  })
+
   it('REQ-RUN-026: does not carry saved artifact paths and revision to a different source without explicit edits', async () => {
     const { create, config, list } = await setup()
     const artifacts = { revision: 'v1.3', shard1: 'first.gguf', shard2: 'second.gguf' }

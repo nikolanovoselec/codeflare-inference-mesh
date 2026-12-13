@@ -140,6 +140,7 @@ export interface StrataProfileSettings {
   readonly expertCache?: 'auto' | number
   readonly pleIO?: 'ram' | 'mmap'
   readonly prefill?: number
+  readonly experimentalJointPrefill?: boolean
   readonly conversationCacheMib?: number
   readonly conversationCacheMinFreeMib?: number
   readonly drafting?: 'auto' | 'off' | 'mtp' | 'dflash2'

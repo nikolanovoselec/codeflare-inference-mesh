@@ -2,6 +2,8 @@
 
 ## 2026-12-13
 
+- Add an optional joint-prefill experiment for four-slot INT8 native Compact profiles without changing the existing defaults. ([REQ-RUN-031](runtime-profiles.md#req-run-031-experimental-compact-joint-prefill))
+
 - Long-context Speed Tests can show observed Strata queue, prompt-read, and first-token offsets without changing admission or overlapping-output qualification. ([REQ-OBS-018](observability.md#req-obs-018-strata-long-context-slot-timing))
 
 - Mesh automation and the Playground can run a bounded native Strata long-context test and report actual token counts and overlap without replacing ordinary Speed Test results. ([REQ-API-009](control-plane-api.md#req-api-009-programmatic-speed-test), [REQ-ADM-034](setup-admin.md#req-adm-034-direct-router-speed-test))

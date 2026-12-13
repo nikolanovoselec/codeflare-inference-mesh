@@ -842,6 +842,27 @@ This domain covers stable aliases, concrete model profiles, profile rollout, man
 
 ---
 
+### REQ-RUN-031: Experimental Compact joint prefill
+
+**Intent:** Evaluate joint prompt ingestion on the existing native Compact runtime without changing profile defaults or qualification.
+
+**Applies To:** Automation, Node Agent
+
+**Acceptance Criteria:**
+
+1. The model API accepts a default-off boolean `strata.experimentalJointPrefill`. Enabling it requires native Compact with four slots and INT8 KV. Omitted edits preserve it; `null` clears it. <!-- @impl: packages/router-worker/src/strata-profile.ts::resolveStrataSettings --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-031: joint prefill is opt-in and limited to four-slot INT8 Compact) -->
+2. Only an enabled, compatible launch supplies the fixed joint-prefill options to managed Control. The existing authenticated inference and qualification paths are unchanged. <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::serveStrata --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQRUN031StrataJointPrefillLaunch) -->
+
+**Priority:** P2
+
+**Dependencies:** [REQ-RUN-026](#req-run-026-direct-strata-profiles), [REQ-RUN-027](#req-run-027-managed-native-strata-lifecycle)
+
+**Verification:** Automated: [Model API](../../packages/router-worker/src/router-api-models.test.ts), [Control launch](../../packages/node-agent/internal/agent/strata_manager_test.go)
+
+**Status:** Implemented
+
+---
+
 ## Related documentation
 
 - [documentation/lanes/architecture.md](../../documentation/lanes/architecture.md)

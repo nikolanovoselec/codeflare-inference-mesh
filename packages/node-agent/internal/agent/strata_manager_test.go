@@ -171,6 +171,36 @@ func TestREQRUN027StrataLaunchRendersFormatSpecificSettingsAndUsesOfflineLoopbac
 type strataLaunch struct {
 	argv []string
 	proc strataFixtureProcess
+	env  []string
+}
+
+func TestREQRUN031StrataJointPrefillLaunch(t *testing.T) {
+	const model = "qwen4-35b-a3b:Compact"
+	for _, enabled := range []bool{false, true} {
+		profile := strataProfileFixture(t, model, fmt.Sprintf(`{"modelRef":%q,"parallel":4,"kv":"int8","experimentalJointPrefill":%t}`, model, enabled))
+		launches := make(chan strataLaunch, 1)
+		manager := managerWithStrataFixture(t, profile, "component:strata-q4-lite/strata-q4-lite", []string{"--model", "Compact.strata"}, false, launches)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		if err := manager.Start(ctx); err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		launch := waitForStrataLaunch(t, ctx, launches)
+		cancel()
+		var experiment []string
+		for _, entry := range launch.env {
+			if strings.HasPrefix(entry, "STRATA_COALESCE_") {
+				experiment = append(experiment, entry)
+			}
+		}
+		want := []string(nil)
+		if enabled {
+			want = []string{"STRATA_COALESCE_PREFILL=4", "STRATA_COALESCE_TOKENS=1050000", "STRATA_COALESCE_WAIT_MS=250"}
+		}
+		if !slices.Equal(experiment, want) {
+			t.Errorf("enabled=%t: Control received %v, want %v", enabled, experiment, want)
+		}
+	}
 }
 
 func managerWithStrataFixture(t *testing.T, profile ModelProfile, exe string, args []string, withPreparedDrafter bool, launches chan<- strataLaunch) *StrataManager {
@@ -207,14 +237,14 @@ func managerWithStrataFixture(t *testing.T, profile ModelProfile, exe string, ar
 	if err := os.WriteFile(control, []byte("not executed; fake Control launcher"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	manager := newStrataManager(profile, prepared, control, dataDir, func(ctx context.Context, binary string, argv, _ []string, _ io.Writer) (meshProcess, error) {
+	manager := newStrataManager(profile, prepared, control, dataDir, func(ctx context.Context, binary string, argv, env []string, _ io.Writer) (meshProcess, error) {
 		if binary != control {
 			return nil, fmt.Errorf("started %q instead of the managed Control binary %q", binary, control)
 		}
 		proc := strataFixtureProcess{newFakeMeshProcess(nil)}
 		proc.exitOnSignal = true
 		select {
-		case launches <- strataLaunch{slices.Clone(argv), proc}:
+		case launches <- strataLaunch{argv: slices.Clone(argv), proc: proc, env: slices.Clone(env)}:
 			return proc, nil
 		case <-ctx.Done():
 			return nil, ctx.Err()
