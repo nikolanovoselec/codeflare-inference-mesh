@@ -1093,15 +1093,30 @@ q4lite tier: 11000 of 14000 MiB of experts on the card (78.1 % of the experts), 
 	duringMetrics.Store(&appendSecondStart)
 	awaitPlacement(map[string]any{"vramExperts": float64(8002), "nonVramExperts": float64(2238)})
 
-	// One marker in a replacement does not prove that it belongs to this launch.
+	// Restore valid evidence on the original inode so that neither the
+	// attempt count nor the generation can mask the identity check.
+	if err := os.WriteFile(config.Log, []byte(engineLog), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	awaitPlacement(map[string]any{"vramExperts": float64(8002), "nonVramExperts": float64(2238), "pinnedRamExperts": float64(1998), "ssdExperts": float64(240), "effectiveReserveMib": float64(2480)})
+
 	replacement := filepath.Join(filepath.Dir(config.Log), "replacement.log")
 	if err := os.WriteFile(replacement, []byte(strings.Replace(engineLog, "2480 MiB", "3000 MiB", 1)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename(replacement, config.Log); err != nil {
-		t.Fatal(err)
+	replacementSample := func() {
+		engine.Store(`{"engine":{"model":"Compact.strata","gen":1,"vram_experts":9001,"host_experts":1239}}`)
 	}
-	engine.Store(`{"engine":{"model":"Compact.strata","gen":1,"vram_experts":9001,"host_experts":1239}}`)
+	replaceDuringProbe := func() {
+		if err := os.Rename(replacement, config.Log); err != nil {
+			t.Error(err)
+			return
+		}
+		// Use the following probe so the replacement is already in place
+		// when its snapshot is taken.
+		duringMetrics.Store(&replacementSample)
+	}
+	duringMetrics.Store(&replaceDuringProbe)
 	awaitPlacement(map[string]any{"vramExperts": float64(9001), "nonVramExperts": float64(1239)})
 	if err := manager.Stop(ctx); err != nil { t.Fatal(err) }
 	check(nil)
