@@ -3,7 +3,7 @@ import { buildCustomProfile } from './profiles'
 import { bearer, mintKey, routerFixture } from './router-test-support'
 import { nodeFixture } from './test-helpers'
 
-type Evidence = { legacyAdmission?: boolean; generationRate?: number;  earlyDone?: boolean; earlierCache?: number; quiet?: boolean; crossing?: boolean;  noDone?: boolean; noUsage?: boolean; completion?: number; cache?: unknown; timingCache?: unknown; oversized?: boolean; disconnect?: boolean; denied?: boolean }
+type Evidence = { singleContent?: boolean; promptRate?: number; legacyAdmission?: boolean; generationRate?: number;  earlyDone?: boolean; earlierCache?: number; quiet?: boolean; crossing?: boolean;  noDone?: boolean; noUsage?: boolean; completion?: number; cache?: unknown; timingCache?: unknown; oversized?: boolean; disconnect?: boolean; denied?: boolean }
 
 async function fixture(promptTokens = 262144, complete = true, busy = false, overlap = true, evidence: Evidence = {}) {
   const model = 'qwen4-35b-a3b-compact'
@@ -40,11 +40,11 @@ async function fixture(promptTokens = 262144, complete = true, busy = false, ove
             if (firstStream && evidence.disconnect) { controller.error(new Error('upstream disconnected')); return }
             if (firstStream && evidence.oversized) { controller.enqueue(encoder.encode('x'.repeat(1_100_000))); controller.close(); return }
             if (firstStream && evidence.crossing) { controller.enqueue(encoder.encode(new TextDecoder().decode(text) + 'x'.repeat(1_100_000))); controller.close(); return }
-            if (!evidence.quiet) controller.enqueue(text)
+            if (!evidence.quiet && !evidence.singleContent) controller.enqueue(text)
             if (complete) {
               controller.enqueue(sse({ choices: [{ finish_reason: 'length' }],
                 ...(!evidence.noUsage ? { usage: { prompt_tokens: promptTokens, completion_tokens: evidence.completion ?? 512, prompt_tokens_details: evidence.cache === 'missing' ? {} : { cached_tokens: evidence.cache === undefined ? 0 : evidence.cache } } } : {}),
-                ...((evidence.timingCache !== undefined || evidence.generationRate !== undefined) ? { timings: { cache_n: evidence.timingCache, predicted_per_second: evidence.generationRate } } : {}) }))
+                ...((evidence.timingCache !== undefined || evidence.generationRate !== undefined || evidence.promptRate !== undefined) ? { timings: { cache_n: evidence.timingCache, predicted_per_second: evidence.generationRate, prompt_per_second: evidence.promptRate } } : {}) }))
               if (!evidence.noDone) controller.enqueue(encoder.encode('data: [DONE]\n\n'))
             }
             controller.close()
@@ -178,6 +178,37 @@ describe('long-context speed test', () => {
       }
     } finally {
       clock.mockRestore()
+    }
+  })
+
+  it('REQ-API-009 excludes delayed termination from the measured generation interval', async () => {
+    for (const singleContent of [true, false]) {
+      const { test } = await fixture(262144, true, false, true, { singleContent })
+      const { results: [row] } = await (await test({ promptChars: 8192, streams: 1 })).json() as {
+        results: [{ complete: boolean; elapsedMs: number; firstContentMs: number; lastContentMs: number }]
+      }
+      expect(row.complete).toBe(true)
+      expect(row.elapsedMs).toBeGreaterThan(0)
+      const span = row.lastContentMs - row.firstContentMs
+      if (singleContent) {
+        expect(span).toBe(0)
+        expect(row).not.toHaveProperty('timingsMs.generation')
+        expect(row).not.toHaveProperty('throughput.generationTokensPerSecond')
+      } else {
+        expect(span).toBeGreaterThan(0)
+        expect(row).toHaveProperty('timingsMs.generation', span)
+        expect(row).toHaveProperty('throughput.generationTokensPerSecond', Math.round(512 * 10000 / span) / 10)
+      }
+    }
+  })
+
+  it('REQ-API-009 keeps upstream rates with missing token counts', async () => {
+    for (const evidence of [{ promptRate: 123 }, { generationRate: 42 }]) {
+      const { test } = await fixture(262144, true, false, true, { ...evidence, noUsage: true })
+      const { results: [row], qualified } = await (await test({ promptChars: 8192, streams: 1 })).json() as { results: [unknown]; qualified: boolean }
+      expect(qualified).toBe(false)
+      expect(row).toMatchObject({ tokens: { promptEstimated: true, completionEstimated: true } })
+      expect(row).toHaveProperty('throughput', 'promptRate' in evidence ? { promptTokensPerSecond: 123 } : { generationTokensPerSecond: 42 })
     }
   })
 

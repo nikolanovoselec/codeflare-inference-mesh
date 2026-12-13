@@ -13,7 +13,7 @@ const MAX_SSE_BYTES = 1_048_576
 interface StreamResult {
   timingsMs?: Omit<SpeedTestMeasurement['timingsMs'], 'generation'> & { generation?: number }
   tokens?: SpeedTestMeasurement['tokens']
-  throughput?: Omit<SpeedTestMeasurement['throughput'], 'generationTokensPerSecond'> & { generationTokensPerSecond?: number }
+  throughput?: Partial<SpeedTestMeasurement['throughput']>
   requestId: string
   status: number
   complete: boolean
@@ -26,19 +26,28 @@ interface StreamResult {
   limitExceeded?: boolean
 }
 
-function measuredRates(measured: SpeedTestMeasurement): Pick<StreamResult, 'timingsMs' | 'throughput'> {
+function measuredRates(measured: SpeedTestMeasurement, observed: SpeedStreamObservation): Pick<StreamResult, 'timingsMs' | 'throughput'> {
   const { timeToFirstToken, total } = measured.timingsMs
-  const generation = total - timeToFirstToken
-  const timingsMs = { timeToFirstToken, total, ...(generation > 0 ? { generation } : {}) }
-  if (measured.tokens.promptEstimated || measured.tokens.completionEstimated) return { timingsMs }
+  const hasContent = observed.firstContentAt !== undefined
   const positive = (n: unknown) => typeof n === 'number' && Number.isFinite(n) && n > 0 ? n : undefined
-  const upstreamRate = positive(measured.upstreamTimings?.predicted_per_second)
-  const duration = positive(measured.upstreamTimings?.predicted_ms) ?? positive(generation)
-  const generationTokensPerSecond = upstreamRate ?? (duration === undefined ? undefined : Math.round(measured.tokens.completion * 10000 / duration) / 10)
-  return { timingsMs, throughput: {
-    promptTokensPerSecond: measured.throughput.promptTokensPerSecond,
-    ...(generationTokensPerSecond === undefined ? {} : { generationTokensPerSecond })
-  } }
+  const generation = observed.firstContentAt === undefined || observed.lastContentAt === undefined
+    ? undefined : positive(observed.lastContentAt - observed.firstContentAt)
+  const derive = (tokens: number, estimated: boolean, ms: number | undefined) =>
+    estimated || !Number.isSafeInteger(tokens) || tokens < 0 || ms === undefined ? undefined : Math.round(tokens * 10000 / ms) / 10
+  const upstream = measured.upstreamTimings
+  const promptTokensPerSecond = positive(upstream?.prompt_per_second) ?? derive(
+    measured.tokens.prompt, measured.tokens.promptEstimated, positive(upstream?.prompt_ms) ?? (hasContent ? positive(timeToFirstToken) : undefined)
+  )
+  const generationTokensPerSecond = positive(upstream?.predicted_per_second) ?? derive(
+    measured.tokens.completion, measured.tokens.completionEstimated, positive(upstream?.predicted_ms) ?? generation
+  )
+  return {
+    ...(hasContent ? { timingsMs: { timeToFirstToken, total, ...(generation === undefined ? {} : { generation }) } } : {}),
+    ...(promptTokensPerSecond !== undefined || generationTokensPerSecond !== undefined ? { throughput: {
+      ...(promptTokensPerSecond === undefined ? {} : { promptTokensPerSecond }),
+      ...(generationTokensPerSecond === undefined ? {} : { generationTokensPerSecond })
+    } } : {})
+  }
 }
 
 function optionsOf(raw: unknown) {
@@ -129,7 +138,7 @@ export async function runLongContextTest(deps: InferenceDeps, request: Request, 
         ...timing(),
         ...(observation.capped ? { limitExceeded: true } : {}),
         tokens: measured.tokens,
-        ...(observation.firstContentAt === undefined ? {} : measuredRates(measured)),
+        ...measuredRates(measured, observation),
         ...(cache !== undefined ? { cacheTokens: cache } : {})
       }
     } catch {
