@@ -22,26 +22,30 @@ type StrataPlacement struct {
 }
 
 // withStrataPlacementLog preserves the serving plan if optional capture fails.
-func withStrataPlacementLog(dir string, rendered []byte) ([]byte, string) {
+func withStrataPlacementLog(dir string, rendered []byte) ([]byte, *os.File) {
 	path := filepath.Join(dir, "engine.log")
-	if err := writeStrataPrivateFile(path, nil); err != nil {
-		return rendered, ""
-	}
 	var config map[string]json.RawMessage
 	if err := json.Unmarshal(rendered, &config); err != nil || config == nil {
-		return rendered, ""
+		return rendered, nil
 	}
 	config["log"], _ = json.Marshal(path)
 	configured, err := json.Marshal(config)
 	if err != nil {
-		return rendered, ""
+		return rendered, nil
 	}
-	return configured, path
+	// Create exclusively and retain the descriptor for this Control launch.
+	// Readers never reopen the path, even if it is replaced by a FIFO or link.
+	capture, err := os.OpenFile(path, os.O_RDONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return rendered, nil
+	}
+	return configured, capture
 }
 
 type strataPlacementObservation struct {
-	file os.FileInfo
-	scan strataPlacementScan
+	capture *os.File
+	file    os.FileInfo
+	scan    strataPlacementScan
 }
 
 type strataPlacementScan struct {
@@ -54,24 +58,28 @@ func sameStrataPlacementLog(a, b os.FileInfo) bool {
 
 // Snapshot the log before any readiness probes. A log write during probing
 // can be a new engine attempt, so never combine those samples in one report.
-func strataPlacementLogInfo(path string) os.FileInfo {
-	if path == "" {
+func strataPlacementLogInfo(capture *os.File) os.FileInfo {
+	if capture == nil {
 		return nil
 	}
-	info, err := os.Lstat(path)
+	info, err := capture.Stat()
 	if err != nil || !info.Mode().IsRegular() {
 		return nil
 	}
-	return info
+	current, err := os.Lstat(capture.Name())
+	if err != nil || !current.Mode().IsRegular() || !os.SameFile(info, current) {
+		return nil
+	}
+	return current
 }
 
-func (o *strataPlacementObservation) apply(path string, before os.FileInfo, generation *int, p *StrataPlacement) {
-	if generation == nil || *generation != 1 || !sameStrataPlacementLog(before, strataPlacementLogInfo(path)) {
+func (o *strataPlacementObservation) apply(before os.FileInfo, generation *int, p *StrataPlacement) {
+	if generation == nil || *generation != 1 || !sameStrataPlacementLog(before, strataPlacementLogInfo(o.capture)) {
 		return
 	}
 	if !sameStrataPlacementLog(o.file, before) {
-		scan, ok := readStrataPlacementLog(path)
-		if !ok || !sameStrataPlacementLog(before, strataPlacementLogInfo(path)) {
+		scan, ok := readStrataPlacementLog(o.capture)
+		if !ok || !sameStrataPlacementLog(before, strataPlacementLogInfo(o.capture)) {
 			return
 		}
 		o.file, o.scan = before, scan
@@ -107,9 +115,9 @@ var (
 // A fresh private log must fit in the read budget and contain exactly one
 // attempt. Control emits a start marker for each spawn, but only increments
 // the metrics generation at READY; after retries the two cannot be joined.
-func readStrataPlacementLog(path string) (strataPlacementScan, bool) {
+func readStrataPlacementLog(capture *os.File) (strataPlacementScan, bool) {
 	var scan strataPlacementScan
-	b, whole, ok := readStrataLogTail(path, 128<<10)
+	b, whole, ok := readStrataLogTail(capture, 128<<10)
 	if !ok || !whole {
 		return scan, ok
 	}
@@ -117,7 +125,18 @@ func readStrataPlacementLog(path string) (strataPlacementScan, bool) {
 	if !strings.HasSuffix(text, "\n") {
 		return scan, true // A partial line could be the next attempt's marker.
 	}
-	var started, noSSD bool
+	var started, noSSD, ssdConflict, reserveConflict bool
+	observe := func(value **int, conflict *bool, raw string) {
+		if *conflict {
+			return
+		}
+		n := strataPlacementNumber(raw)
+		if n == nil || (*value != nil && **value != *n) {
+			*value, *conflict = nil, true
+			return
+		}
+		*value = n
+	}
 	for _, raw := range strings.Split(text, "\n") {
 		line := strings.TrimSuffix(raw, "\r")
 		switch {
@@ -132,43 +151,38 @@ func readStrataPlacementLog(path string) (strataPlacementScan, bool) {
 			noSSD = true
 		default:
 			if match := strataSSDLine.FindStringSubmatch(line); match != nil {
-				scan.ssd = strataPlacementNumber(match[1])
+				observe(&scan.ssd, &ssdConflict, match[1])
 			}
 			if match := strataReserveLine.FindStringSubmatch(line); match != nil {
-				scan.reserve = strataPlacementNumber(match[1])
+				observe(&scan.reserve, &reserveConflict, match[1])
 			}
 		}
 	}
 	// Some builds also print the generic no-drive line after the SSD line.
-	if scan.ssd == nil && noSSD {
+	if scan.ssd == nil && !ssdConflict && noSSD {
 		scan.ssd = strataPlacementNumber("0")
 	}
 	return scan, true
 }
 
-func readStrataLogTail(path string, limit int64) (data []byte, whole, ok bool) {
-	f, err := os.Open(path)
-	if err != nil {
+func readStrataLogTail(capture *os.File, limit int64) (data []byte, whole, ok bool) {
+	before := strataPlacementLogInfo(capture)
+	if before == nil {
 		return nil, false, false
 	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
+	offset := max(int64(0), before.Size()-limit)
+	n := before.Size()-offset
+	data, err := io.ReadAll(io.NewSectionReader(capture, offset, n))
+	if err != nil || int64(len(data)) != n || !sameStrataPlacementLog(before, strataPlacementLogInfo(capture)) {
 		return nil, false, false
 	}
-	offset := max(int64(0), info.Size()-limit)
-	if _, err := f.Seek(offset, io.SeekStart); err != nil {
-		return nil, false, false
-	}
-	n := info.Size()-offset
-	data, err = io.ReadAll(io.LimitReader(f, n))
-	return data, offset == 0, err == nil && int64(len(data)) == n
+	return data, offset == 0, true
 }
 
 // Keep the journal excerpt bounded and escaped. The writer must be the local
 // service log, never a heartbeat error sink.
-func logStrataTimeout(w io.Writer, path string) {
-	if tail, _, ok := readStrataLogTail(path, 4096); ok && len(tail) != 0 {
+func logStrataTimeout(w io.Writer, capture *os.File) {
+	if tail, _, ok := readStrataLogTail(capture, 4096); ok && len(tail) != 0 {
 		fmt.Fprintf(w, "Strata native readiness timeout, engine log tail: %q\n", tail)
 	}
 }

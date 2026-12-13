@@ -609,7 +609,7 @@ func TestREQRUN027StrataReadinessEnforcesContextFloor(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(live.serve))
 			defer server.Close()
 			manager := NewStrataManager(profile, t.TempDir())
-			result, err := manager.pollStrataLive(context.Background(), server.URL, instance, profile, "", "", "", &strataPlacementObservation{})
+			result, err := manager.pollStrataLive(context.Background(), server.URL, instance, profile, "", "", &strataPlacementObservation{})
 			if tc.ready {
 				if err != nil || !result.APIReady || result.StrataContextWindow != min(tc.models, tc.status) {
 					t.Fatalf("qualifying live context did not yield ready metrics: %+v, %v", result, err)
@@ -987,12 +987,16 @@ func TestREQOBS016NativeStrataReportsObservedExpertPlacement(t *testing.T) {
 	const ref = "qwen4-35b-a3b:Compact"
 	const instance = "10bf71f2392a46cc95e5f87d068a0a2e"
 	var state atomic.Pointer[strataLiveFixture]
+	var duringMetrics atomic.Pointer[func()]
 	var engine atomic.Value
 	engine.Store(`{"engine":{"model":"Compact.strata","gen":1,"vram_experts":8000,"host_experts":2240}}`)
 	state.Store(&strataLiveFixture{model: ref, engineModel: "Compact.strata", instanceID: instance,
 		modelState: "loaded", modelContext: 280576, statusContext: 280576, loaded: true})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/metrics" {
+			if hook := duringMetrics.Swap(nil); hook != nil {
+				(*hook)()
+			}
 			fmt.Fprint(w, engine.Load().(string))
 			return
 		}
@@ -1041,53 +1045,75 @@ q4lite tier: 11000 of 14000 MiB of experts on the card (78.1 % of the experts), 
 		})
 	}
 	awaitPlacement(map[string]any{"vramExperts": float64(8000), "nonVramExperts": float64(2240)})
-	if err := os.WriteFile(config.Log, []byte(engineLog), 0o600); err != nil { t.Fatal(err) }
-	awaitPlacement(map[string]any{"vramExperts": float64(8000), "nonVramExperts": float64(2240), "pinnedRamExperts": float64(2000), "ssdExperts": float64(240), "effectiveReserveMib": float64(2480)})
-	// The log is already ahead at probe time: failed and newer attempts
-	// have complete start markers but the ready sample still names gen 1.
-	const retryLog = `[strata] 2026-12-13 14:43:29 engine started: /private/strata --serve
-q4lite tier: 11000 of 14000 MiB of experts on the card (78.1 % of the experts), the rest in pinned RAM; floor 3000 MiB, 10.1 s
-`
-	if err := os.WriteFile(config.Log, []byte(engineLog+retryLog+retryLog), 0o600); err != nil {
-		t.Fatal(err)
+	// Change the original capture during a probe. Hold the next sample until
+	// the counts-only result from that probe has been observed.
+	resume := make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	pauseNext := func() { <-resume }
+	appendDuringProbe := func() {
+		if err := os.WriteFile(config.Log, []byte(engineLog), 0o600); err != nil {
+			t.Error(err)
+		}
+		engine.Store(`{"engine":{"model":"Compact.strata","gen":1,"vram_experts":8001,"host_experts":2239}}`)
+		duringMetrics.Store(&pauseNext)
 	}
-	awaitPlacement(map[string]any{"vramExperts": float64(8000), "nonVramExperts": float64(2240)})
-	// Skip a generation. Counts remain usable but the log cannot prove
-	// which startup belongs to the engine that supplied them.
+	duringMetrics.Store(&appendDuringProbe)
+	awaitPlacement(map[string]any{"vramExperts": float64(8001), "nonVramExperts": float64(2239)})
+	release()
+	awaitPlacement(map[string]any{"vramExperts": float64(8001), "nonVramExperts": float64(2239), "pinnedRamExperts": float64(1999), "ssdExperts": float64(240), "effectiveReserveMib": float64(2480)})
+
+	// Counts from a later generation remain usable even when the log is
+	// still the same stable, single-attempt file that supplied the reserve.
 	engine.Store(`{"engine":{"model":"Compact.strata","gen":3,"vram_experts":9000,"host_experts":1240}}`)
 	awaitPlacement(map[string]any{"vramExperts": float64(9000), "nonVramExperts": float64(1240)})
+
+	// One marker in a replacement does not prove that it belongs to this launch.
+	replacement := filepath.Join(filepath.Dir(config.Log), "replacement.log")
+	if err := os.WriteFile(replacement, []byte(strings.Replace(engineLog, "2480 MiB", "3000 MiB", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, config.Log); err != nil {
+		t.Fatal(err)
+	}
+	engine.Store(`{"engine":{"model":"Compact.strata","gen":1,"vram_experts":9001,"host_experts":1239}}`)
+	awaitPlacement(map[string]any{"vramExperts": float64(9001), "nonVramExperts": float64(1239)})
 	if err := manager.Stop(ctx); err != nil { t.Fatal(err) }
 	check(nil)
 }
 
 func TestREQOBS016NativeStrataBoundsStartupLogEvidence(t *testing.T) {
+	const reserveLine = "q4lite tier: 11000 of 14000 MiB of experts on the card (78.1 % of the experts), the rest in pinned RAM; floor 2480 MiB, 10.1 s\n"
 	const first = "[strata] 2026-12-13 14:42:29 engine started: /private/strata --serve\n" +
-		"q4lite tier: every expert is in VRAM or pinned RAM, nothing is read from the drive (RAM budget 4096 MiB)\n" +
-		"q4lite tier: 11000 of 14000 MiB of experts on the card (78.1 % of the experts), the rest in pinned RAM; floor 2480 MiB, 10.1 s\n"
-	path := filepath.Join(t.TempDir(), "engine.log")
-	if _, ok := readStrataPlacementLog(path); ok {
+		"q4lite tier: every expert is in VRAM or pinned RAM, nothing is read from the drive (RAM budget 4096 MiB)\n" + reserveLine
+	const disk = "q4lite tier: 240 experts (2.3 %) stay in the model file (RAM budget 4096 MiB): read through a pinned ring of 1024 slots when a layer selects them\n"
+	if _, ok := readStrataPlacementLog(nil); ok {
 		t.Fatal("an unavailable log must not be cached as a completed scan")
 	}
 	for _, tc := range []struct {
-		name, log string
-		observed bool
+		name, log    string
+		reserve, ssd string
 	}{
-		{"explicit no SSD", first, true},
-		{"multiple complete attempts", first + first, false},
-		{"partial next marker", first + "[strata] 2026-12-13", false},
-		{"start marker outside read window", first + strings.Repeat("unrelated output\n", 9000), false},
+		{"explicit no SSD", first, "2480", "0"},
+		{"multiple complete attempts", first + first, "", ""},
+		{"partial next marker", first + "[strata] 2026-12-13", "", ""},
+		{"start marker outside read window", first + strings.Repeat("unrelated output\n", 9000), "", ""},
+		{"conflicting reserve", first + strings.Replace(reserveLine, "2480", "3000", 1) + disk, "", "240"},
+		{"conflicting SSD counts", first + disk + strings.Replace(disk, "240 experts", "120 experts", 1) + disk, "2480", ""},
+		{"repeated equal SSD counts", first + disk + disk, "2480", "240"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := os.WriteFile(path, []byte(tc.log), 0o600); err != nil { t.Fatal(err) }
-			scan, ok := readStrataPlacementLog(path)
-			if !ok { t.Fatal("fixture log was not scanned") }
-			reserve, ssd := scan.reserve, scan.ssd
-			if tc.observed {
-				if reserve == nil || *reserve != 2480 || ssd == nil || *ssd != 0 {
-					t.Fatal("expected explicit reserve and zero SSD experts")
-				}
-			} else if reserve != nil || ssd != nil {
-				t.Fatal("unobserved values leaked from a previous launch")
+			capture, err := os.CreateTemp(t.TempDir(), "engine.log")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer capture.Close()
+			if _, err := capture.WriteString(tc.log); err != nil {
+				t.Fatal(err)
+			}
+			scan, ok := readStrataPlacementLog(capture)
+			if !ok || !reflect.DeepEqual(scan.reserve, strataPlacementNumber(tc.reserve)) || !reflect.DeepEqual(scan.ssd, strataPlacementNumber(tc.ssd)) {
+				t.Fatalf("expected reserve=%q, SSD=%q from the capture; got %+v (read=%v)", tc.reserve, tc.ssd, scan, ok)
 			}
 		})
 	}
@@ -1107,10 +1133,12 @@ func TestREQOBS016NativeStrataServesWithoutStartupCapture(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(blocked, "engine.log"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	manager.capturePlacement = func(_ string, plan []byte) ([]byte, string) { return withStrataPlacementLog(blocked, plan) }
+	manager.capturePlacement = func(_ string, plan []byte) ([]byte, *os.File) { return withStrataPlacementLog(blocked, plan) }
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := manager.Start(ctx); err != nil { t.Fatal(err) }
+	if err := manager.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
 	launch := waitForStrataLaunch(t, ctx, launches)
 	publishStrataReadyFixture(t, launch, port, model)
 	awaitStrata(t, ctx, "native profile must serve without optional capture", manager.APIReady)
@@ -1127,33 +1155,53 @@ func TestREQOBS016NativeStrataServesWithoutStartupCapture(t *testing.T) {
 }
 
 func TestREQOBS016NativeStrataTimeoutPointsToServiceLog(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		const model = "qwen4-35b-a3b:Compact"
-		p := strataProfileFixture(t, model, `{"modelRef":"qwen4-35b-a3b:Compact","bindPort":4600}`)
-		launches := make(chan strataLaunch, 1)
-		manager := managerWithStrataFixture(t, p, "component:strata-q4-lite/strata-q4-lite", []string{"--model", "Compact.strata"}, false, launches)
-		ctx, cancel := context.WithTimeout(context.Background(), 46*time.Minute)
-		defer cancel()
-		if err := manager.Start(ctx); err != nil { t.Fatal(err) }
-		waitForStrataLaunch(t, ctx, launches) // Control never publishes a ready record.
-		time.Sleep(45*time.Minute + time.Second)
-		synctest.Wait()
-		got := manager.Metrics()
-		if got.APIReady || !strings.Contains(got.LastError, "readiness timed out") || !strings.Contains(got.LastError, "Check the node agent service log") {
-			t.Fatalf("expected actionable native readiness timeout, got %+v", got)
-		}
-	})
-}
-
-func TestREQOBS016NativeStrataKeepsBoundedLocalTimeoutExcerpt(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "engine.log")
-	if err := os.WriteFile(path, []byte("old detail\n"+strings.Repeat("x", 4096)+"\x1b[2Jnew failure\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	var journal strings.Builder
-	logStrataTimeout(&journal, path)
-	got := journal.String()
-	if !strings.Contains(got, `\x1b[2Jnew failure\n`) || strings.Contains(got, "old detail") || strings.ContainsRune(got, '\x1b') || len(got) > 4300 {
-		t.Errorf("unexpected local timeout excerpt (length %d)", len(got))
+	for _, replaced := range []bool{false, true} {
+		t.Run(fmt.Sprintf("capture replaced: %t", replaced), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const model = "qwen4-35b-a3b:Compact"
+				p := strataProfileFixture(t, model, `{"modelRef":"qwen4-35b-a3b:Compact","bindPort":4600}`)
+				launches := make(chan strataLaunch, 1)
+				manager := managerWithStrataFixture(t, p, "component:strata-q4-lite/strata-q4-lite", []string{"--model", "Compact.strata"}, false, launches)
+				var journal strings.Builder
+				manager.nativeLog = &journal
+				ctx, cancel := context.WithTimeout(context.Background(), 46*time.Minute)
+				defer cancel()
+				if err := manager.Start(ctx); err != nil {
+					t.Fatal(err)
+				}
+				launch := waitForStrataLaunch(t, ctx, launches) // Control never publishes a ready record.
+				path := filepath.Join(filepath.Dir(strataArg(launch.argv, "--profile")), "engine.log")
+				const sentinel = "private native failure"
+				if err := os.WriteFile(path, []byte("old detail\n"+strings.Repeat("x", 4096)+"\x1b[2J"+sentinel+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if replaced {
+					if err := os.Remove(path); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Mkdir(path, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				time.Sleep(45*time.Minute + time.Second)
+				synctest.Wait()
+				got := manager.Metrics()
+				report, err := json.Marshal(got)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got.APIReady || !strings.Contains(got.LastError, "readiness timed out") || !strings.Contains(got.LastError, "Check the node agent service log") || strings.Contains(string(report), sentinel) {
+					t.Fatalf("expected actionable native readiness timeout without private output, got %+v", got)
+				}
+				excerpt := journal.String()
+				if replaced {
+					if excerpt != "" {
+						t.Error("reported an excerpt from an unsuitable capture path")
+					}
+				} else if !strings.Contains(excerpt, `\x1b[2J`+sentinel+`\n`) || strings.Contains(excerpt, "old detail") || strings.ContainsRune(excerpt, '\x1b') || len(excerpt) > 4300 {
+					t.Errorf("unexpected local timeout excerpt (length %d)", len(excerpt))
+				}
+			})
+		})
 	}
 }
