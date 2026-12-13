@@ -478,6 +478,27 @@ describe('Access-first setup and host gating contracts', () => {
   })
 
 
+  it.each([
+    { usage: { prompt_tokens: 96 }, tokens: { prompt: 96, promptEstimated: false, completionEstimated: true } },
+    { usage: { completion_tokens: 2 }, tokens: { completion: 2, promptEstimated: true, completionEstimated: false } }
+  ])('REQ-API-009 marks each ordinary estimate independently', async ({ usage, tokens }) => {
+    const mesh = {
+      fetch: async () => new Response(`data: ${JSON.stringify({ choices: [{ delta: { content: 'ok' } }], usage })}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } }),
+      connect() { throw new Error('connect is not used by speed-test forwarding') }
+    } as Fetcher
+    const { router, store } = routerFixture({ mesh })
+    await store.putToken(await createTokenRecord('automation', 'auto-secret', 1_700_000_000_000))
+    await store.seedDefaultProfiles(DEFAULT_MODEL_PROFILES)
+    await store.upsertNode(nodeFixture())
+
+    const response = await router(new Request('https://router.test/api/v1/speed-test', {
+      method: 'POST', headers: { ...bearer('auto-secret'), 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'codeflare-mesh', promptTokens: 64, maxTokens: 16 })
+    }))
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({ tokens })
+  })
+
   it('REQ-API-009 surfaces a pre-map stored speed test as the seed map entry', async () => {
     const { router, store } = routerFixture({})
     await store.putToken(await createTokenRecord('automation', 'auto-secret', 1_700_000_000_000))

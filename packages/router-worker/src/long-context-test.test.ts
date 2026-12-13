@@ -3,7 +3,7 @@ import { buildCustomProfile } from './profiles'
 import { bearer, mintKey, routerFixture } from './router-test-support'
 import { nodeFixture } from './test-helpers'
 
-type Evidence = { finalizationDelayMs?: number; timingFrames?: readonly Record<string, number>[]; singleContent?: boolean; promptRate?: number; legacyAdmission?: boolean; generationRate?: number;  earlyDone?: boolean; earlierCache?: number; quiet?: boolean; crossing?: boolean;  noDone?: boolean; noUsage?: boolean; completion?: number; cache?: unknown; timingCache?: unknown; oversized?: boolean; disconnect?: boolean; denied?: boolean }
+type Evidence = { contentOverflow?: boolean; finalizationDelayMs?: number; timingFrames?: readonly Record<string, number>[]; singleContent?: boolean; promptRate?: number; legacyAdmission?: boolean; generationRate?: number;  earlyDone?: boolean; earlierCache?: number; quiet?: boolean; crossing?: boolean;  noDone?: boolean; noUsage?: boolean; completion?: number; cache?: unknown; timingCache?: unknown; oversized?: boolean; disconnect?: boolean; denied?: boolean }
 
 async function fixture(promptTokens = 262144, complete = true, busy = false, overlap = true, evidence: Evidence = {}) {
   const model = 'qwen4-35b-a3b-compact'
@@ -32,6 +32,15 @@ async function fixture(promptTokens = 262144, complete = true, busy = false, ove
       return new Response(new ReadableStream<Uint8Array>({
         cancel() { timers.forEach(clearTimeout) },
         start(controller) {
+          if (evidence.contentOverflow) {
+            controller.enqueue(sse({ choices: [{ delta: { content: 'x'.repeat(32_768) } }], usage: { prompt_tokens: 262144, completion_tokens: 12 }, timings: { cache_n: 0, prompt_per_second: 123, predicted_per_second: 42 } }))
+            timers.push(setTimeout(() => {
+              controller.enqueue(sse({ choices: [{ delta: { content: 'y' }, finish_reason: 'length' }], usage: { prompt_tokens: 100, completion_tokens: 20 }, timings: { cache_n: 9, prompt_per_second: 500, predicted_per_second: 600 } }))
+              controller.enqueue(encoder.encode('data: [DONE]\n\n'))
+              controller.close()
+            }, 45))
+            return
+          }
           if (evidence.earlyDone) controller.enqueue(encoder.encode('data: [DONE]\n\n'))
           if (evidence.earlierCache !== undefined) controller.enqueue(sse({ timings: { cache_n: evidence.earlierCache } }))
           if (offset === 0 && !evidence.quiet && !(firstStream && evidence.crossing)) controller.enqueue(text)
@@ -151,6 +160,22 @@ describe('long-context speed test', () => {
       expect(body.results[0]).toMatchObject({ complete: false, elapsedMs: expect.any(Number), firstContentMs: expect.any(Number), lastContentMs: expect.any(Number), ...(evidence.oversized || evidence.crossing ? { limitExceeded: true } : {}) })
       for (const row of body.results.slice(1)) expect(row).toMatchObject({ complete: true })
     }
+  })
+
+  it('REQ-API-009 preserves accepted measurements when the next frame exceeds the content limit', async () => {
+    const { test } = await fixture(262144, true, false, true, { contentOverflow: true })
+    const response = await test({ promptChars: 8192, streams: 1 })
+    const { results: [row], qualified } = await response.json() as { results: [{ firstContentMs: number }]; qualified: boolean }
+    expect(response.status).toBe(200)
+    expect(qualified).toBe(false)
+    expect(row).toMatchObject({
+      complete: false, limitExceeded: true, cacheTokens: 0,
+      tokens: { prompt: 262144, completion: 12, promptEstimated: false, completionEstimated: false },
+      throughput: { promptTokensPerSecond: 123, generationTokensPerSecond: 42 },
+      lastContentMs: row.firstContentMs
+    })
+    expect(row.firstContentMs).toEqual(expect.any(Number))
+    expect(row).not.toHaveProperty('finishReason')
   })
 
   it('REQ-API-009 omits content timings without observed content', async () => {

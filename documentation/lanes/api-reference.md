@@ -555,6 +555,8 @@ Ordinary Speed Test:
 | `502` | The selected node could not be reached over Mesh transport. | `node_unreachable` error body. |
 | `503` | No eligible node is ready to serve, or the node upstream token is not configured. | `no_healthy_node` or `upstream_token_missing` error body. |
 
+For both modes, `tokens.promptEstimated` and `tokens.completionEstimated` are set independently. Each is `true` when neither upstream usage nor timing metadata supplies its corresponding count. Estimated counts cannot qualify a long-context batch.
+
 **Implements:** [REQ-API-009](../../sdd/spec/control-plane-api.md#req-api-009-programmatic-speed-test), [REQ-ADM-034](../../sdd/spec/setup-admin.md#req-adm-034-direct-router-speed-test)
 
 <a id="long-context-speed-test"></a>
@@ -576,7 +578,7 @@ Ordinary Speed Test:
 
 **Measurement.** The result includes `requestId`, `model`, `nodeId`, `profileId`, `profileVersion` (the revision verified at admission), `promptChars`, `streams`, `targetPromptTokens`, `maxTokens`, `overlapMs`, `qualified`, and `results`. Each stream reports `requestId`, `status`, `complete`, `timedOut`, and `elapsedMs`, including on failure. When parsing returns a measurement, the row includes `tokens`, plus router wall-clock `timingsMs` if content was observed. The wall-clock `timingsMs.generation` is the positive span between the first and last observed content events, excluding any delay before the final usage or `[DONE]` frame. It is omitted without a positive span. <!-- @impl: packages/router-worker/src/long-context-test.ts::runLongContextTest -->
 
-The runtime’s positive reported rates are retained even when token counts are estimated. Otherwise each rate requires its corresponding measured count and positive timing: an upstream duration if available, or router TTFT for prompt throughput and the observed content span for generation. A rate with insufficient evidence is omitted. <!-- @impl: packages/router-worker/src/long-context-test.ts::measuredRates -->
+The optional `throughput.promptTokensPerSecond` and `throughput.generationTokensPerSecond` each retain the latest finite positive rate from accepted frames, even if its token count is estimated. A frame exceeding the decoded-content ceiling contributes no measurements. Without a reported rate, derivation requires the corresponding measured count and positive timing: upstream duration if available, otherwise router TTFT for prompt throughput or observed content span for generation. Rates with insufficient evidence or non-finite derived values are omitted. <!-- @impl: packages/router-worker/src/long-context-test.ts::measuredRates -->
 
 Counts marked with `tokens.promptEstimated` or `tokens.completionEstimated` are diagnostic estimates only. `limitExceeded: true` marks an incomplete stream stopped by the incoming SSE byte ceiling or decoded content ceiling. `cacheTokens`, `finishReason`, `firstContentMs` and `lastContentMs` appear only when observed; content offsets are relative to batch start at the router. A missing, invalid or conflicting cache measurement is not a verified zero. Bytes after an in-budget `[DONE]` do not affect measurements or the byte ceiling, even in the same read. A terminator beyond the byte ceiling cannot complete the stream. <!-- @impl: packages/router-worker/src/speed-test.ts::measureSpeedStream -->
 

@@ -239,6 +239,12 @@ export async function measureSpeedStream(
       if (!data) continue
       try {
         const parsed = JSON.parse(data) as { choices?: Array<{ delta?: { content?: string; reasoning_content?: string }; finish_reason?: unknown }>; usage?: Record<string, unknown>; timings?: Record<string, unknown> }
+        const readContent = () => parsed.choices?.map(choice => choice.delta?.content ?? choice.delta?.reasoning_content ?? '').join('') ?? ''
+        const observedContent = observation ? readContent() : undefined
+        if (observation && observedContent !== undefined && outputChars + observedContent.length > maxOutputChars) {
+          observation.capped = true
+          break
+        }
         if (observation) {
           observeCache(observation, parsed.usage, parsed.timings)
           const promptRate = timingNumber(parsed.timings, 'prompt_per_second')
@@ -250,7 +256,7 @@ export async function measureSpeedStream(
         if (parsed.timings) upstreamTimings = parsed.timings
         const reason = parsed.choices?.[0]?.finish_reason
         if (observation && typeof reason === 'string') observation.finishReason = reason
-        const content = parsed.choices?.map((choice) => choice.delta?.content ?? choice.delta?.reasoning_content ?? '').join('') ?? ''
+        const content = observedContent ?? readContent()
         if (content) {
           if (firstTokenAt === 0) firstTokenAt = Date.now()
           if (observation) {
@@ -263,9 +269,8 @@ export async function measureSpeedStream(
       } catch {
         // Ignore keep-alives and non-OpenAI SSE lines.
       }
-      if (observation && outputChars > maxOutputChars) break
     }
-    if (observation && (take < bytes.byteLength || outputChars > maxOutputChars || observation.done)) {
+    if (observation && (take < bytes.byteLength || observation.capped || observation.done)) {
       if (!observation.done) observation.capped = true
       void reader.cancel().catch(() => undefined)
       break
