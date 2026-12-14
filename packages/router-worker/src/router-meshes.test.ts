@@ -572,29 +572,52 @@ describe('multi-mesh machine groups', () => {
     expect(observed.size).toBe(2_025)
   }, 20_000)
 
-  it('REQ-ADM-020 preserves page progress and fresh evidence through cache churn', async () => {
+  async function evictVerdictsWithUnrelatedPages(router: (request: Request) => Promise<Response>, store: MemoryStore, token: string) {
+    for (let i = 0; i < 2_000; i++) await store.upsertNode(nodeFixture({ id: `other-${String(i).padStart(4, '0')}` }))
+    const confirmed = new Set<string>()
+    let cursor = ''
+    // Each read fits the probe budget. Follow the returned cursor at a fixed clock.
+    for (let offset = 0; offset < 2_000; offset += 24) {
+      const page = await router(new Request(`https://router.test/api/v1/nodes?q=other-&limit=24&cursor=${encodeURIComponent(cursor)}`, { headers: bearer(token) }))
+      expect(page.status).toBe(200)
+      const { nodes, nextCursor } = await page.json() as { nodes: { id: string; displayStatus: string }[]; nextCursor: string | null }
+      expect(nodes).toHaveLength(Math.min(24, 2_000 - offset))
+      for (const node of nodes) {
+        expect(node.id).toMatch(/^other-/)
+        expect(node.displayStatus).toBe('Serving')
+        confirmed.add(node.id)
+      }
+      if (offset + 24 < 2_000) expect(nextCursor).toBeTruthy()
+      else expect(nextCursor).toBeNull()
+      cursor = nextCursor ?? ''
+    }
+    expect(confirmed.size).toBe(2_000)
+  }
+
+  it('REQ-ADM-020 preserves page progress when fresh verdicts are evicted', async () => {
     const { router, store } = routerFixture()
     const token = await mintKey(router)
     for (let i = 0; i < 25; i++) await store.upsertNode(nodeFixture({ id: `page-${String(i).padStart(2, '0')}` }))
-    const readNodes = async (path: string, credential: string) => {
-      const response = await router(new Request(`https://router.test${path}`, { headers: bearer(credential) }))
+    const page = async () => {
+      const response = await router(new Request('https://router.test/api/v1/nodes?q=page&limit=25', { headers: bearer(token) }))
       expect(response.status).toBe(200)
       return (await response.json() as { nodes: { id: string; displayStatus: string }[] }).nodes
     }
-    const page = () => readNodes('/api/v1/nodes?q=page&limit=25', token)
-    expect((await page()).at(-1)?.displayStatus).toBe('Preparing')
-    for (let i = 0; i < 2_025; i++) await store.upsertNode(nodeFixture({ id: `other-${String(i).padStart(4, '0')}` }))
-    // Fill the cache without advancing the clock, so the first evicted verdicts are still fresh.
-    for (let poll = 0; poll < 84; poll++) {
-      const nodes = poll === 82 ? await readNodes('/admin/status', 'admin-secret') : await readNodes('/api/v1/nodes?q=other-', token)
-      if (poll === 82) expect(nodes.find(node => node.id === 'page-00')?.displayStatus).toBe('Serving')
-    }
-    expect((await page()).at(-1)?.displayStatus).toBe('Serving')
+    expect(await page()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 'page-23', displayStatus: 'Serving' }),
+      expect.objectContaining({ id: 'page-24', displayStatus: 'Preparing' })
+    ]))
+    await evictVerdictsWithUnrelatedPages(router, store, token)
+    expect(await page()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 'page-23', displayStatus: 'Preparing' }),
+      expect.objectContaining({ id: 'page-24', displayStatus: 'Serving' })
+    ]))
   }, 20_000)
 
-  it('REQ-ADM-020 does not revive superseded readiness after an overlapping verdict is evicted', async () => {
+  it.each([false, true])('REQ-ADM-020 does not revive superseded readiness after an overlapping verdict is evicted (audit failure: %s)', async auditFails => {
     const start = 1_700_000_000_000
     let now = start
+    let reachable = true
     const store = new MemoryStore(() => now)
     let release!: () => void
     const held = new Promise<void>(resolve => { release = resolve })
@@ -604,10 +627,11 @@ describe('multi-mesh machine groups', () => {
     vi.spyOn(store, 'listAudit').mockImplementationOnce(async limit => {
       started()
       await held
+      if (auditFails) throw new Error('audit read failed')
       return original(limit)
     })
     const { router } = routerFixture({ store, now: () => now, mesh: { fetch: async (input: RequestInfo | URL, _init?: RequestInit) => {
-      if (now >= start + 5_000 && new URL(String(input)).hostname === '100.64.1.30') throw new Error('inference transport unreachable')
+      if (!reachable && new URL(String(input)).hostname === '100.64.1.30') throw new Error('inference transport unreachable')
       return new Response(null, { status: 401, headers: { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff' } })
     } } as Fetcher })
     const token = await mintKey(router)
@@ -618,20 +642,21 @@ describe('multi-mesh machine groups', () => {
     await projecting
     try {
       now += 5_000
+      reachable = false
       expect(await (await detail()).json()).toMatchObject({ node: { displayStatus: 'Disconnected' } })
-      for (let i = 0; i < 2_000; i++) await store.upsertNode(nodeFixture({ id: `other-${String(i).padStart(4, '0')}` }))
-      for (let offset = 0; offset < 2_000; offset += 24) {
-        const cursor = offset ? `other-${String(offset - 1).padStart(4, '0')}` : ''
-        const page = await router(new Request(`https://router.test/api/v1/nodes?q=other-&limit=24&cursor=${cursor}`, { headers: bearer(token) }))
-        const { nodes } = await page.json() as { nodes: { displayStatus: string }[] }
-        expect(nodes).toHaveLength(Math.min(24, 2_000 - offset))
-        expect(nodes.every(node => node.displayStatus === 'Serving')).toBe(true)
-      }
+      await evictVerdictsWithUnrelatedPages(router, store, token)
     } finally { release() }
-    expect(await (await fleet).json()).toMatchObject({
-      nodes: [expect.objectContaining({ id: 'target', displayStatus: 'Disconnected' })],
-      profileReadiness: expect.arrayContaining([expect.objectContaining({ profileId: 'mesh-smoke-qwen25-1.5b', ready: 0 })])
-    })
+    const response = await fleet
+    expect(response.status).toBe(auditFails ? 500 : 200)
+    if (!auditFails) {
+      expect(await response.json()).toMatchObject({
+        nodes: [expect.objectContaining({ id: 'target', displayStatus: 'Disconnected' })],
+        profileReadiness: expect.arrayContaining([expect.objectContaining({ profileId: 'mesh-smoke-qwen25-1.5b', ready: 0 })])
+      })
+    }
+    // No clock advance: any leaked verdict would still suppress a new probe.
+    reachable = true
+    expect(await (await detail()).json()).toMatchObject({ node: { displayStatus: 'Serving' } })
   }, 20_000)
 
   it.each(['/admin/status', '/api/v1/status?detail=full'])('REQ-ADM-020 expires cached labels and counts after final fleet data loading on %s', async path => {
