@@ -477,7 +477,10 @@ describe('multi-mesh machine groups', () => {
 
   it('REQ-ADM-020 reports a ready node as Disconnected when the router cannot reach it and restores Serving on recovery', async () => {
     let transport: 'reachable' | 'unreachable' | 'redirect' = 'reachable'
-    const { router, store } = routerFixture({ mesh: { fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+    let now = 1_700_000_000_000
+    let calls = 0
+    const { router, store } = routerFixture({ now: () => now, mesh: { fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls++
       const probe = new Request(input, init)
       expect(probe.url).toBe('http://100.64.1.10:8080/v1/chat/completions')
       expect(probe.method).toBe('HEAD')
@@ -499,14 +502,46 @@ describe('multi-mesh machine groups', () => {
       }
     }
     await expectStatus('Serving', 'online')
+    now += 5_000
     transport = 'unreachable'
     await expectStatus('Disconnected', 'online')
+    now += 5_000
     transport = 'redirect'
     await expectStatus('Disconnected', 'online')
+    now += 5_000
     transport = 'reachable'
     await expectStatus('Serving', 'online')
     await store.upsertNode({ ...node, status: 'offline' })
     await expectStatus('Offline', 'offline')
+    const before = calls
+    const octets = node.meshIp.split('.')
+    octets[2] = octets[2]!.padStart(3, '0')
+    await store.upsertNode({ ...node, meshIp: octets.join('.') })
+    await expectStatus('Disconnected', 'online')
+    expect(calls).toBe(before)
+  })
+
+  it('REQ-ADM-020 does not starve healthy nodes behind slow probe candidates', async () => {
+    let now = 1_700_000_000_000
+    const { router, store } = routerFixture({ now: () => now, mesh: { fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new URL(String(input)).hostname === '100.64.1.30') {
+        return new Response(null, { status: 401, headers: { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff' } })
+      }
+      await new Promise<void>(resolve => init?.signal?.addEventListener('abort', () => resolve(), { once: true }))
+      throw new Error('inference transport timed out')
+    } } as Fetcher })
+    const token = await mintKey(router)
+    for (let i = 0; i < 6; i++) await store.upsertNode(nodeFixture({ id: `slow-${i}`, meshIp: `100.64.1.${i + 10}` }))
+    await store.upsertNode(nodeFixture({ id: 'z-healthy', meshIp: '100.64.1.30' }))
+    const bulk = async () => {
+      const result = await router(new Request('https://router.test/api/v1/nodes', { headers: bearer(token) }))
+      return (await result.json() as { nodes: { id: string; displayStatus: string }[] }).nodes.find(n => n.id === 'z-healthy')?.displayStatus
+    }
+    expect(await bulk()).toBe('Preparing')
+    now += 5_000
+    expect(await bulk()).toBe('Serving')
+    const detail = await router(new Request('https://router.test/api/v1/nodes/z-healthy', { headers: bearer(token) }))
+    expect(await detail.json()).toMatchObject({ node: { displayStatus: 'Serving' } })
   })
 
   it('REQ-ADM-020 REQ-API-004 node projections carry the derived operator status vocabulary', async () => {

@@ -5,7 +5,7 @@
  * `./admin-ui-test-support`.
  */
 import { ADMIN_UI_NODES_TABLE, ADMIN_UI_PLAYGROUND, ADMIN_UI_TOKS_TRACE, adminUiHtml } from './admin-ui'
-import { dashboardHarness, dashboardProfiles, statusFixture } from './admin-ui-test-support'
+import { dashboardHarness, dashboardProfiles, rowOrder, statusFixture } from './admin-ui-test-support'
 import { descendants } from './admin-ui-harness'
 import { describe, expect, it } from 'vitest'
 
@@ -452,6 +452,22 @@ describe('dashboard throughput trace and playground contracts', () => {
     expect(descendants(row).find((el) => el.getAttribute('data-runtime') !== null)!.getAttribute('data-runtime')).toBe('vllm')
   })
 
+
+  it('REQ-ADM-039 excludes disconnected nodes from serving counts and filters until recovery', async () => {
+    const profile = { id: 'model', displayName: 'Model', upstreamModel: 'model', publicAliases: ['codeflare-mesh'], active: true, runtime: 'meshllm', meshllm: { split: false } }
+    const meshes = [{ id: 'default', name: 'Default', alias: 'codeflare-mesh', machineCount: 1, modelCount: 1 }]
+    for (const displayStatus of ['Disconnected', 'Serving']) {
+      const nodes = [{ id: 'node', status: 'online', displayStatus, activeProfileIds: ['model'], metrics: { runtimeState: 'ready', activeRequests: 0, readyModels: ['model'] } }]
+      const harness = await dashboardHarness({ status: statusFixture({ profiles: [profile], meshes, nodes }) })
+      const serving = displayStatus === 'Serving'
+      const tile = descendants(harness.byId('overview-tiles')).find(el => el.dataset.stat === 'nodes')!
+      expect(descendants(tile).find(el => el.dataset.value !== undefined)?.dataset.value).toBe(serving ? '1/1' : '0/1')
+      const card = descendants(harness.byId('overview-mesh')).find(el => el.getAttribute('data-mesh-status') === 'default')!
+      expect(card.getAttribute('data-serving')).toBe(serving ? '1' : '0')
+      await harness.clickAction('nodes-filter', { filter: 'ready' })
+      expect(rowOrder(harness)).toEqual(serving ? ['node'] : [])
+    }
+  })
 
   it('REQ-ADM-039 overview mesh status cards summarize each mesh: model, machines, serving, last speed test', async () => {
     const meshes = [

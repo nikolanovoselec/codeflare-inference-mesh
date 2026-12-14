@@ -97,7 +97,8 @@ export const CLIENT_NODE_STATE = `\
   // loading — includes failed, which is online-but-not-serving), offline (no heartbeat).
   function nodeCategory(node) {
     if (node.status === 'offline' || node.status === 'revoked') return 'offline';
-    if (node.deactivated) return 'active';
+    if (node.deactivated || node.status === 'draining') return 'active';
+    if (node.displayStatus) return node.displayStatus === 'Serving' ? 'ready' : 'active';
     if (nodeReady(node)) return 'ready';
     return 'active';
   }
@@ -221,8 +222,8 @@ export const CLIENT_NODE_STATE = `\
     return token ? (WORK_STATE_LABELS[token] || humanizeKey(token)) : '';
   }
   function nodeServingCapacity(node) {
-    if (node.runtime === 'strata') return node.displayStatus === 'Serving';
     if (node.status !== 'online' || node.deactivated) return false;
+    if (node.displayStatus || node.runtime === 'strata') return node.displayStatus === 'Serving';
     const metrics = node.metrics || {};
     if (splitReadinessBlocksRuntime(metrics.splitReadiness, metrics)) return false;
     if (nodeReady(node) || ((metrics.stageCount || 0) > 0 && metrics.apiReady === true && metrics.consoleReady === true)) return true;

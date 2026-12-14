@@ -179,7 +179,7 @@ function nodesSection(): string {
   return sectionPanel({
     id: 'nodes',
     title: 'Nodes',
-    description: 'The machines running your models. Serving = answering requests. Preparing = downloading or loading. Disconnected = checked in, but the router cannot reach a ready inference endpoint. Offline = has not checked in. Error = needs attention.',
+    description: 'The machines running your models. Serving = answering requests. Preparing = downloading, loading, or awaiting a reachability check. Disconnected = checked in, but the router cannot reach a ready inference endpoint. Offline = has not checked in. Error = needs attention.',
     actions: button({ action: 'status-refresh', label: 'Refresh', variant: 'primary' }),
     body: `<div class="node-filters form-actions" role="group" aria-label="Filter machines">
 <button class="btn btn-ghost" type="button" id="node-filter-all" data-action="nodes-filter" data-filter="all" aria-current="page">All</button>

@@ -6,7 +6,7 @@ import { json, readJson } from '../http'
 import { listMeshes } from '../meshes'
 import { meshHealth } from '../mesh-state'
 import { meshSummary } from './meshes'
-import type { ModelProfile, NodeRecord } from '../types'
+import { membershipGeneration, type ModelProfile, type NodeRecord } from '../types'
 import { newestSpeedTest, storedSpeedTests } from '../speed-test'
 import { nodeMeshId, profileMeshId } from '../profiles'
 import { redactSecrets } from '../auth'
@@ -126,35 +126,62 @@ function nodeDisplayStatus(node: NodeRecord, readiness: NodeReadiness): string {
 }
 
 const MAX_PARALLEL_NODE_PROBES = 6
+const NODE_PROBE_FRESH_MS = 5_000
+const MAX_NODE_OBSERVATIONS = 2_000
+
+type ReachabilityObservation = { attemptedAt: number; status?: 'Serving' | 'Disconnected' }
+// Share observations across projections in a warm Worker for the same bindings.
+// A cold Worker starts unobserved, never with an inferred transport failure.
+const reachabilityByEnvironment = new WeakMap<RouterDeps['env'], Map<string, ReachabilityObservation>>()
 
 export async function observeNodeStatuses(deps: RouterDeps, nodes: readonly NodeRecord[], readiness: NodeReadiness): Promise<ReadonlyMap<string, string>> {
   const statuses = new Map<string, string>()
-  const candidates = nodes.filter((node) => {
+  const observations = reachabilityByEnvironment.get(deps.env) ?? new Map<string, ReachabilityObservation>()
+  reachabilityByEnvironment.set(deps.env, observations)
+  const candidates: { id: string; key: string; url: string; lastAttempt: number }[] = []
+  for (const node of nodes) {
     const status = nodeDisplayStatus(node, readiness)
-    // Do not display Serving without current reachability evidence.
-    statuses.set(node.id, status === 'Serving' ? 'Disconnected' : status)
-    return status === 'Serving'
-  })
-  if (!candidates.length) return statuses
-  const budget = AbortSignal.timeout(3_000)
-  const pending = candidates.values()
-  await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL_NODE_PROBES, candidates.length) }, async () => {
-    for (const node of pending) {
-      if (budget.aborted) break
-      try {
-        // The agent rejects an unauthenticated HEAD on its inference path before
-        // forwarding anything. This tests the private route without credentials,
-        // generation, reservations, or a new endpoint on deployed agents.
-        const response = await deps.mesh.fetch(meshUrl(node, '/v1/chat/completions', deps.env), {
-          method: 'HEAD', redirect: 'manual', signal: AbortSignal.any([budget, AbortSignal.timeout(1_500)])
-        })
-        if (response.status === 401 && response.headers.get('x-content-type-options') === 'nosniff' &&
-          response.headers.get('content-type') === 'text/plain; charset=utf-8') statuses.set(node.id, 'Serving')
-        await response.body?.cancel()
-      } catch {
-        // A failed observation leaves only this node Disconnected.
-      }
+    if (status !== 'Serving') {
+      statuses.set(node.id, status)
+      continue
     }
+    let url: string
+    try {
+      url = meshUrl(node, '/v1/chat/completions', deps.env)
+    } catch {
+      statuses.set(node.id, 'Disconnected')
+      continue
+    }
+    const key = JSON.stringify([node.id, node[membershipGeneration], url])
+    const prior = observations.get(key)
+    if (prior && prior.attemptedAt <= readiness.now && readiness.now - prior.attemptedAt < NODE_PROBE_FRESH_MS) {
+      statuses.set(node.id, prior.status ?? 'Preparing')
+      continue
+    }
+    statuses.set(node.id, 'Preparing')
+    candidates.push({ id: node.id, key, url, lastAttempt: prior?.attemptedAt ?? -Infinity })
+  }
+  // Untested and least-recently attempted nodes go first, regardless of earlier timeouts.
+  const next = candidates.sort((a, b) => a.lastAttempt - b.lastAttempt).slice(0, MAX_PARALLEL_NODE_PROBES)
+  await Promise.all(next.map(async ({ id, key, url }) => {
+    const observation: ReachabilityObservation = { attemptedAt: readiness.now }
+    observations.delete(key)
+    observations.set(key, observation)
+    if (observations.size > MAX_NODE_OBSERVATIONS) observations.delete(observations.keys().next().value!)
+    let status: NonNullable<ReachabilityObservation['status']> = 'Disconnected'
+    try {
+      // The agent rejects this unauthenticated HEAD before reaching the runtime.
+      const response = await deps.mesh.fetch(url, {
+        method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(1_500)
+      })
+      if (response.status === 401 && response.headers.get('x-content-type-options') === 'nosniff' &&
+        response.headers.get('content-type') === 'text/plain; charset=utf-8') status = 'Serving'
+      await response.body?.cancel()
+    } catch {
+      // Failure affects only this node; skipped candidates remain unconfirmed.
+    }
+    observation.status = status
+    statuses.set(id, status)
   }))
   return statuses
 }
@@ -187,7 +214,7 @@ function profileReadiness(profiles: readonly ModelProfile[], nodes: readonly Nod
     // Readiness counts only same-group machines (REQ-SCH-006): a reassigned node
     // still self-reporting the profile id must not count toward another mesh.
     const matching = nodes.filter((node) => nodeMeshId(node) === profileMeshId(profile) && node.activeProfileIds.includes(profile.id))
-    const readyNodes = matching.filter((node) => statuses.get(node.id) !== 'Disconnected' && nodeReadyForProfile(node, profile, now, env))
+    const readyNodes = matching.filter((node) => statuses.get(node.id) === 'Serving' && nodeReadyForProfile(node, profile, now, env))
     const ready = readyNodes.length
     const readyIds = new Set(readyNodes.map((node) => node.id))
     const downloading = matching.filter((node) => !readyIds.has(node.id) && (node.metrics?.runtimeState === 'downloading' || node.metrics?.runtimeState === 'starting')).length

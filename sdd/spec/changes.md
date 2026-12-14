@@ -2,6 +2,8 @@
 
 ## 2026-12-14
 
+- Mesh shows otherwise ready machines as Disconnected when their inference path cannot be reached and excludes them from serving counts. ([REQ-ADM-020](setup-admin.md#req-adm-020-node-status-clarity-and-filtering), [REQ-ADM-039](setup-admin.md#req-adm-039-overview-mesh-status-cards))
+
 - New Qwen4 Strata profiles and explicit prefill resets use 1,024-token chunks without overwriting existing operator choices. ([REQ-RUN-032](runtime-profiles.md#req-run-032-qwen4-performance-presets))
 
 ## 2026-12-13
