@@ -622,11 +622,12 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
 
     const atomic = await setup()
     const override = await atomic.create({ modelRef: 'qwen4-35b-a3b:Compact', strata: { prefill: 2048 } })
+    expect((await atomic.list()).find(profile => profile.id === override.id)?.strata).toHaveProperty('prefill', 2048)
     const cleared = await atomic.config(override.id, { modelRef, strata: { prefill: null } })
     expect(cleared.status).toBe(200)
-    const result = await cleared.json() as { model: { strata: Record<string, unknown> } }
-    expect(result.model.strata).toMatchObject({ modelRef, kv: 'int8' })
-    expect(result.model.strata).not.toHaveProperty('prefill')
+    const result = (await atomic.list()).find(profile => profile.id === override.id)
+    expect(result?.strata).toMatchObject({ modelRef, kv: 'int8' })
+    expect(result?.strata).not.toHaveProperty('prefill')
   })
 
   it('REQ-RUN-026: applies explicit settings on create and resolves the remaining defaults', async () => {

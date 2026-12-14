@@ -18,6 +18,7 @@ const ACTION_CODEQL_UPLOAD_SARIF = 'github/codeql-action/upload-sarif@1bd86f2fdb
 const ACTION_SCORECARD = 'ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5'
 
 type Step = {
+  readonly 'continue-on-error'?: boolean | string
   readonly if?: string
   readonly name?: string
   readonly run?: string
@@ -421,25 +422,36 @@ describe('workflow contract values', () => {
     const reserve = stepByName(job, 'Reserve stable release tag')!
     const position = (name: string) => job.steps.findIndex(step => step.name === name)
     expect(position('Repeat critical checks')).toBeLessThan(position(reserve.name!))
-    for (const step of ['Resolve or create D1 database', 'Apply D1 migrations', 'Set Worker runtime secrets', 'Publish GitHub Release']) {
-      expect(position(reserve.name!)).toBeLessThan(position(step))
+    expect(reserve.if).toBeUndefined()
+    expect(reserve['continue-on-error']).toBeUndefined()
+    for (const name of ['Resolve or create D1 database', 'Apply D1 migrations', 'Set Worker runtime secrets', 'Set Worker mesh state key', 'Publish GitHub Release', 'Deploy Worker']) {
+      const step = stepByName(job, name)!
+      expect(position(reserve.name!)).toBeLessThan(position(name))
+      // GitHub Actions applies its implicit success() gate to these steps.
+      expect(step.if).toBeUndefined()
     }
     const publish = [reserve.run!, stepByName(job, 'Publish GitHub Release')!.run!].join('\n')
-      .replaceAll('${{ steps.settings.outputs.version_tag }}', 'v0.1.165')
     const assets = ['inference-mesh-agent-linux-amd64.tar.gz', 'checksums.txt', 'release-manifest.json']
-    const run = (environment: string, collision: string) => runShellBlockWithFiles(
-      publish.replaceAll('${{ steps.settings.outputs.target_env }}', environment),
-      { DEPLOY_SHA: deploySha, GITHUB_REPOSITORY: 'owner/repo', COLLISION: collision },
+    const run = (environment: string, outcome = 'fresh', tag = 'v0.1.165') => runShellBlockWithFiles(
+      publish.replaceAll('${{ steps.settings.outputs.target_env }}', environment).replaceAll('${{ steps.settings.outputs.version_tag }}', tag),
+      { DEPLOY_SHA: deploySha, GITHUB_REPOSITORY: 'owner/repo', OUTCOME: outcome },
       { ...Object.fromEntries(assets.map(name => [name, 'fixture'])), 'release-notes.md': 'notes' },
       { gh: `#!/bin/sh
-case "$1" in
-  api) printf '%s\n' "$@" > ref.args; test "$COLLISION" = no ;;
-  release) printf '%s\n' "$@" > release.args ;;
+case "$1:$2" in
+  api:--method) printf '%s\n' "$@" > ref.args; test "$OUTCOME" != collision ;;
+  api:repos/owner/repo/git/ref/tags/v0.1.165)
+    printf '%s\n' "$@" > lookup.args
+    case "$OUTCOME" in
+      fresh) printf '%s\n' "$DEPLOY_SHA" ;;
+      mismatch) echo '${'b'.repeat(40)}' ;;
+      missing) exit 1 ;;
+    esac ;;
+  release:create) printf '%s\n' "$@" > release.args ;;
   *) exit 1 ;;
 esac
-` }, ['ref.args', 'release.args'])
+` }, ['ref.args', 'lookup.args', 'release.args'])
     for (const environment of ['integration', 'production']) {
-      const fresh = run(environment, 'no')
+      const fresh = run(environment)
       expect(fresh.result.status).toBe(0)
       expect(fresh.outputs['ref.args']!.trim().split('\n')).toEqual([
         'api', '--method', 'POST', 'repos/owner/repo/git/refs', '-f', 'ref=refs/tags/v0.1.165', '-f', `sha=${deploySha}`, '--silent'
@@ -449,10 +461,23 @@ esac
       expect(args.slice(3, args.indexOf('--title'))).toEqual(expect.arrayContaining(assets))
       expect(args).toContain('--verify-tag')
       expect(args.includes('--prerelease')).toBe(environment === 'integration')
-      const collision = run(environment, 'yes')
-      expect(collision.result.status).not.toBe(0)
-      expect(collision.outputs['release.args']).toBe('')
+      expect(fresh.outputs['lookup.args']!.trim().split('\n').slice(0, 2)).toEqual([
+        'api', 'repos/owner/repo/git/ref/tags/v0.1.165'
+      ])
+      for (const outcome of ['collision', 'mismatch', 'missing']) {
+        const rejected = run(environment, outcome)
+        expect(rejected.result.status).not.toBe(0)
+        expect(rejected.outputs['release.args']).toBe('')
+      }
     }
+    const dev = run('integration', 'fresh', 'v0.1.0-dev.165')
+    expect(dev.result.status).toBe(0)
+    expect(dev.outputs['ref.args']).toBe('')
+    expect(dev.outputs['lookup.args']).toBe('')
+    const devArgs = dev.outputs['release.args']!.trim().split('\n')
+    expect(devArgs).toContain('--prerelease')
+    expect(devArgs).not.toContain('--verify-tag')
+    expect(devArgs.slice(devArgs.indexOf('--target'), devArgs.indexOf('--target') + 2)).toEqual(['--target', deploySha])
   })
 
   it('REQ-REL-005 extracts Wrangler D1 create IDs and fails closed when the ID is absent', () => {

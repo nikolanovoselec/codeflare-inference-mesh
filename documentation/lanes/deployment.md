@@ -36,6 +36,7 @@ Production deployment is automatic after a merged `main` push has green PR Check
 | Resolve target | A checkout-free, read-only job validates CI run metadata through GitHub API and exports the only allowed checkout SHA. Automatic production uses the successful main-push SHA; manual deploys use immutable dispatch `github.sha` after latest eligible exact-head CI succeeds, never a moving branch ref. | [REQ-REL-002](../../sdd/spec/release-ci.md) |
 | Check gates | Production waits for exact-head Security and Fuzz success after PR Checks succeeds. | [REQ-REL-002](../../sdd/spec/release-ci.md), [REQ-REL-004](../../sdd/spec/release-ci.md) |
 | Repeat checks | Critical router and agent checks pass after lockfile dependency install and before state changes. | [REQ-REL-005](../../sdd/spec/release-ci.md#req-rel-005-deploy-execution-safety) |
+| Reserve stable tag | After checks, both environments reserve a fresh stable tag at the validated build SHA before D1 or secret writes. A collision stops the run. Dev tags skip reservation. | [REQ-REL-003](../../sdd/spec/release-ci.md#req-rel-003-node-agent-release-artifacts) |
 | Prepare D1 | The production or integration database is created or resolved and migrations are applied. | [REQ-REL-005](../../sdd/spec/release-ci.md#req-rel-005-deploy-execution-safety) |
 | Set runtime secrets | The fail-closed mesh-state and session-affinity values come from the [private deployment matrix](https://github.com/nikolanovoselec/codeflare-inference-mesh-private); deployment stops when either is absent. | [REQ-SEC-006](../../sdd/spec/security.md), [REQ-SCH-004](../../sdd/spec/state-scheduling.md#req-sch-004-direct-session-affinity) |
 | Build artifacts | Agent archives for linux/amd64, linux/arm64, windows/amd64, and darwin/arm64 (darwin/amd64 is not built) embed the release tag via `-X main.version`; deploy publishes checksums and a manifest, plus a checksum signature when signing is configured; raw binaries are removed before release upload. | [REQ-REL-003](../../sdd/spec/release-ci.md) |
@@ -99,7 +100,7 @@ Production releases require fresh stable semantic tags such as `v0.1.0`. After d
 
 Before promoting a staged release to Latest, confirm that the remote tag and manifest `commit` both match the validated build SHA. The manifest must name the staged version and the `integration` channel. Download the expected platform archives and verify their SHA-256 digests against the manifest and `checksums.txt`. Do not promote if any evidence is missing or mismatched.
 
-Promotion does not deploy Production or change the desired agent version. Select the verified stable release separately in Integration. Read [Integration node status](api-reference.md#get-apiv1nodesid) for each intended node. Its reported `agentVersion` must match the selected tag, and `lastSeenAt` must be after selection and still fresh. Missing, stale, or mismatching reports do not establish adoption (see [Agent self-update](#agent-self-update)).
+Promotion does not deploy Production or change the desired agent version. Select the verified stable release separately in Integration. Record each intended node’s `agentVersion` from [Integration node status](api-reference.md#get-apiv1nodesid) before selection. Verify an online node transitions to the selected version with a fresh `lastSeenAt` after selection. If the stored version already matched, a newer timestamp alone is not proof: require independent evidence of a current post-selection heartbeat reporting the selected version, or leave adoption unverified. Missing, offline, stale, or mismatching reports do not establish adoption (see [Agent self-update](#agent-self-update)).
 
 ## Agent self-update
 
@@ -121,7 +122,7 @@ For integration rollback, restore the safe code onto the selected integration br
 
 **Verifies:** After the workflow succeeds, call `GET /health` on the target Worker and confirm installer scripts reference the new rollback release tag.
 
-**Rollback:** If the rollback workflow fails before Worker deploy, the existing Worker remains active. If it fails after publishing a release but before deploy, delete the unused rollback GitHub Release tag and rerun from the restored safe ref with a fresh tag.
+**Rollback:** If the rollback workflow fails before Worker deploy, the existing Worker remains active. After a successful stable-tag reservation, retry from the restored safe ref with a different fresh tag, even if the previous run never published a release.
 
 Model profile rollback switches the public alias back to a previously ready profile. Node update rollback selects the previous verified release tag from the agent-version dropdown; nodes converge to it automatically through the same checksum-verified self-update flow (downgrade is version inequality, not ordering). ([REQ-RUN-004](../../sdd/spec/runtime-profiles.md)) ([REQ-NODE-005](../../sdd/spec/node-agent.md)) ([REQ-NODE-009](../../sdd/spec/node-agent.md)) ([REQ-ADM-008](../../sdd/spec/setup-admin.md))
 

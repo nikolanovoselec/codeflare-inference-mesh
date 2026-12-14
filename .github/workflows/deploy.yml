@@ -367,6 +367,13 @@ jobs:
           if [ "${{ steps.settings.outputs.target_env }}" = integration ]; then
             args+=(--prerelease)
           fi
+          if [[ "$tag" != *-dev.* ]]; then
+            reserved_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object | select(.type == "commit") | .sha')
+            if [ "$reserved_sha" != "$DEPLOY_SHA" ]; then
+              echo '::error::Stable release tag no longer points directly to the validated build commit'
+              exit 1
+            fi
+          fi
           gh release create "$tag" * --title "$tag" --notes-file release-notes.md "${args[@]}"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
