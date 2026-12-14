@@ -585,11 +585,53 @@ describe('multi-mesh machine groups', () => {
     expect((await page()).at(-1)?.displayStatus).toBe('Preparing')
     for (let i = 0; i < 2_025; i++) await store.upsertNode(nodeFixture({ id: `other-${String(i).padStart(4, '0')}` }))
     // Fill the cache without advancing the clock, so the first evicted verdicts are still fresh.
-    for (let poll = 0; poll < 85; poll++) {
-      const fleet = await readNodes('/admin/status', 'admin-secret')
-      if (poll === 82) expect(fleet.find(node => node.id === 'page-00')?.displayStatus).toBe('Serving')
+    for (let poll = 0; poll < 84; poll++) {
+      const nodes = poll === 82 ? await readNodes('/admin/status', 'admin-secret') : await readNodes('/api/v1/nodes?q=other-', token)
+      if (poll === 82) expect(nodes.find(node => node.id === 'page-00')?.displayStatus).toBe('Serving')
     }
     expect((await page()).at(-1)?.displayStatus).toBe('Serving')
+  }, 20_000)
+
+  it('REQ-ADM-020 does not revive superseded readiness after an overlapping verdict is evicted', async () => {
+    const start = 1_700_000_000_000
+    let now = start
+    const store = new MemoryStore(() => now)
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    let started!: () => void
+    const projecting = new Promise<void>(resolve => { started = resolve })
+    const original = store.listAudit.bind(store)
+    vi.spyOn(store, 'listAudit').mockImplementationOnce(async limit => {
+      started()
+      await held
+      return original(limit)
+    })
+    const { router } = routerFixture({ store, now: () => now, mesh: { fetch: async (input: RequestInfo | URL, _init?: RequestInit) => {
+      if (now >= start + 5_000 && new URL(String(input)).hostname === '100.64.1.30') throw new Error('inference transport unreachable')
+      return new Response(null, { status: 401, headers: { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff' } })
+    } } as Fetcher })
+    const token = await mintKey(router)
+    await store.upsertNode(nodeFixture({ id: 'target', meshIp: '100.64.1.30' }))
+    const detail = () => router(new Request('https://router.test/api/v1/nodes/target', { headers: bearer(token) }))
+    expect(await (await detail()).json()).toMatchObject({ node: { displayStatus: 'Serving' } })
+    const fleet = router(new Request('https://router.test/admin/status', { headers: bearer('admin-secret') }))
+    await projecting
+    try {
+      now += 5_000
+      expect(await (await detail()).json()).toMatchObject({ node: { displayStatus: 'Disconnected' } })
+      for (let i = 0; i < 2_000; i++) await store.upsertNode(nodeFixture({ id: `other-${String(i).padStart(4, '0')}` }))
+      for (let offset = 0; offset < 2_000; offset += 24) {
+        const cursor = offset ? `other-${String(offset - 1).padStart(4, '0')}` : ''
+        const page = await router(new Request(`https://router.test/api/v1/nodes?q=other-&limit=24&cursor=${cursor}`, { headers: bearer(token) }))
+        const { nodes } = await page.json() as { nodes: { displayStatus: string }[] }
+        expect(nodes).toHaveLength(Math.min(24, 2_000 - offset))
+        expect(nodes.every(node => node.displayStatus === 'Serving')).toBe(true)
+      }
+    } finally { release() }
+    expect(await (await fleet).json()).toMatchObject({
+      nodes: [expect.objectContaining({ id: 'target', displayStatus: 'Disconnected' })],
+      profileReadiness: expect.arrayContaining([expect.objectContaining({ profileId: 'mesh-smoke-qwen25-1.5b', ready: 0 })])
+    })
   }, 20_000)
 
   it.each(['/admin/status', '/api/v1/status?detail=full'])('REQ-ADM-020 expires cached labels and counts after final fleet data loading on %s', async path => {

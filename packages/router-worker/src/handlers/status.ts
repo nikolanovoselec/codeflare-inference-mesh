@@ -65,40 +65,42 @@ export async function handleAdminStatus(deps: RouterDeps, requestId: string, now
   const lastSpeedTest = newestSpeedTest(lastSpeedTests)
   const readiness = { profiles, now, env: deps.env }
   const projectStatuses = await observeNodeStatuses(deps, nodes, readiness, true)
-  // The read-only user role sees the live operational picture (nodes, profiles,
-  // mesh health, throughput) but never configuration state or the admin action log:
-  // those carry gateway/domain internals and operator emails and stay admin-only,
-  // matching the server-enforced surface for the user role (REQ-ADM-017).
-  const adminOnly = isAdmin
-    ? {
-        setup: await deps.store.getConfig('setup_state'),
-        gateway: await deps.store.getConfig('cloudflare_gateway'),
-        customDomain: await deps.store.getConfig('custom_domain'),
-        offlinePruneSeconds: await offlinePruneSeconds(deps),
-        desiredRuntimeVersions: await desiredRuntimeVersionsPayload(deps),
-        audit: await deps.store.listAudit(20)
-      }
-    : {}
-  // meshHealth is composed after redaction: its contract carries token presence/age/count
-  // fields (never values), which the key-name redactor would otherwise blank out.
-  // Machine groups are visible to both console roles (the nodes table and drawers
-  // render group names); the shape carries no secret-like keys. REQ-ADM-037.
-  const meshes = (await listMeshes(deps.store)).map((mesh) => meshSummary(mesh, nodes, profiles))
-  const health = await meshHealth(deps.store, deps.env, profiles, nodes, now)
-  const statuses = projectStatuses()
-  const statusNodes = nodes.map((node) => {
-    const { metrics, ...other } = node
-    const { strataDecodeSamples: _decodeSamples, ...consoleMetrics } = metrics ?? {}
-    return { ...other, ...(metrics ? { metrics: consoleMetrics } : {}), displayStatus: statuses.get(node.id), runtimeInstall: runtimeBinaryStatus(node, runtimeVersions) }
-  })
-  const redacted = redactSecrets({ nodes: statusNodes, profiles, profileReadiness: profileReadiness(profiles, nodes, now, deps.env, statuses), ...(lastSpeedTest ? { lastSpeedTest, lastSpeedTests } : {}), ...adminOnly, generatedAt: now }) as Record<string, unknown>
-  return json({
-    ...redacted,
-    viewerRole: role,
-    meshes,
-    meshHealth: health,
-    ...(desiredVersion !== undefined ? { desiredAgentVersion: desiredVersion } : {})
-  }, 200, requestId)
+  try {
+    // The read-only user role sees the live operational picture (nodes, profiles,
+    // mesh health, throughput) but never configuration state or the admin action log:
+    // those carry gateway/domain internals and operator emails and stay admin-only,
+    // matching the server-enforced surface for the user role (REQ-ADM-017).
+    const adminOnly = isAdmin
+      ? {
+          setup: await deps.store.getConfig('setup_state'),
+          gateway: await deps.store.getConfig('cloudflare_gateway'),
+          customDomain: await deps.store.getConfig('custom_domain'),
+          offlinePruneSeconds: await offlinePruneSeconds(deps),
+          desiredRuntimeVersions: await desiredRuntimeVersionsPayload(deps),
+          audit: await deps.store.listAudit(20)
+        }
+      : {}
+    // meshHealth is composed after redaction: its contract carries token presence/age/count
+    // fields (never values), which the key-name redactor would otherwise blank out.
+    // Machine groups are visible to both console roles (the nodes table and drawers
+    // render group names); the shape carries no secret-like keys. REQ-ADM-037.
+    const meshes = (await listMeshes(deps.store)).map((mesh) => meshSummary(mesh, nodes, profiles))
+    const health = await meshHealth(deps.store, deps.env, profiles, nodes, now)
+    const statuses = projectStatuses.project()
+    const statusNodes = nodes.map((node) => {
+      const { metrics, ...other } = node
+      const { strataDecodeSamples: _decodeSamples, ...consoleMetrics } = metrics ?? {}
+      return { ...other, ...(metrics ? { metrics: consoleMetrics } : {}), displayStatus: statuses.get(node.id), runtimeInstall: runtimeBinaryStatus(node, runtimeVersions) }
+    })
+    const redacted = redactSecrets({ nodes: statusNodes, profiles, profileReadiness: profileReadiness(profiles, nodes, now, deps.env, statuses), ...(lastSpeedTest ? { lastSpeedTest, lastSpeedTests } : {}), ...adminOnly, generatedAt: now }) as Record<string, unknown>
+    return json({
+      ...redacted,
+      viewerRole: role,
+      meshes,
+      meshHealth: health,
+      ...(desiredVersion !== undefined ? { desiredAgentVersion: desiredVersion } : {})
+    }, 200, requestId)
+  } finally { projectStatuses.release() }
 }
 
 // nodeDisplayStatus reduces a node's raw signals to the operator status vocabulary —
@@ -139,7 +141,9 @@ const MAX_NODE_OBSERVATIONS = 2_000
 const MAX_SUBSET_CURSORS = 128
 
 type ReachabilityObservation = { attemptedAt: number; status: 'Serving' | 'Disconnected' }
+type PendingEvidence = { readers: number; latest: ReachabilityObservation | undefined }
 type ReachabilityObserver = {
+  pending: Map<string, PendingEvidence>
   results: Map<string, ReachabilityObservation>
   active: Set<string>
   cursor: string
@@ -148,13 +152,13 @@ type ReachabilityObserver = {
 // Keep only settled observations across requests; fetches belong to their initiating request.
 const reachabilityByEnvironment = new WeakMap<RouterDeps['env'], ReachabilityObserver>()
 
-export async function observeNodeStatuses(deps: RouterDeps, nodes: readonly NodeRecord[], readiness: NodeReadiness, fullFleet: boolean, subsetKey?: string): Promise<() => ReadonlyMap<string, string>> {
+export async function observeNodeStatuses(deps: RouterDeps, nodes: readonly NodeRecord[], readiness: NodeReadiness, fullFleet: boolean, subsetKey?: string): Promise<{ project: () => ReadonlyMap<string, string>; release: () => void }> {
   const statuses = new Map<string, string>()
-  const observer: ReachabilityObserver = reachabilityByEnvironment.get(deps.env) ?? { results: new Map(), active: new Set(), cursor: '', subsetCursors: new Map() }
+  const observer: ReachabilityObserver = reachabilityByEnvironment.get(deps.env) ?? { results: new Map(), pending: new Map(), active: new Set(), cursor: '', subsetCursors: new Map() }
   reachabilityByEnvironment.set(deps.env, observer)
   const clock = deps.now ?? Date.now
   const observedAtStart = clock()
-  const readyTargets = new Map<string, { key: string; local: ReachabilityObservation | undefined }>()
+  const readyTargets = new Map<string, { key: string; evidence: PendingEvidence }>()
   const candidates: { id: string; key: string; url: string; lastAttempt: number }[] = []
   for (const node of nodes) {
     const status = nodeDisplayStatus(node, readiness)
@@ -170,18 +174,27 @@ export async function observeNodeStatuses(deps: RouterDeps, nodes: readonly Node
       continue
     }
     const key = JSON.stringify([node.id, node[membershipGeneration], url])
-    const prior = observer.results.get(key)
+    // Pending projections share only settled evidence, not request-bound I/O.
+    const evidence = observer.pending.get(key) ?? { readers: 0, latest: observer.results.get(key) }
+    observer.pending.set(key, evidence)
+    evidence.readers++
+    const prior = evidence.latest
     const age = prior && observedAtStart >= prior.attemptedAt ? observedAtStart - prior.attemptedAt : Infinity
-    readyTargets.set(node.id, { key, local: prior })
+    readyTargets.set(node.id, { key, evidence })
     if (age >= NODE_PROBE_REFRESH_MS && !observer.active.has(key)) {
       candidates.push({ id: node.id, key, url, lastAttempt: age === Infinity ? -Infinity : prior?.attemptedAt ?? -Infinity })
     }
   }
+  const release = () => {
+    for (const { key, evidence } of readyTargets.values()) {
+      if (--evidence.readers === 0) observer.pending.delete(key)
+    }
+    readyTargets.clear()
+  }
   const projectStatuses = () => {
     const now = clock()
-    for (const [id, { key, local }] of readyTargets) {
-      const shared = observer.results.get(key)
-      const observed = shared && (!local || shared.attemptedAt >= local.attemptedAt) ? shared : local
+    for (const [id, { evidence }] of readyTargets) {
+      const observed = evidence.latest
       const age = observed ? now - observed.attemptedAt : Infinity
       statuses.set(id, observed && age >= 0 && age < NODE_PROBE_FRESH_MS ? observed.status : 'Preparing')
     }
@@ -189,7 +202,7 @@ export async function observeNodeStatuses(deps: RouterDeps, nodes: readonly Node
   }
   // Subset reads leave one shared slot free for full-fleet progress.
   const probeLimit = fullFleet ? MAX_PARALLEL_NODE_PROBES : MAX_PARALLEL_NODE_PROBES - 1
-  if (!candidates.length || observer.active.size >= probeLimit) return projectStatuses
+  if (!candidates.length || observer.active.size >= probeLimit) return { project: projectStatuses, release }
 
   // Keep traversal progress separate from the bounded verdict cache.
   const readCursor = () => fullFleet ? observer.cursor : subsetKey === undefined ? undefined : observer.subsetCursors.get(subsetKey)
@@ -210,47 +223,53 @@ export async function observeNodeStatuses(deps: RouterDeps, nodes: readonly Node
   let dispatched = 0
   let lastDispatchedId: string | undefined
   let firstCutShort: { order: number; previousCursor: string | undefined } | undefined
-  await Promise.all(Array.from({ length: Math.min(probeLimit - observer.active.size, candidates.length) }, async () => {
-    while (!budget.aborted && dispatched < MAX_NODE_PROBES_PER_READ && observer.active.size < probeLimit) {
-      const { value: candidate } = queue.next()
-      if (!candidate) break
-      const { id, key, url } = candidate
-      const attemptedAt = clock()
-      const prior = observer.results.get(key)
-      const age = prior ? attemptedAt - prior.attemptedAt : Infinity
-      if (observer.active.has(key) || (age >= 0 && age < NODE_PROBE_REFRESH_MS)) continue
-      const order = ++dispatched
-      const previousCursor = readCursor()
-      observer.active.add(key)
-      lastDispatchedId = id
-      writeCursor(id)
-      let status: ReachabilityObservation['status'] = 'Disconnected'
-      const signal = AbortSignal.any([AbortSignal.timeout(NODE_PROBE_TIMEOUT_MS), budget])
-      try {
-        // The agent rejects this unauthenticated HEAD before reaching the runtime.
-        const response = await deps.mesh.fetch(url, { method: 'HEAD', redirect: 'manual', signal })
-        if (response.status === 401 && response.headers.get('x-content-type-options') === 'nosniff' &&
-          response.headers.get('content-type') === 'text/plain; charset=utf-8') status = 'Serving'
-        await response.body?.cancel()
-      } catch {
-        // A cut-short probe is not negative evidence; keep the prior verdict if fresh.
-        if (budget.aborted && signal.reason === budget.reason) {
-          if (!firstCutShort || order < firstCutShort.order) firstCutShort = { order, previousCursor }
-          continue
+  try {
+    await Promise.all(Array.from({ length: Math.min(probeLimit - observer.active.size, candidates.length) }, async () => {
+      while (!budget.aborted && dispatched < MAX_NODE_PROBES_PER_READ && observer.active.size < probeLimit) {
+        const { value: candidate } = queue.next()
+        if (!candidate) break
+        const { id, key, url } = candidate
+        const attemptedAt = clock()
+        const evidence = readyTargets.get(id)!.evidence
+        const prior = evidence.latest
+        const age = prior ? attemptedAt - prior.attemptedAt : Infinity
+        if (observer.active.has(key) || (age >= 0 && age < NODE_PROBE_REFRESH_MS)) continue
+        const order = ++dispatched
+        const previousCursor = readCursor()
+        observer.active.add(key)
+        lastDispatchedId = id
+        writeCursor(id)
+        let status: ReachabilityObservation['status'] = 'Disconnected'
+        const signal = AbortSignal.any([AbortSignal.timeout(NODE_PROBE_TIMEOUT_MS), budget])
+        try {
+          // The agent rejects this unauthenticated HEAD before reaching the runtime.
+          const response = await deps.mesh.fetch(url, { method: 'HEAD', redirect: 'manual', signal })
+          if (response.status === 401 && response.headers.get('x-content-type-options') === 'nosniff' &&
+            response.headers.get('content-type') === 'text/plain; charset=utf-8') status = 'Serving'
+          await response.body?.cancel()
+        } catch {
+          // A cut-short probe is not negative evidence; keep the prior verdict if fresh.
+          if (budget.aborted && signal.reason === budget.reason) {
+            if (!firstCutShort || order < firstCutShort.order) firstCutShort = { order, previousCursor }
+            continue
+          }
+        } finally {
+          observer.active.delete(key)
         }
-      } finally {
-        observer.active.delete(key)
+        observer.results.delete(key)
+        const observation = { attemptedAt, status }
+        evidence.latest = observation
+        observer.results.set(key, observation)
+        if (observer.results.size > MAX_NODE_OBSERVATIONS) observer.results.delete(observer.results.keys().next().value!)
       }
-      observer.results.delete(key)
-      const observation = { attemptedAt, status }
-      readyTargets.get(id)!.local = observation
-      observer.results.set(key, observation)
-      if (observer.results.size > MAX_NODE_OBSERVATIONS) observer.results.delete(observer.results.keys().next().value!)
-    }
-  }))
+    }))
+  } catch (error) {
+    release()
+    throw error
+  }
   // Retry a truncated tail first on the next fleet read, without undoing another read’s progress.
   if (firstCutShort && readCursor() === lastDispatchedId) writeCursor(firstCutShort.previousCursor ?? '')
-  return projectStatuses
+  return { project: projectStatuses, release }
 }
 
 function runtimeBinaryStatus(node: NodeRecord, desired: RuntimeBinaryVersions) {
@@ -314,8 +333,12 @@ export async function handleApiStatus(request: Request, deps: RouterDeps, reques
   const lastSpeedTest = newestSpeedTest(lastSpeedTests)
   const readiness = { profiles, now, env: deps.env }
   const projectStatuses = detailed ? await observeNodeStatuses(deps, nodes, readiness, true) : undefined
-  const health = detailed ? await meshHealth(deps.store, deps.env, profiles, nodes, now) : undefined
-  const statuses = projectStatuses?.()
+  let health: Awaited<ReturnType<typeof meshHealth>> | undefined
+  let statuses: ReadonlyMap<string, string> | undefined
+  try {
+    health = detailed ? await meshHealth(deps.store, deps.env, profiles, nodes, now) : undefined
+    statuses = projectStatuses?.project()
+  } finally { projectStatuses?.release() }
   const runtimeInstalls = nodes.map((node) => ({ nodeId: node.id, ...runtimeBinaryStatus(node, runtimeVersions) }))
   return json({
     generatedAt: now,
