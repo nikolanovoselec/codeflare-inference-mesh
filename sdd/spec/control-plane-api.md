@@ -120,7 +120,7 @@ This domain covers the enterprise `/api/v1` control plane: a scoped, revocable, 
 **Acceptance Criteria:**
 
 1. `GET /api/v1/nodes` filters by a `status` query parameter and by a case-insensitive `q` search over node id and display name. <!-- @impl: packages/router-worker/src/handlers/nodes.ts::handleApiNodeList --> <!-- @test: packages/router-worker/src/router-api-nodes.test.ts (REQ-API-012 filters the node list by status and search) -->
-2. `GET /api/v1/nodes` paginates by an id cursor, returning at most `limit` nodes ordered by id and a `nextCursor` when more remain. <!-- @impl: packages/router-worker/src/handlers/nodes.ts::handleApiNodeList --> <!-- @test: packages/router-worker/src/router-api-nodes.test.ts (REQ-API-012 paginates the node list by id cursor) -->
+2. `GET /api/v1/nodes` paginates by an id cursor, returning at most `limit` nodes ordered by id and a `nextCursor` when more remain. Filtering, pagination, and returned statuses use the same final heartbeat snapshot. <!-- @impl: packages/router-worker/src/handlers/nodes.ts::handleApiNodeList --> <!-- @test: packages/router-worker/src/router-api-nodes.test.ts (REQ-API-012 paginates the node list by id cursor) --> <!-- @test: packages/router-worker/src/router-api-nodes.test.ts (REQ-API-012 filters and pages on the heartbeat status at projection time) -->
 
 **Constraints:** [CON-STATE-001](constraints.md#con-state-001-d1-is-durable-truth)
 

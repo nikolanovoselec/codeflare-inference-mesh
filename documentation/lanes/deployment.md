@@ -88,7 +88,8 @@ Manual verification for a new environment using two WARP-enrolled nodes. Expecte
 2. **Second node joins.** Install the agent on node B. The router distributes join tokens through heartbeat mesh bootstrap — no manual token handling. Expect `peerNodeIds` to list both nodes and `tokenCount` 2.
 3. **Split readiness.** Activate the split profile. After reload, check member-reported `readyModels` separately from the router’s `Serving` labels and the profile’s ready count. ([REQ-ADM-020](../../sdd/spec/setup-admin.md#req-adm-020-node-status-clarity-and-filtering))
 4. **Failover and rejoin.** Stop node B’s agent and wait for `Offline`; `failedNodeIds` is not required.
-   - While B is Offline, confirm the public alias still returns a mesh-served Gateway completion via node A. ([REQ-GWY-003](../../sdd/spec/gateway.md))
+   - While B is Offline, confirm the public alias still returns a mesh-served Gateway completion. ([REQ-GWY-003](../../sdd/spec/gateway.md))
+   - Where policy exposes `x-inference-mesh-node`, check that it identifies A. Without attribution, a mesh-served completion confirms continuity, not which node served it.
    - Restart B and check it rejoins and recovers readiness and reachability.
 5. **Rotation test.** Rotate the mesh token from the Admin UI. Expect `rotation` to increment, mesh state to reset, token count to recover, and the mesh to reform within two minutes.
    - Run this under idle or short-stream load.

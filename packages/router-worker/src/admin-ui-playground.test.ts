@@ -139,13 +139,15 @@ describe('dashboard throughput trace and playground contracts', () => {
     expect(JSON.parse(harness.byId(ADMIN_UI_PLAYGROUND.speedOutputId).textContent)).toEqual(result)
   })
 
-  it.each(['Stop', 'Send'])('REQ-ADM-034 %s cancels a pending long-context test', async action => {
+  it.each(['Stop', 'Send', 'Send after a newer Speed test'])('REQ-ADM-034 %s cancels a pending long-context test', async action => {
     let started!: () => void
     const pending = new Promise<void>(resolve => { started = resolve })
     let finish!: () => void
     let aborted = false
+    const newerResult = { tokens: { prompt: 2048, completion: 80 } }
     const harness = await dashboardHarness({ respond: (path, init) => {
       if (path !== ADMIN_UI_PLAYGROUND.speedPath) return undefined
+      if (!JSON.parse(String(init?.body)).longContext) return Response.json(newerResult)
       return new Response(new ReadableStream({ start(controller) {
         finish = () => { if (!aborted) controller.close() }
         init?.signal?.addEventListener('abort', () => { aborted = true; controller.error(init.signal?.reason) }, { once: true })
@@ -158,6 +160,11 @@ describe('dashboard throughput trace and playground contracts', () => {
     const run = harness.clickAction(ADMIN_UI_PLAYGROUND.longAction, { out: ADMIN_UI_PLAYGROUND.speedOutputId })
     await pending
     try {
+      if (action === 'Send after a newer Speed test') {
+        await harness.clickAction(ADMIN_UI_PLAYGROUND.speedAction, { out: ADMIN_UI_PLAYGROUND.speedOutputId })
+        expect(harness.byId(ADMIN_UI_PLAYGROUND.speedOutputId).textContent).toBe(JSON.stringify(newerResult, null, 2))
+        expect(aborted).toBe(false)
+      }
       if (action === 'Stop') await harness.clickAction(ADMIN_UI_PLAYGROUND.stopAction)
       else {
         harness.byId(ADMIN_UI_PLAYGROUND.promptId).value = 'hello'
@@ -165,7 +172,8 @@ describe('dashboard throughput trace and playground contracts', () => {
       }
     } finally { finish(); await run }
     expect(aborted).toBe(true)
-    expect(harness.byId(ADMIN_UI_PLAYGROUND.speedOutputId).textContent).toBe('Long-context test stopped.')
+    expect(harness.byId(ADMIN_UI_PLAYGROUND.speedOutputId).textContent).toBe(action === 'Send after a newer Speed test'
+      ? JSON.stringify(newerResult, null, 2) : 'Long-context test stopped.')
   })
 
   it('REQ-ADM-034 runs a direct router speed test from the playground', async () => {
