@@ -40,7 +40,7 @@ Production deployment is automatic after a merged `main` push has green PR Check
 | Prepare D1 | The production or integration database is created or resolved and migrations are applied. | [REQ-REL-005](../../sdd/spec/release-ci.md#req-rel-005-deploy-execution-safety) |
 | Set runtime secrets | The fail-closed mesh-state and session-affinity values come from the [private deployment matrix](https://github.com/nikolanovoselec/codeflare-inference-mesh-private); deployment stops when either is absent. | [REQ-SEC-006](../../sdd/spec/security.md), [REQ-SCH-004](../../sdd/spec/state-scheduling.md#req-sch-004-direct-session-affinity) |
 | Build artifacts | Agent archives for linux/amd64, linux/arm64, windows/amd64, and darwin/arm64 (darwin/amd64 is not built) embed the release tag via `-X main.version`; deploy publishes checksums and a manifest, plus a checksum signature when signing is configured; raw binaries are removed before release upload. | [REQ-REL-003](../../sdd/spec/release-ci.md) |
-| Publish release | GitHub Release contains all installer/update assets; its target and manifest commit match the validated checkout SHA. | [REQ-REL-003](../../sdd/spec/release-ci.md) |
+| Publish release | The manifest records the validated build SHA. Before publishing a stable release, re-read its exact remote tag and stop if it does not point directly to that SHA, including if the ref is missing. Dev tags skip this recheck. | [REQ-REL-003](../../sdd/spec/release-ci.md#req-rel-003-node-agent-release-artifacts) |
 | Deploy Worker | Wrangler deploy publishes the production or integration router with `AGENT_RELEASE_TAG`; a bootstrap `WORKER_BASE_URL` is optional and validated only when explicitly supplied. | [REQ-REL-005](../../sdd/spec/release-ci.md#req-rel-005-deploy-execution-safety), [REQ-REL-003](../../sdd/spec/release-ci.md) |
 | Summarize | Workflow summary lists the validated commit ref, Worker, release tag, environment, and artifacts. | [REQ-REL-005](../../sdd/spec/release-ci.md#req-rel-005-deploy-execution-safety) |
 
@@ -98,9 +98,11 @@ Manual verification for a new environment using two WARP-enrolled nodes. Expecte
 
 Production releases require fresh stable semantic tags such as `v0.1.0`. After deployment checks, stable releases in either environment reserve the tag before target writes; an occupied tag stops the run. Integration publishes GitHub prereleases with dev tags by default. A manual Integration dispatch can instead stage a fresh stable tag at the validated build commit. After publishing the prerelease, the workflow deploys the Integration Worker with `AGENT_RELEASE_TAG` pinned to that tag. Install scripts download published assets from that exact tag before or after Latest promotion. A retained tag or version-picker entry alone does not mean the assets still exist. ([REQ-REL-003](../../sdd/spec/release-ci.md#req-rel-003-node-agent-release-artifacts))
 
+If a run fails after reserving a stable tag, retry with a different fresh tag even if no release was published.
+
 Before promoting a staged release to Latest, confirm that the remote tag and manifest `commit` both match the validated build SHA. The manifest must name the staged version and the `integration` channel. Download the expected platform archives and verify their SHA-256 digests against the manifest and `checksums.txt`. Do not promote if any evidence is missing or mismatched.
 
-Promotion does not deploy Production or change the desired agent version. Select the verified stable release separately in Integration. Record each intended node’s `agentVersion` from [Integration node status](api-reference.md#get-apiv1nodesid) before selection. Verify an online node transitions to the selected version with a fresh `lastSeenAt` after selection. If the stored version already matched, a newer timestamp alone is not proof: require independent evidence of a current post-selection heartbeat reporting the selected version, or leave adoption unverified. Missing, offline, stale, or mismatching reports do not establish adoption (see [Agent self-update](#agent-self-update)).
+Promotion does not deploy Production or change the desired agent version. Select the verified stable release separately in Integration. For each intended node, require evidence that a heartbeat reporting the selected `agentVersion` was received after selection and that the node is still online. [Integration node status](api-reference.md#get-apiv1nodesid) snapshots can corroborate adoption, but `lastSeenAt` can advance without updating the stored version. Even a change between snapshots does not prove when the version was reported. Without attributable post-selection evidence, leave adoption unverified (see [Agent self-update](#agent-self-update)).
 
 ## Agent self-update
 
@@ -122,7 +124,7 @@ For integration rollback, restore the safe code onto the selected integration br
 
 **Verifies:** After the workflow succeeds, call `GET /health` on the target Worker and confirm installer scripts reference the new rollback release tag.
 
-**Rollback:** If the rollback workflow fails before Worker deploy, the existing Worker remains active. After a successful stable-tag reservation, retry from the restored safe ref with a different fresh tag, even if the previous run never published a release.
+**Rollback:** If the rollback workflow fails before Worker deploy, the existing Worker remains active. Retry from the restored safe ref using the [fresh-tag rule](#release-channels).
 
 Model profile rollback switches the public alias back to a previously ready profile. Node update rollback selects the previous verified release tag from the agent-version dropdown; nodes converge to it automatically through the same checksum-verified self-update flow (downgrade is version inequality, not ordering). ([REQ-RUN-004](../../sdd/spec/runtime-profiles.md)) ([REQ-NODE-005](../../sdd/spec/node-agent.md)) ([REQ-NODE-009](../../sdd/spec/node-agent.md)) ([REQ-ADM-008](../../sdd/spec/setup-admin.md))
 

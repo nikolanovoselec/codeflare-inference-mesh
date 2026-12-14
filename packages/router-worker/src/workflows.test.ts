@@ -430,11 +430,22 @@ describe('workflow contract values', () => {
       // GitHub Actions applies its implicit success() gate to these steps.
       expect(step.if).toBeUndefined()
     }
-    const publish = [reserve.run!, stepByName(job, 'Publish GitHub Release')!.run!].join('\n')
+    const publish = stepByName(job, 'Publish GitHub Release')!.run!
+    const staged = `set -e
+export OUTCOME=fresh
+if [ "$SCENARIO" = collision ]; then OUTCOME=collision; fi
+(
+${reserve.run!}
+)
+printf 'ok' > reserved
+export OUTCOME="$SCENARIO"
+(
+${publish}
+)`
     const assets = ['inference-mesh-agent-linux-amd64.tar.gz', 'checksums.txt', 'release-manifest.json']
     const run = (environment: string, outcome = 'fresh', tag = 'v0.1.165') => runShellBlockWithFiles(
-      publish.replaceAll('${{ steps.settings.outputs.target_env }}', environment).replaceAll('${{ steps.settings.outputs.version_tag }}', tag),
-      { DEPLOY_SHA: deploySha, GITHUB_REPOSITORY: 'owner/repo', OUTCOME: outcome },
+      staged.replaceAll('${{ steps.settings.outputs.target_env }}', environment).replaceAll('${{ steps.settings.outputs.version_tag }}', tag),
+      { DEPLOY_SHA: deploySha, GITHUB_REPOSITORY: 'owner/repo', SCENARIO: outcome },
       { ...Object.fromEntries(assets.map(name => [name, 'fixture'])), 'release-notes.md': 'notes' },
       { gh: `#!/bin/sh
 case "$1:$2" in
@@ -449,7 +460,7 @@ case "$1:$2" in
   release:create) printf '%s\n' "$@" > release.args ;;
   *) exit 1 ;;
 esac
-` }, ['ref.args', 'lookup.args', 'release.args'])
+` }, ['ref.args', 'lookup.args', 'release.args', 'reserved'])
     for (const environment of ['integration', 'production']) {
       const fresh = run(environment)
       expect(fresh.result.status).toBe(0)
@@ -467,6 +478,7 @@ esac
       for (const outcome of ['collision', 'mismatch', 'missing']) {
         const rejected = run(environment, outcome)
         expect(rejected.result.status).not.toBe(0)
+        expect(rejected.outputs.reserved).toBe(outcome === 'collision' ? '' : 'ok')
         expect(rejected.outputs['release.args']).toBe('')
       }
     }
