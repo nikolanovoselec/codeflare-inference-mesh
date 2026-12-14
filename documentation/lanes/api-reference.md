@@ -137,7 +137,7 @@ POST /node/heartbeat
 | Status | Outcome | Body |
 | --- | --- | --- |
 | `200` | The lease is renewed and the report is applied, except that an old-membership or deactivated Strata heartbeat leaves the current report unchanged and cannot shorten the lease. | `ok`, `desiredProfiles`, optional `meshBootstrap`, optional `desiredAgentVersion`, `desiredRuntimeVersions`, optional `reloadNonce` (current reload directive), and `deactivated: true` when deactivated. |
-| `400` | `nodeId` is missing. | `{ "error": "invalid_heartbeat" }` |
+| `400` | A heartbeat field is missing or invalid. | `{ "error": "invalid_heartbeat", "fields": string[] }`. |
 | `401` | Node credential is invalid or no longer current, including a legacy credential that expires before the write executes. | `{ "error": "unauthorized" }` |
 | `403` | Node is revoked and cannot restore eligibility. | `{ "error": "node_revoked" }` |
 | `404` | Node record does not exist. | `{ "error": "unknown_node" }` |
@@ -163,6 +163,8 @@ A `reloadNonce` echo acknowledges acceptance, not runtime readiness. An accepted
 - `llamacppBackend` — verified managed backend family; `unknown` for a custom or host binary whose build is not verified by the installer.
 - `vllmVersion` — the installed vLLM version (read from the node's completion marker, so it can disagree with the desired selection mid-upgrade) when the node runs a direct vLLM profile.
 - `strataReleaseVersion`, `strataControlVersion`, and `strataEngineVersion` report the verified bundle and components. `strataContextWindow`, `strataDrafting`, and `strataVision` report effective settings. Readiness requires 262,144 observed context tokens or the higher configured window, even in Auto. ([REQ-RUN-027](../../sdd/spec/runtime-profiles.md#req-run-027-managed-native-strata-lifecycle))
+- [`strataPlacement`](#native-strata-placement) — optional typed startup observations for a ready native Strata launch. See the shared placement contract for heartbeat validation.
+- [`strataDecodeSamples`](#native-strata-decode-samples) — optional, recent native Strata generation observations. Unsupported readings remain absent. ([REQ-OBS-017](../../sdd/spec/observability.md#req-obs-017-native-strata-decode-observations))
 - `strataFailedProfileId` and `strataFailedProfileVersion`, when present together, identify the Strata profile generation that reported `lastError`. They do not indicate readiness. Older agents may omit both. ([REQ-OBS-012](../../sdd/spec/observability.md#req-obs-012-runtime-status-detail-surface))
 - `platform` and `cudaAvailable` — observed host OS and NVIDIA CUDA probe results; absent when the agent has not probed. ([REQ-NODE-016](../../sdd/spec/node-agent.md#req-node-016-direct-runtime-backend-identity))
 - The scheduler's vLLM capability gate fails closed on absent capabilities, so an observed `false` is a real answer distinct from "not reported". ([REQ-SCH-003](../../sdd/spec/state-scheduling.md#req-sch-003-node-eligibility-and-scheduler-miss-responses))
@@ -519,7 +521,11 @@ GET /api/v1/status
 | `200` | Fleet snapshot. | `{ "generatedAt": number, "nodes": { "total": number, "online": number }, "models": { "total": number, "active": number }, "runtimeVersions": { "meshllm": string, "llamacpp": string, "vllm": string, "strata": string }, "runtimeInstalls": RuntimeInstallStatus[], "lastSpeedTest"?: LastSpeedTestSummary, "lastSpeedTests"?: Record<string, LastSpeedTestSummary>, "agentVersion"?: string, "details"?: { "nodes": ApiNode[], "profiles": ApiModel[], "profileReadiness": ProfileReadiness[], "meshHealth": MeshHealthEntry[] } }`. |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
 
-**Notes:** `lastSpeedTest`, when present, carries `{ at, requestId, model, nodeId?, requestedPromptTokens, requestedMaxTokens, promptTokens, completionTokens, promptTokensEstimated, completionTokensEstimated, promptTokensPerSecond, generationTokensPerSecond, timeToFirstTokenMs, generationMs, totalMs, cacheTokens? }`; `lastSpeedTests` maps each resolved profile id to its own latest summary of the same shape, and `lastSpeedTest` is the newest entry (a record stored before the per-model map existed surfaces as the seed entry). Add `?detail=full` or `?include=details` to include the same redacted operational details the console needs for automation: per-node runtime installs/metrics, profile readiness, profile metadata, mesh health, and stage/layer ownership. The detailed shape still excludes secrets.
+`nodes.online` counts online heartbeat records. In detailed status, `profileReadiness.ready` requires both the router’s `Serving` verdict and readiness for that profile. Pending and failed checks do not count as ready.
+
+**Notes:** `lastSpeedTest`, when present, carries `{ at, requestId, model, nodeId?, requestedPromptTokens, requestedMaxTokens, promptTokens, completionTokens, promptTokensEstimated, completionTokensEstimated, promptTokensPerSecond, generationTokensPerSecond, timeToFirstTokenMs, generationMs, totalMs, cacheTokens? }`; `lastSpeedTests` maps each resolved profile id to its own latest summary of the same shape, and `lastSpeedTest` is the newest entry (a record stored before the per-model map existed surfaces as the seed entry). Add `?detail=full` or `?include=details` to include redacted operational details for automation: per-node runtime installs/metrics, profile readiness, profile metadata, mesh health, and stage/layer ownership. The detailed shape still excludes secrets.
+
+Detailed status may include [native Strata placement](#native-strata-placement) and [decode observations](#native-strata-decode-samples) in `details.nodes[].metrics`.
 
 Detailed status includes `details.nodes[].metrics.strataRecovery` when reported, with the [same values as the node list](#get-apiv1nodes).
 
@@ -527,7 +533,7 @@ Detailed status includes `details.nodes[].metrics.strataRecovery` when reported,
 
 ### POST /api/v1/speed-test
 
-Runs a bounded synthetic prompt through the router's direct scheduling path, returns prompt-ingestion and generation throughput for automation, and stores the result keyed by the resolved profile id in the per-model Speed Test map returned by status endpoints. This bypasses AI Gateway and measures the Worker → node-agent → runtime leg. The synthetic prompt starts with a per-request nonce so raw ingestion is not dominated by prompt-cache reuse.
+An ordinary Speed Test runs a bounded synthetic prompt through the router's direct scheduling path, returns prompt-ingestion and generation throughput for automation, and stores non-timeout results keyed by the resolved profile id in the per-model Speed Test map returned by status endpoints. This bypasses AI Gateway and measures the Worker → node-agent → runtime leg. The synthetic prompt starts with a per-request nonce so raw ingestion is not dominated by prompt-cache reuse.
 
 ```http
 POST /api/v1/speed-test
@@ -537,19 +543,56 @@ POST /api/v1/speed-test
 
 **Origin check:** n/a (automation-key bearer path; Access-backed mutation guard does not apply).
 
-**Request body:** Optional JSON body. `model` selects the callable model and defaults to `codeflare-mesh`. `promptTokens` is clamped from `64` to `8192` and defaults to `2048`; `maxTokens` is clamped from `16` to `512` and defaults to `160`.
+**Request body:** Without `longContext`, the ordinary test accepts an optional JSON body. `model` selects the callable model and defaults to `codeflare-mesh`. `promptTokens` is clamped from `64` to `8192` and defaults to `2048`; `maxTokens` is clamped from `16` to `512` and defaults to `160`.
 
 **Response**
 
+Ordinary Speed Test:
+
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | Speed test completed. | `{ model, nodeId?, cacheTokens?, promptChars, requestedPromptTokens, requestedMaxTokens, timingsMs, tokens, throughput, chunks, outputChars, usage, upstreamTimings }`. `timingsMs` is end-to-end wall-clock; `throughput` prefers llama.cpp upstream timing fields when present (`upstreamTimings.prompt_per_second` / `predicted_per_second`) and otherwise falls back to wall-clock estimates. |
+| `200` | Speed test result, partial if the deadline elapsed. | `{ model, nodeId?, cacheTokens?, promptChars, requestedPromptTokens, requestedMaxTokens, timingsMs, tokens, throughput, chunks, outputChars, usage, upstreamTimings, timedOut }`. `timingsMs` is end-to-end wall-clock; Each `throughput` rate uses the reported upstream rate (`prompt_per_second` or `predicted_per_second`), then derives from the corresponding positive upstream duration (`prompt_ms` or `predicted_ms`), then falls back to router wall-clock timing. |
 | `401` | No valid automation key was presented. | `unauthorized` error body. |
 | `404` | No profile matched the model. | `no-profile` error body. |
 | `502` | The selected node could not be reached over Mesh transport. | `node_unreachable` error body. |
 | `503` | No eligible node is ready to serve, or the node upstream token is not configured. | `no_healthy_node` or `upstream_token_missing` error body. |
 
+For both modes, `tokens.promptEstimated` and `tokens.completionEstimated` are set independently. Each is `true` when neither upstream usage nor timing metadata supplies its corresponding count. Estimated counts cannot qualify a long-context batch.
+
 **Implements:** [REQ-API-009](../../sdd/spec/control-plane-api.md#req-api-009-programmatic-speed-test), [REQ-ADM-034](../../sdd/spec/setup-admin.md#req-adm-034-direct-router-speed-test)
+
+<a id="long-context-speed-test"></a>
+
+**Long-context request.** Send an explicit model alias with `longContext: { "promptChars": 131072, "streams": 1 }`. `promptChars` accepts integers from 8,192 to 1,850,000; `streams` accepts `1` for calibration or `4` for qualification. Each stream has its own synthetic prompt, a 512-token output cap, a 1 MiB incoming SSE byte ceiling and a cumulative 32,768-character ceiling for decoded content and reasoning text combined. Character count is exact; token count depends on the runtime. Inference has a deadline of at most 15 minutes. This mode does not update ordinary Speed Test history. <!-- @impl: packages/router-worker/src/long-context-test.ts::runLongContextTest -->
+
+**Admission.** The selected four-slot native Strata INT8 profile requires at least 262,657 configured context positions: 262,144 input tokens, 512 output tokens, and one additional position. The router requires exactly one eligible candidate with both heartbeat request counts at zero. It does not try alternate nodes. The compatible proxy must acknowledge the matching reservation after verifying the current Strata assignment and idle state. If admission does not answer or replies `204` without matching acknowledgment, the router does not dispatch inference and attempts to release the reservation. <!-- @impl: packages/router-worker/src/long-context-test.ts::runLongContextTest -->
+
+**Lease lifecycle.** A release request does not certify that the runtime drained. Readiness loss revokes benchmark forwarding, but a started batch still excludes ordinary traffic on that runtime until verified idle, confirmed replacement, or lease expiry. The 15-minute lease also bounds reserved response writes through HTTP finalization. ([REQ-NODE-003](../../sdd/spec/node-agent.md#req-node-003-upstream-proxy)) <!-- @impl: packages/node-agent/internal/agent/proxy_batch.go::pruneBatchLocked -->
+
+| Status | Long-context outcome |
+| --- | --- |
+| `200` | Batch admitted; the response sends JSON whitespace while running and ends with the result object. Check each stream and `qualified`; the HTTP status alone does not mean inference succeeded. |
+| `400` | Missing model or invalid `longContext` options (`invalid_long_context_test`). |
+| `401` | No valid automation key. |
+| `404` | No matching callable profile (`no-profile`). |
+| `409` | The profile cannot serve this test (`long_context_profile_ineligible`), or the unique-candidate, heartbeat idle, or live admission check rejects the batch (`long_context_requires_one_idle_node`). |
+| `503` | Live admission is unavailable, including on an older node agent (`long_context_admission_unavailable`). |
+
+**Measurement.** The result includes `requestId`, `model`, `nodeId`, `profileId`, `profileVersion` (the revision verified at admission), `promptChars`, `streams`, `targetPromptTokens`, `maxTokens`, `overlapMs`, `qualified`, and `results`. Each stream reports `requestId`, `status`, `complete`, `timedOut`, and `elapsedMs`, including on failure. A stream is `complete` only with an in-budget `[DONE]`, finish reason `stop` or `length`, and no timeout or output-limit exit. HTTP 200 confirms admission, not completion. When parsing returns a measurement, the row includes `tokens`, plus router wall-clock `timingsMs` if output text was observed. The wall-clock `timingsMs.generation` is the positive span between the first and last observed text events, including reasoning-only events, excluding any delay before the final usage or `[DONE]` frame. It is omitted without a positive span. <!-- @impl: packages/router-worker/src/long-context-test.ts::runLongContextTest -->
+
+The optional `throughput.promptTokensPerSecond` and `throughput.generationTokensPerSecond` each retain the latest finite positive rate from accepted frames, even if its token count is estimated. Without a reported rate, derivation requires the corresponding measured count and positive timing: upstream duration if available, otherwise router TTFT for prompt throughput or the observed text span, including reasoning-only events, for generation. Rates with insufficient evidence or non-finite derived values are omitted. <!-- @impl: packages/router-worker/src/long-context-test.ts::measuredRates -->
+
+Counts marked with `tokens.promptEstimated` or `tokens.completionEstimated` are diagnostic estimates only. `limitExceeded: true` marks an incomplete stream stopped by the incoming SSE byte ceiling or the combined decoded content and reasoning text ceiling. A frame exceeding that text ceiling contributes no measurements. `cacheTokens`, `finishReason`, `firstContentMs` and `lastContentMs` appear only when observed; text offsets are relative to batch start at the router and include reasoning-only events. A missing, invalid or conflicting cache measurement is not a verified zero. Bytes after an in-budget `[DONE]` do not affect measurements or the byte ceiling, even in the same read. A terminator beyond the byte ceiling cannot complete the stream. <!-- @impl: packages/router-worker/src/speed-test.ts::measureSpeedStream -->
+
+**Strata timings.** The result may include `strataTiming.requests` with up to the number of submitted streams. `order` is the one-based order of observed Strata queue events in the lease, not native queue position or Mesh stream number. `queuedMs`, optional `readingMs` (prompt-read start), and optional `firstTokenMs` (runtime first token, not router-visible output) are offsets from the node’s pre-dispatch baseline. Optional `slot` is a zero-based native slot number; different requests can reuse a slot. ([REQ-OBS-018](../../sdd/spec/observability.md#req-obs-018-strata-long-context-slot-timing))
+
+The node collects timing from readiness samples under the verified lease. It can return captured timing briefly after normal drain without extending the reservation. Missing or conflicting `readingMs`, `firstTokenMs`, or `slot` values are omitted without discarding independent measurements. Prompt-read and first-token timestamps are checked for order before conversion to milliseconds; inconsistent pairs are omitted. Invalid required queue evidence, malformed or discontinuous sequences, or uncertain instance, request, or lease attribution suppresses the entire timeline. <!-- @impl: packages/node-agent/internal/agent/strata_batch_timing.go::observe -->
+
+A gap between events in a verified sample is a sample-level failure. Sample-level failures are detected before caching and invalidate timing for the affected lease even if a later poll succeeds. <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::pollStrataLive --> The lease reader allows valid replay of previously seen events in rolling samples, but rejects a gap between the last observed event and the first new one. <!-- @impl: packages/node-agent/internal/agent/strata_batch_timing.go::observe -->
+
+Short runs may have no sample. An unavailable sample alone does not invalidate timing already captured for the lease. <!-- @impl: packages/node-agent/internal/agent/strata_batch_timing.go::timingRows --> Timing does not affect admission or qualification, and the result includes no raw runtime IDs or logs. <!-- @impl: packages/node-agent/internal/agent/strata_batch_timing.go::serveProxyBatchTiming -->
+
+**Qualification.** A passing batch has four complete streams, at least 262,144 measured input tokens each, an observed `cacheTokens: 0` and positive measured output in every stream. `overlapMs` is the interval common to all router-observed text spans, or zero when absent. A pass requires positive overlap. `aggregateTokensPerSecond` is returned on a pass and divides total output by the first-to-last text span across the batch; it is not a solo decode rate. ([REQ-API-009](../../sdd/spec/control-plane-api.md#req-api-009-programmatic-speed-test))
 
 ### POST /api/v1/enrollment-tokens
 
@@ -588,6 +631,8 @@ GET /api/v1/nodes?status={status}&q={search}&limit={n}&cursor={id}
 
 **Query parameters:** `status` (exact node status: `online`, `offline`, `draining` — revoked nodes are excluded from every listing, so `revoked` never matches even if a tombstone row survives a mid-revoke failure), `q` (case-insensitive match on node id or display name), `limit` (page size, default 100, max 1000), `cursor` (return nodes with id greater than this value).
 
+Each response uses the same final heartbeat snapshot for the raw `status` filter, page and `nextCursor` selection, returned `status`, and heartbeat-based part of `displayStatus`.
+
 `NodeProjection.metrics`, when present, includes the node's runtime metrics. GPU fields use MiB units: `gpuMemoryUsedMiB` is current trusted GPU memory in use when known, and `gpuMemoryTotalMiB` is trusted card/system GPU memory capacity when known. MeshLLM split-readiness participant capacity is never substituted for these fields.
 
 `NodeProjection.runtimeInstall` reports the node runtime binary state for automation and UI parity: `{ "runtime": "meshllm" | "llamacpp" | "vllm" | "strata", "desiredVersion"?: string, "installedVersion": string | null, "state": "pending" | "installing" | "installed" | "failed", "error": string | null }`. For Strata, `desiredVersion` and `installedVersion` are bundle tags; the installed tag is unknown until reported by the agent. `metrics` keeps the separately observed Control and engine versions.
@@ -596,7 +641,7 @@ When reported, `metrics.strataRecovery` distinguishes `unloaded` (Control report
 
 `NodeProjection.meshId` is the machine group the node serves; a newly claimed node joins the default mesh, and reassignment goes through `POST /api/v1/nodes/{id}/reconfigure`. ([REQ-SCH-006](../../sdd/spec/state-scheduling.md#req-sch-006-mesh-registry-and-membership))
 
-`NodeProjection.displayStatus` is the router-derived operator status vocabulary — `"Serving"` (a model or split stage is actually served), `"Preparing"` (online, starting/downloading/loading), `"Disconnected"` (heartbeating with no reachable runtime), `"Offline"` (not checking in), `"Error"` (runtime failure or missing dependency), plus the `"Deactivated"`/`"Removed"`/`"Draining"` lifecycle labels. It is derived once server-side so automation reads exactly the status the console shows. ([REQ-ADM-020](../../sdd/spec/setup-admin.md#req-adm-020-node-status-clarity-and-filtering), [REQ-API-004](../../sdd/spec/control-plane-api.md#req-api-004-programmatic-node-management))
+`NodeProjection.displayStatus` is shared by the console and automation: `Serving` requires reported runtime readiness and confirmed router reachability over the private inference path. A bounded, credential-free check verifies the path, not successful generation. An otherwise ready node with a failed check or rejected mesh destination shows `Disconnected`; one without fresh reachability evidence shows `Preparing`. A fresh successful check restores `Serving` while readiness still qualifies. `Disconnected` also covers a checking-in machine without a ready runtime. `Offline` means the node is not checking in; `Error`, `Deactivated`, `Removed`, and `Draining` retain their existing meanings. The raw heartbeat `status` is separate. ([REQ-ADM-020](../../sdd/spec/setup-admin.md#req-adm-020-node-status-clarity-and-filtering), [REQ-API-004](../../sdd/spec/control-plane-api.md#req-api-004-programmatic-node-management))
 
 **Request body:** None.
 
@@ -609,9 +654,44 @@ When reported, `metrics.strataRecovery` distinguishes `unloaded` (Control report
 
 **Implements:** [REQ-API-004](../../sdd/spec/control-plane-api.md#req-api-004-programmatic-node-management), [REQ-API-012](../../sdd/spec/control-plane-api.md#req-api-012-node-list-querying), [REQ-SEC-002](../../sdd/spec/security.md)
 
+<a id="native-strata-placement"></a>
+
+**Native Strata placement.** Node projections may include `metrics.strataPlacement` while Mesh considers the reported native launch current and serving. The diagnostic is omitted after heartbeat expiry or when the loaded profile revision no longer qualifies for serving, even if other last-reported metrics remain visible.
+
+| Optional field | Meaning |
+| --- | --- |
+| `vramExperts` | Startup count of experts in GPU VRAM. |
+| `nonVramExperts` | Startup count outside VRAM, including any SSD-staged experts. |
+| `ssdExperts` | Experts reported as staged from SSD. The generic no-drive message supplies zero only if there is no explicit SSD reading. |
+| `pinnedRamExperts` | Non-VRAM experts minus SSD experts. Returned only when both inputs are known. |
+| `effectiveReserveMib` | Observed startup VRAM floor in MiB, not the requested profile setting. |
+
+An omitted field means its value was not verified for this report, not that it was zero. Disagreeing explicit readings cause the affected value and any fields derived from it to be omitted. Older agents may omit the entire diagnostic. Raw logs are not included. ([REQ-OBS-016](../../sdd/spec/observability.md#req-obs-016-native-strata-expert-placement-diagnostics))
+
+Log-derived reserve and RAM/SSD placement are reported only when the agent can attribute them to the initial ready engine from a complete, single-attempt startup log. If a retry, restart, or incomplete capture makes that uncertain, those fields are omitted. Independently verified expert counts can still be reported whenever log-derived fields are withheld. Later heartbeats may add verified fields without a relaunch.
+
+**Heartbeat validation:** Send `strataPlacement` only with `runtimeKind: "strata"`, `runtimeState: "ready"`, `apiReady: true`, a nonempty `loadedProfileId`, and a positive safe-integer `loadedProfileVersion`. The object must contain at least one field from the table, no unknown fields, and only non-negative safe integers (up to 9,007,199,254,740,991).
+
+If both `ssdExperts` and `nonVramExperts` are present, `ssdExperts` must not exceed `nonVramExperts`. If `pinnedRamExperts` is present, both inputs are required and it must equal `nonVramExperts - ssdExperts`. Invalid reports receive HTTP `400` with `error: "invalid_heartbeat"` and `metrics` in `fields`.
+
+<a id="native-strata-decode-samples"></a>
+
+**Native Strata decode observations.** Authenticated automation responses that return a `NodeProjection`, such as node list, node detail, and full status, may include `metrics.strataDecodeSamples` for a serving native Strata assignment. Each observation pairs Strata's latest hardware snapshot with a probe that reported generation in progress. The router console and node-local dashboard omit this field. ([REQ-OBS-017](../../sdd/spec/observability.md#req-obs-017-native-strata-decode-observations))
+
+| Field | Meaning |
+| --- | --- |
+| `observedAt` | Agent's probe time in Unix milliseconds, not a sensor timestamp or request identifier. |
+| `gpuUtilPercent` | GPU utilization, 0 to 100. |
+| `gpuPcieRxMiBPerSecond` | Traffic received by the GPU over PCIe, in MiB/s. |
+| `hostDiskReadMiBPerSecond` | Host-wide disk read rate in MiB/s, not a measure of Strata's own SSD reads. |
+
+Each observation contains one or more supported readings. Omitted readings are unavailable, not zero; an observed zero is retained. Device and host rates include other workloads. Mesh omits observations older than 45 seconds or ahead of the router clock, and hides the field when nothing fresh remains, the stored value is incompatible, or the assignment is no longer serving. Agent heartbeats may carry observations after a request ends; compare `observedAt` with the benchmark's generation window. ([REQ-OBS-017](../../sdd/spec/observability.md#req-obs-017-native-strata-decode-observations))
+
+**Heartbeat validation:** Send the field only with the same ready Strata identity fields as [placement](#native-strata-placement). The array must contain 1–12 observations with strictly increasing positive safe-integer `observedAt` values and at least one finite, non-negative reading per observation. Omit the field when no observations are available, including on older agents; do not send an empty array. Invalid reports, including unknown fields or out-of-range readings, receive HTTP `400` with `error: "invalid_heartbeat"` and `metrics` in `fields`. ([REQ-OBS-017](../../sdd/spec/observability.md#req-obs-017-native-strata-decode-observations))
+
 ### GET /api/v1/nodes/{id}
 
-Returns a single node projection.
+Returns a single node projection with [native Strata placement](#native-strata-placement) and [decode observations](#native-strata-decode-samples) when available.
 
 ```http
 GET /api/v1/nodes/{id}
@@ -946,9 +1026,15 @@ The `400` token is one of `invalid_context_window`, `invalid_model_ref`, `invali
 
 #### Strata settings and resets
 
-For Strata, the existing add and edit routes accept `runtime: "strata"` and a `strata` settings object. The model reference explicitly selects an upstream catalog build or a compatible Hugging Face split GGUF build. Omitted create values resolve to the applicable [Strata defaults](configuration.md#native-strata-profiles). An omitted edit leaves the current value alone; `null` resets an individual setting or the entire block and explicit `false`, `0`, or `"off"` are retained where valid. Fixed Strata context settings must be at least 262,144 tokens. The response includes the resolved `strata` settings and effective profile context. See [Strata validation errors](#strata-validation-errors). ([REQ-RUN-026](../../sdd/spec/runtime-profiles.md#req-run-026-direct-strata-profiles))
+For Strata, the existing add and edit routes accept `runtime: "strata"` and a `strata` settings object. The model reference explicitly selects an upstream catalog build or a compatible Hugging Face split GGUF build. Omitted create values resolve to the applicable [Strata defaults](configuration.md#native-strata-profiles). Edits preserve omitted settings unless source-change rules apply; see the joint-prefill exception below. `null` resets a setting or the entire block. Explicit `false`, `0`, or `"off"` are retained where valid. Fixed Strata context settings must be at least 262,144 tokens. The response includes the resolved `strata` settings and effective profile context. See [Strata validation errors](#strata-validation-errors). ([REQ-RUN-026](../../sdd/spec/runtime-profiles.md#req-run-026-direct-strata-profiles))
+
+New Qwen4 Strata profiles and explicit prefill resets default to 1,024-token chunks. Drafting defaults to `auto`; the tested Unbound IQ4_XS setup used explicit `drafting: "dflash2"` on compatible NVIDIA hardware. Edits that keep the source preserve omitted settings, including an absent native `prefill`. A move to a source without prefill support drops a saved 1,024-token value. An incompatible non-default returns `400 invalid_prefill` unless cleared in the same request. ([REQ-RUN-032](../../sdd/spec/runtime-profiles.md#req-run-032-qwen4-performance-presets))
 
 Custom model responses include the read-only `strata.resolvedRevision` commit. On create, omitting `revision` selects `main`; on edit, omission preserves the saved selection for an unchanged model reference. When changing a model reference with a saved revision override, explicitly supply or reset `revision`; otherwise the edit returns `model_source_mismatch`. Sending `main` or resetting `revision` to `null` selects `main` and can change the pin if a different label was saved. If the effective label and model reference are unchanged, the existing commit is retained even if the upstream label moves. ([REQ-RUN-026](../../sdd/spec/runtime-profiles.md#req-run-026-direct-strata-profiles))
+
+**Experimental native Compact joint prefill (API only).** The experiment is off when omitted on create. `strata.experimentalJointPrefill: true` opts a four-slot INT8 Compact profile into Strata Control’s experimental joint ingestion. On supported sources, `false` saves the setting as disabled, `null` clears it, and omission preserves the saved value. An otherwise compatible move to a source that does not support the field drops `false`, whether sent explicitly or inherited from the saved profile. Incompatible activation or a value other than a boolean or `null` returns `400 invalid_experimentalJointPrefill`. Activation follows the existing profile revision and node reload flow. Use an agent that supports the field. <!-- @impl: packages/router-worker/src/strata-profile.ts::resolveStrataSettings -->
+
+Use a Strata Control build that reads the coalescing options and a standalone native engine that supports the `BCO`/`BCOK` protocol. Mesh requests up to four prompts, a 1,050,000-token combined limit, and a 250 ms burst wait at launch. A saved setting or delivery of these options does not prove that prompts were grouped or that output overlapped. This does not change `strata.prefill` chunk size, the configured context, or the long-context qualification rules. ([REQ-RUN-031](../../sdd/spec/runtime-profiles.md#req-run-031-experimental-compact-joint-prefill)) <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::serveStrata -->
 
 #### Strata validation errors
 

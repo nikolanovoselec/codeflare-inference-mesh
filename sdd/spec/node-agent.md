@@ -115,17 +115,20 @@ This domain covers the local cross-platform service that registers nodes, proxie
 
 ### REQ-NODE-003: Upstream proxy
 
-**Intent:** The node agent must protect the local MeshLLM API from arbitrary Mesh callers while preserving OpenAI-compatible request and stream behavior for the router.
+**Intent:** The node agent must protect the local managed-runtime API from arbitrary Mesh callers while preserving OpenAI-compatible request and stream behavior for the router.
 
 **Applies To:** Node Agent
 
 **Acceptance Criteria:**
 
 1. Mesh-facing inference requests are rejected without the configured upstream bearer token. <!-- @impl: packages/node-agent/internal/agent/proxy.go::ProxyAnchors --> <!-- @test: packages/node-agent/internal/agent/agent_node_test.go (TestREQNODE003UpstreamProxyEnforcesBearerAndStreams) -->
-2. Valid requests are forwarded to the local MeshLLM API on the configured localhost API port. <!-- @impl: packages/node-agent/internal/agent/proxy.go::ProxyAnchors --> <!-- @test: packages/node-agent/internal/agent/agent_node_test.go (TestREQNODE003UpstreamProxyEnforcesBearerAndStreams) -->
+2. Valid requests are forwarded to the local managed-runtime API on the configured localhost API port. <!-- @impl: packages/node-agent/internal/agent/proxy.go::ProxyHandler --> <!-- @test: packages/node-agent/internal/agent/agent_node_test.go (TestREQNODE003UpstreamProxyEnforcesBearerAndStreams) -->
 3. Streaming runtime responses are streamed back to the Worker without full buffering. <!-- @impl: packages/node-agent/internal/agent/proxy.go::ProxyAnchors --> <!-- @test: packages/node-agent/internal/agent/agent_node_test.go (TestREQNODE003UpstreamProxyEnforcesBearerAndStreams) -->
 4. Runtime failures return an OpenAI-style error envelope and preserve an appropriate HTTP status. <!-- @impl: packages/node-agent/internal/agent/proxy.go::ProxyAnchors --> <!-- @test: packages/node-agent/internal/agent/agent_node_test.go (TestREQNODE003UpstreamProxyEnforcesBearerAndStreams) -->
 5. The proxy does not expose node credentials, setup tokens, or admin tokens to the local runtime. <!-- @impl: packages/node-agent/internal/agent/proxy.go::ProxyAnchors --> <!-- @test: packages/node-agent/internal/agent/agent_node_test.go (TestREQNODE003UpstreamProxyEnforcesBearerAndStreams) -->
+
+6. The private proxy admits batches only for an authenticated, current native Strata assignment with both proxy and runtime idle. Stale batches cannot forward. Competing traffic is excluded until drain, confirmed replacement, or lease expiry, including after readiness loss. <!-- @impl: packages/node-agent/internal/agent/proxy.go::ProxyHandler --> <!-- @impl: packages/node-agent/internal/agent/proxy_batch.go::serveProxyBatch --> <!-- @test: packages/node-agent/internal/agent/proxy_batch_test.go (TestREQAPI009ProxyReservesLiveIdleNode) --> <!-- @test: packages/node-agent/internal/agent/proxy_batch_test.go (TestREQAPI009ProxyBatchLeaseExpiresAndRequiresBearer) --> <!-- @test: packages/node-agent/internal/agent/proxy_batch_test.go (TestREQAPI009ProxyRejectsStaleOrUnverifiedBatch) --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQAPI009StrataProxyVerifiesLiveAssignmentAndIdle) -->
+7. Reserved diagnostic writes remain lease-bounded through HTTP finalization. Ordinary streaming does not inherit that deadline. <!-- @impl: packages/node-agent/internal/agent/proxy.go::ProxyHandler --> <!-- @test: packages/node-agent/internal/agent/proxy_batch_test.go (TestREQAPI009ProxyBoundsReservedResponseWrites) -->
 
 **Constraints:** [CON-SEC-001](constraints.md#con-sec-001-separate-credential-classes), [CON-RUNTIME-001](constraints.md#con-runtime-001-runtime-boundaries)
 
@@ -133,7 +136,7 @@ This domain covers the local cross-platform service that registers nodes, proxie
 
 **Dependencies:** [REQ-NODE-002](#req-node-002-node-claim-and-heartbeat)
 
-**Verification:** Automated test
+**Verification:** Automated: [Upstream proxy](../../packages/node-agent/internal/agent/agent_node_test.go), [live batch admission](../../packages/node-agent/internal/agent/proxy_batch_test.go)
 
 **Status:** Implemented
 
@@ -474,6 +477,7 @@ This domain covers the local cross-platform service that registers nodes, proxie
 4. If Strata rejects the agent state directory as a system location, setup, prepared artifacts, and serving share a private, compatible location. Existing compatible locations are unchanged. <!-- @impl: packages/node-agent/internal/agent/strata_storage_linux.go::prepareStrataStorage --> <!-- @impl: packages/node-agent/internal/agent/strata_prepare.go::provisionStrata --> <!-- @test: packages/node-agent/internal/agent/strata_prepare_linux_test.go (TestREQNODE018StrataUsesModelStorageOutsideSystemState) --> <!-- @test: packages/node-agent/internal/agent/strata_prepare_linux_test.go (TestREQNODE018StrataRejectsUnsafeServiceStorage) --> <!-- @test: packages/node-agent/internal/agent/strata_prepare_linux_test.go (TestREQNODE018StrataProvisioningUsesRelocatedSetupAndLaunchPaths) -->
 5. Failed setup or drafting preparation commands, including unusable results after a successful exit, report the structured error when available or point to the agent service log without forwarding raw stderr. <!-- @impl: packages/node-agent/internal/agent/strata_prepare.go::prepareStrataModel --> <!-- @test: packages/node-agent/internal/agent/strata_prepare_linux_test.go (TestREQNODE018StrataSetupFailureReportsActionableDetail) --> <!-- @test: packages/node-agent/internal/agent/strata_prepare_linux_test.go (TestREQNODE018StrataDraftFetchFailurePointsToServiceLog) --> <!-- @test: packages/node-agent/internal/agent/strata_prepare_linux_test.go (TestREQNODE018StrataSetupRequiresPreparedMTPRuntime) -->
 6. Failures from custom model selection, artifact download and model preparation identify the failed operation and retain the underlying cause. <!-- @impl: packages/node-agent/internal/agent/strata_prepare.go::provisionStrataAt --> <!-- @test: packages/node-agent/internal/agent/strata_prepare_linux_test.go (TestREQNODE018StrataProvisioningUsesRelocatedSetupAndLaunchPaths) -->
+7. Setup selects the standalone engine for managed native Qwen4 packs, preserving the profile's native launch settings when Control would otherwise convert the pack for the main engine. An incompatible plan still fails closed. <!-- @impl: packages/node-agent/internal/agent/strata_prepare.go::prepareStrataModel --> <!-- @impl: packages/node-agent/internal/agent/strata_render.go::renderStrataConfig --> <!-- @test: packages/node-agent/internal/agent/strata_prepare_linux_test.go (TestREQNODE018StrataRetainsStandaloneNativeSetupAcrossControlVersions) -->
 
 **Constraints:** [CON-REL-001](constraints.md#con-rel-001-release-artifacts-are-verifiable), [CON-RUNTIME-001](constraints.md#con-runtime-001-runtime-boundaries)
 

@@ -294,7 +294,7 @@ This domain covers response metadata, admin status, node metrics, mesh health, a
 
 ### REQ-OBS-011: Runtime error surface
 
-**Intent:** When the managed runtime fails to become ready, the one line that explains why (an OOM, a CUDA error, a lane that never came up) is written to the runtime's stderr and today only reaches the host journal, so an operator has to SSH in to see it. The node agent must capture that line, whichever runtime is active, and ride it on the heartbeat together with the console's raw node_state, so the reason a runtime is wedged is legible from the control plane. mesh-llm and llama.cpp share one capture path but spell their log levels differently, so the classification must hold for both.
+**Intent:** Surface captured runtime errors in heartbeat metrics for runtimes covered by the stderr capture rules. Native Strata launch failures instead point to local service logs without forwarding captured engine output, as defined in [REQ-OBS-016](#req-obs-016-native-strata-expert-placement-diagnostics).
 
 **Applies To:** Node Agent
 
@@ -389,6 +389,82 @@ This domain covers response metadata, admin status, node metrics, mesh health, a
 **Dependencies:** [REQ-OBS-014](#req-obs-014-admin-runtime-diagnostics), [REQ-RUN-028](runtime-profiles.md#req-run-028-bounded-strata-engine-recovery)
 
 **Verification:** Automated: [Machine drawer](../../packages/router-worker/src/admin-ui-nodes.test.ts), [Status API](../../packages/router-worker/src/router-api-nodes.test.ts), [Native manager](../../packages/node-agent/internal/agent/strata_manager_test.go)
+
+**Status:** Implemented
+
+---
+
+### REQ-OBS-016: Native Strata expert placement diagnostics
+
+**Intent:** Let operators tune memory placement without requesting node logs or confusing configured reserve with observed reserve.
+
+**Applies To:** Automation, Node Agent
+
+**Acceptance Criteria:**
+
+1. The node agent reports startup expert counts and effective reserve observed for the verified native launch. It publishes late verified observations and omits unobserved or ambiguously attributed values. <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::pollStrataLive --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS016NativeStrataReportsObservedExpertPlacement) --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS016NativeStrataBoundsStartupLogEvidence) -->
+2. Optional capture failure does not alter launch or readiness. <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::serveStrata --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS016NativeStrataServesWithoutStartupCapture) -->
+3. Native Control exit and readiness timeout direct operators to local service logs. A timeout preserves an available bounded engine-log excerpt locally without publishing it. <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::serveStrata --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS016NativeStrataServesWithoutStartupCapture) --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS016NativeStrataTimeoutPointsToServiceLog) --> <!-- @test: packages/node-agent/internal/agent/strata_manager_linux_test.go (TestREQOBS016NativeStrataTimeoutIgnoresCaptureFIFO) -->
+4. Authenticated Mesh node and detailed status endpoints project accepted placement only while its reported launch qualifies as serving. <!-- @impl: packages/router-worker/src/handlers/status.ts::toApiNode --> <!-- @test: packages/router-worker/src/router-api-nodes.test.ts (REQ-OBS-016 validates and projects ready Strata placement) -->
+5. Mesh accepts partial typed observations or omission on heartbeat, but rejects malformed placement and reports without a ready loaded Strata profile. <!-- @impl: packages/router-worker/src/handlers/node-protocol.ts::validNodeMetrics --> <!-- @test: packages/router-worker/src/router-api-nodes.test.ts (REQ-OBS-016 validates and projects ready Strata placement) -->
+
+**Constraints:** [CON-RUNTIME-001](constraints.md#con-runtime-001-runtime-boundaries)
+
+**Priority:** P1
+
+**Dependencies:** None.
+
+**Verification:** Automated: [Native manager](../../packages/node-agent/internal/agent/strata_manager_test.go), [Linux timeout safety](../../packages/node-agent/internal/agent/strata_manager_linux_test.go), [Status API](../../packages/router-worker/src/router-api-nodes.test.ts)
+
+**Status:** Implemented
+
+---
+
+### REQ-OBS-017: Native Strata decode observations
+
+**Intent:** Compare GPU activity and I/O during generation with a controlled throughput measurement, without exposing request data or equating host activity with expert reads.
+
+**Applies To:** Automation, Node Agent
+
+**Acceptance Criteria:**
+
+1. The agent reports a bounded recent window of timestamped native Strata generation observations with verified GPU utilization, GPU PCIe receive rate, or host disk read rate. It preserves observed zero and omits unavailable readings without affecting readiness. A backward clock step starts a new window. <!-- @impl: packages/node-agent/internal/agent/strata_decode.go::observe --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS017StrataDecodeSamplesFollowReadyEngine) --> <!-- @test: packages/node-agent/internal/agent/strata_decode_test.go (TestREQOBS017StrataDecodeResumesAfterClockRollback) -->
+2. Observations do not carry across a loss of readiness or engine generation change. <!-- @impl: packages/node-agent/internal/agent/strata_manager.go::serveStrata --> <!-- @impl: packages/node-agent/internal/agent/strata_decode.go::observe --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQOBS017StrataDecodeSamplesFollowReadyEngine) -->
+3. Mesh accepts optional typed observations on ready Strata heartbeats and rejects malformed observations. <!-- @impl: packages/router-worker/src/handlers/node-protocol.ts::validNodeMetrics --> <!-- @impl: packages/router-worker/src/handlers/node-protocol.ts::validStrataDecodeSamples --> <!-- @test: packages/router-worker/src/router-api-nodes.test.ts (REQ-OBS-017 bounds decode observations to fresh authenticated serving projections) -->
+4. Authenticated automation node projections expose only fresh observations of a serving assignment. Incompatible stored observations are omitted without affecting the rest of the response. <!-- @impl: packages/router-worker/src/handlers/status.ts::toApiNode --> <!-- @test: packages/router-worker/src/router-api-nodes.test.ts (REQ-OBS-017 bounds decode observations to fresh authenticated serving projections) --> <!-- @test: packages/router-worker/src/router-api-nodes.test.ts (REQ-OBS-017 omits malformed stored decode observations without breaking serving projections) -->
+5. Router console status and node-local dashboard status omit decode observations. <!-- @impl: packages/router-worker/src/handlers/status.ts::handleAdminStatus --> <!-- @impl: packages/node-agent/internal/agent/dashboard.go::DashboardHandler --> <!-- @test: packages/router-worker/src/router-api-nodes.test.ts (REQ-OBS-017 bounds decode observations to fresh authenticated serving projections) --> <!-- @test: packages/node-agent/internal/agent/agent_node_test.go (TestREQOBS017DashboardOmitsStrataDecodeSamples) -->
+
+**Constraints:** [CON-RUNTIME-001](constraints.md#con-runtime-001-runtime-boundaries)
+
+**Priority:** P1
+
+**Dependencies:** None.
+
+**Verification:** Automated: [Native manager](../../packages/node-agent/internal/agent/strata_manager_test.go), [Clock rollback](../../packages/node-agent/internal/agent/strata_decode_test.go), [Nodes API](../../packages/router-worker/src/router-api-nodes.test.ts), [Dashboard status](../../packages/node-agent/internal/agent/agent_node_test.go)
+
+**Status:** Implemented
+
+---
+
+### REQ-OBS-018: Strata long-context slot timing
+
+**Intent:** Distinguish runtime queueing, prompt reads, and first-token timing without changing scheduling or exposing request data.
+
+**Applies To:** Automation, Admin, Node Agent
+
+**Acceptance Criteria:**
+
+1. The authenticated node proxy collects only bounded timing observations from the verified native instance during the matching long-context lease. It excludes prior activity and never waits on native telemetry during admission or release. Captured observations remain briefly retrievable after normal drain without extending the reservation. <!-- @impl: packages/node-agent/internal/agent/strata_batch.go::LongContextTarget --> <!-- @impl: packages/node-agent/internal/agent/strata_batch_timing.go::serveProxyBatchTiming --> <!-- @test: packages/node-agent/internal/agent/strata_batch_timing_test.go (TestREQOBS018TimingRejectsConflictingPhasesWithoutRoundingBounds) --> <!-- @test: packages/node-agent/internal/agent/strata_batch_timing_test.go (TestREQOBS018TimingRejectsMalformedQueueEvidence) --> <!-- @test: packages/node-agent/internal/agent/strata_manager_test.go (TestREQAPI009StrataProxyVerifiesLiveAssignmentAndIdle) -->
+2. The long-context result omits unusable optional timing fields and dependent values, preserving independent evidence. Invalid queue evidence or uncertain attribution suppresses the timeline. Timing exposes neither upstream IDs nor Mesh stream mappings and does not affect inference results, qualification, or history. <!-- @impl: packages/router-worker/src/long-context-test.ts::runLongContextTest --> <!-- @test: packages/router-worker/src/long-context-test.test.ts (REQ-API-009 reports optional Strata phases without attributing them to Mesh streams) -->
+3. The admin Playground shows the same optional timing observations in its long-context result. <!-- @impl: packages/router-worker/src/client/actions.ts::CLIENT_ACTIONS --> <!-- @test: packages/router-worker/src/admin-ui-playground.test.ts (REQ-ADM-034 runs the long-context test from the playground) -->
+
+**Constraints:** [CON-SEC-001](constraints.md#con-sec-001-separate-credential-classes), [CON-RUNTIME-001](constraints.md#con-runtime-001-runtime-boundaries)
+
+**Priority:** P1
+
+**Dependencies:** [REQ-API-009](control-plane-api.md#req-api-009-programmatic-speed-test), [REQ-NODE-003](node-agent.md#req-node-003-upstream-proxy)
+
+**Verification:** Automated: [Native manager](../../packages/node-agent/internal/agent/strata_manager_test.go), [Automation](../../packages/router-worker/src/long-context-test.test.ts), [Playground](../../packages/router-worker/src/admin-ui-playground.test.ts)
 
 **Status:** Implemented
 

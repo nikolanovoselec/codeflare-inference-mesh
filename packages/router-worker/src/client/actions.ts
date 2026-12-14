@@ -462,6 +462,40 @@ export const CLIENT_ACTIONS = `\
       await refreshStatus().catch(() => undefined);
   };
   bindAction(config.playground.speedAction, runPlaygroundSpeedTest);
+  bindAction(config.playground.longAction, async ({ out }) => {
+      const target = byId(config.playground.targetSelectId);
+      const select = byId(config.playground.selectId);
+      const model = select && select.value;
+      if ((target && target.value && target.value !== config.playground.directValue) || !model) {
+        setOutput(out, 'Select Direct router and a four-slot native Strata model.');
+        return;
+      }
+      const promptChars = Number(readInput(config.playground.longPromptCharsId));
+      const streams = Number(readInput(config.playground.longStreamsId));
+      if (!Number.isInteger(promptChars) || promptChars < 8192 || promptChars > 1850000 || (streams !== 1 && streams !== 4)) {
+        setOutput(out, 'Choose 8,192–1,850,000 characters and either one or four streams.');
+        return;
+      }
+      if (playgroundController) playgroundController.abort();
+      const controller = new AbortController();
+      playgroundController = controller;
+      const runningMessage = 'Running long-context test. It can take up to 15 minutes.';
+      setOutput(out, runningMessage);
+      const showStopped = () => {
+        const output = byId(out);
+        if (output && output.textContent === runningMessage) setOutput(out, 'Long-context test stopped.');
+      };
+      controller.signal.addEventListener('abort', showStopped, { once: true });
+      try {
+        const result = await request(config.playground.speedPath, { method: 'POST', headers: headers(true), body: JSON.stringify({ model, longContext: { promptChars, streams } }), signal: controller.signal });
+        if (!controller.signal.aborted) setOutput(out, result);
+      } catch (error) {
+        if (!controller.signal.aborted) throw error;
+      } finally {
+        controller.signal.removeEventListener('abort', showStopped);
+        if (playgroundController === controller) playgroundController = null;
+      }
+  });
   // What the playground is about to send, or null once the reason it cannot has been shown.
   const playgroundRequest = (out) => {
       const target = byId(config.playground.targetSelectId);

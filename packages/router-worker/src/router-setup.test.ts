@@ -197,6 +197,23 @@ describe('Access-first setup and host gating contracts', () => {
   })
 
 
+  it('REQ-ADM-034 refuses the long-context test for a verified console viewer', async () => {
+    resetJwksCache()
+    const key = await accessTestKey('key-1')
+    const store = new MemoryStore()
+    await store.putConfig('access_config', roleConfig({ adminGroups: ['admins'], userGroups: ['viewers'] }))
+    const forwarded: { request?: Request } = {}
+    const { router } = routerFixture({ store, mesh: makeMesh(forwarded), jwksFetcher: accessJwksFetcher([key.jwk]), identityFetcher: identityGroupsFetcher(['viewers']) })
+    const jwt = await signAccessJwt(key, accessPayload({ email: 'viewer@example.com' }))
+    const response = await router(new Request(`https://${HOST}/admin/playground/speed-test`, {
+      method: 'POST', headers: { 'cf-access-jwt-assertion': jwt, origin: `https://${HOST}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'qwen4-35b-a3b-compact', longContext: { streams: 4, promptChars: 8192 } })
+    }))
+    expect(response.status).toBe(403)
+    expect(await response.json()).toMatchObject({ error: 'forbidden' })
+    expect(forwarded.request).toBeUndefined()
+  })
+
   it('REQ-SEC-010 resolves the admin role from an admin group and lets admins write config', async () => {
     const { router, key } = await roleRouter(roleConfig({ adminGroups: ['admins'], userGroups: ['viewers'] }), ['admins', 'viewers'])
     const jwt = await signAccessJwt(key, accessPayload({ email: 'person@example.com' }))
@@ -460,6 +477,27 @@ describe('Access-first setup and host gating contracts', () => {
     expect(statusBody.lastSpeedTests?.['mesh-smoke-qwen25-1.5b']).toMatchObject({ requestId: 'request-a', model: 'codeflare-mesh' })
   })
 
+
+  it.each([
+    { usage: { prompt_tokens: 96 }, tokens: { prompt: 96, promptEstimated: false, completionEstimated: true } },
+    { usage: { completion_tokens: 2 }, tokens: { completion: 2, promptEstimated: true, completionEstimated: false } }
+  ])('REQ-API-009 marks each ordinary estimate independently', async ({ usage, tokens }) => {
+    const mesh = {
+      fetch: async () => new Response(`data: ${JSON.stringify({ choices: [{ delta: { content: 'ok' } }], usage })}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } }),
+      connect() { throw new Error('connect is not used by speed-test forwarding') }
+    } as Fetcher
+    const { router, store } = routerFixture({ mesh })
+    await store.putToken(await createTokenRecord('automation', 'auto-secret', 1_700_000_000_000))
+    await store.seedDefaultProfiles(DEFAULT_MODEL_PROFILES)
+    await store.upsertNode(nodeFixture())
+
+    const response = await router(new Request('https://router.test/api/v1/speed-test', {
+      method: 'POST', headers: { ...bearer('auto-secret'), 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'codeflare-mesh', promptTokens: 64, maxTokens: 16 })
+    }))
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({ tokens })
+  })
 
   it('REQ-API-009 surfaces a pre-map stored speed test as the seed map entry', async () => {
     const { router, store } = routerFixture({})

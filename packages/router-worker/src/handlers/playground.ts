@@ -2,6 +2,7 @@
 import { cleanString, json, readOptionalObject } from '../http'
 import type { RouterDeps } from '../deps'
 import { runInference } from '../inference'
+import { runLongContextTest } from '../long-context-test'
 import { runSpeedTest, type SpeedTestBody } from '../speed-test'
 import { type ConsoleRole } from '../auth-gates'
 import { type GatewaySettings, gatewaySettings } from './gateway'
@@ -77,9 +78,14 @@ function playgroundMaxTokens(value: unknown): number | undefined {
 /**
  * Run a measurement through the live path. `persist` decides whether the result becomes
  * the stored per-profile record the whole console reads: a read-only viewer gets its own
- * measurement back without overwriting what everyone else sees.
+ * measurement back without overwriting what everyone else sees. Larger long-context
+ * batches likewise require an admin or automation caller, and are never persisted.
  */
 export async function speedTestCore(request: Request, deps: RouterDeps, requestId: string, now: number, persist: boolean): Promise<Response> {
-  const body = await readOptionalObject<SpeedTestBody>(request)
+  const body = await readOptionalObject<SpeedTestBody & { longContext?: unknown }>(request)
+  if (body?.longContext !== undefined) {
+    if (!persist) return json({ error: 'forbidden', requestId }, 403, requestId)
+    return runLongContextTest(deps, request, requestId, now, body.model, body.longContext)
+  }
   return await runSpeedTest(deps, body, request.headers, requestId, now, persist)
 }

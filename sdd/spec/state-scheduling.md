@@ -159,7 +159,7 @@ This domain covers durable records, hot scheduler state, node eligibility, and s
 
 5. Seed election and mesh health consider only nodes in the profile's own mesh. <!-- @impl: packages/router-worker/src/mesh-state.ts::isSeedEligible --> <!-- @impl: packages/router-worker/src/mesh-state.ts::nodeParticipatesInProfile --> <!-- @test: packages/router-worker/src/mesh-state.test.ts (REQ-SCH-006 seed election and mesh health ignore foreign-mesh nodes) -->
 
-6. Profile readiness counts only nodes in the profile's own mesh. <!-- @impl: packages/router-worker/src/handlers/status.ts::profileReadiness --> <!-- @test: packages/router-worker/src/router-meshes.test.ts (REQ-SCH-006 profile readiness counts only same-mesh nodes) -->
+6. Profile readiness counts only non-offline nodes in the profile's own mesh. Offline nodes remain in inventory until pruned or removed; they do not count as ready, downloading, or failed. <!-- @impl: packages/router-worker/src/handlers/status.ts::profileReadiness --> <!-- @test: packages/router-worker/src/router-meshes.test.ts (REQ-SCH-006 profile readiness counts only same-mesh nodes) --> <!-- @test: packages/router-worker/src/router-meshes.test.ts (REQ-ADM-020 expires heartbeat readiness during a successful probe on %s) -->
 
 **Constraints:** [CON-STATE-001](constraints.md#con-state-001-d1-is-durable-truth), [CON-SEC-001](constraints.md#con-sec-001-separate-credential-classes)
 

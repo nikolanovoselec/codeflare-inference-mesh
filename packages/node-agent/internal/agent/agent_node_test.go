@@ -392,6 +392,32 @@ func TestREQNODE015RuntimeGenerationIsolatesRequestAccounting(t *testing.T) {
 	}
 }
 
+func TestREQOBS017DashboardOmitsStrataDecodeSamples(t *testing.T) {
+	util := 25.0
+	metrics := NodeMetrics{
+		RuntimeKind: "strata", RuntimeState: "ready", APIReady: true, LoadedModel: "qwen4-35b-a3b:Compact",
+		StrataDecodeSamples: []StrataDecodeSample{{ObservedAt: 1_700_000_000_000, GPUUtilPercent: &util}},
+	}
+	handler := DashboardHandler(func() DashboardStatus { return DashboardStatus{Metrics: metrics} })
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+	if resp.Code != http.StatusOK {
+		t.Fatalf("dashboard response status = %d", resp.Code)
+	}
+	var status struct {
+		Metrics map[string]any
+	}
+	if err := json.Unmarshal(resp.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := status.Metrics["strataDecodeSamples"]; present {
+		t.Error("decode samples leaked in local status")
+	}
+	if status.Metrics["apiReady"] != true || status.Metrics["loadedModel"] != metrics.LoadedModel {
+		t.Error("local status did not preserve existing readiness and model metrics")
+	}
+}
+
 func TestREQNODE004DashboardRendersOperationalStatusUI(t *testing.T) {
 	t.Run("REQ-NODE-004", func(t *testing.T) {
 		handler := DashboardHandler(func() DashboardStatus {

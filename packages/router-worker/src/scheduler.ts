@@ -51,6 +51,11 @@ export function isEligible(node: NodeRecord, profile: ModelProfile, now: number,
 }
 
 export function isDirectEligible(node: NodeRecord, profile: ModelProfile, publicModel: string, now: number, env: Pick<RouterEnv, 'MESH_ALLOWED_CIDRS' | 'MESH_ALLOWED_PORTS'> = {}): boolean {
+  return directNodeReportsReady(node, profile, publicModel, now) && isSafeMeshTarget(node.meshIp, node.inferencePort, env)
+}
+
+/** Reported readiness is independent of permission to dispatch to the target. */
+export function directNodeReportsReady(node: NodeRecord, profile: ModelProfile, publicModel: string, now: number): boolean {
   if (!DIRECT_RUNTIMES.has(profile.runtime)) return false
   if (nodeMeshId(node) !== profileMeshId(profile)) return false
   if (node.status !== 'online') return false
@@ -67,7 +72,6 @@ export function isDirectEligible(node: NodeRecord, profile: ModelProfile, public
   if (runtimeState !== 'ready' && runtimeState !== 'running') return false
   if (node.metrics?.apiReady !== true) return false
   if (node.metrics?.readyModels?.includes(profile.upstreamModel) !== true) return false
-  if (!isSafeMeshTarget(node.meshIp, node.inferencePort, env)) return false
   return true
 }
 
@@ -99,7 +103,7 @@ export function isSafeMeshTarget(meshIp: string, port: number, env: Pick<RouterE
   if (!allowedMeshPorts(env).includes(port)) return false
   if (/^https?:\/\//i.test(meshIp)) return false
   const address = ipv4ToNumber(meshIp)
-  if (address === undefined) return false
+  if (address === undefined || meshIp !== meshIp.split('.').map(Number).join('.')) return false
   return allowedMeshCidrs(env).some((cidr) => cidrContains(cidr, address))
 }
 

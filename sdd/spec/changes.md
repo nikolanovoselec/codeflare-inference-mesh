@@ -1,5 +1,27 @@
 # Changes
 
+## 2026-12-14
+
+- Playground Stop cancels long-context tests. ([REQ-ADM-034](setup-admin.md#req-adm-034-direct-router-speed-test))
+
+- Mesh shows otherwise ready machines as Disconnected when their inference path cannot be reached and excludes them from serving counts. ([REQ-ADM-020](setup-admin.md#req-adm-020-node-status-clarity-and-filtering), [REQ-ADM-039](setup-admin.md#req-adm-039-overview-mesh-status-cards))
+
+- New Qwen4 Strata profiles and explicit prefill resets use 1,024-token chunks without overwriting existing operator choices. ([REQ-RUN-032](runtime-profiles.md#req-run-032-qwen4-performance-presets))
+
+## 2026-12-13
+
+- Add an optional joint-prefill experiment for four-slot INT8 native Compact profiles without changing the existing defaults. ([REQ-RUN-031](runtime-profiles.md#req-run-031-experimental-compact-joint-prefill))
+
+- Long-context Speed Tests can show observed Strata queue, prompt-read, and first-token offsets without changing admission or overlapping-output qualification. ([REQ-OBS-018](observability.md#req-obs-018-strata-long-context-slot-timing))
+
+- Mesh automation and the Playground can run a bounded native Strata long-context test and report actual token counts and overlap without replacing ordinary Speed Test results. ([REQ-API-009](control-plane-api.md#req-api-009-programmatic-speed-test), [REQ-ADM-034](setup-admin.md#req-adm-034-direct-router-speed-test))
+
+- Authenticated Mesh node projections can report recent native Strata generation observations for GPU utilization, incoming PCIe traffic, and host disk reads. ([REQ-OBS-017](observability.md#req-obs-017-native-strata-decode-observations))
+
+- The authenticated Mesh API can report native Strata startup expert placement and observed VRAM reserve without collecting node logs manually. ([REQ-OBS-016](observability.md#req-obs-016-native-strata-expert-placement-diagnostics))
+
+- Managed native Qwen4 setup keeps the standalone Strata engine when Control 0.1.79 would otherwise convert the model for its main engine. This preserves Mesh's native parallel-slot launch path. ([REQ-NODE-018](node-agent.md#req-node-018-strata-native-provisioning))
+
 ## 2026-12-12
 
 - The node agent attempts bounded recovery when a ready Strata engine unloads, with recovery shown separately from readiness in the machine drawer and status API. New Compact profiles and explicit KV resets use `int8` without rewriting existing choices. ([REQ-RUN-028](runtime-profiles.md#req-run-028-bounded-strata-engine-recovery), [REQ-OBS-015](observability.md#req-obs-015-strata-recovery-diagnostics), [REQ-RUN-029](runtime-profiles.md#req-run-029-compact-kv-defaults))
