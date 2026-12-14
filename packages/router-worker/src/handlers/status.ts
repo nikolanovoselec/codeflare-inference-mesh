@@ -148,7 +148,8 @@ export async function observeNodeStatuses(deps: RouterDeps, nodes: readonly Node
   const statuses = new Map<string, string>()
   const observer = reachabilityByEnvironment.get(deps.env) ?? { results: new Map<string, ReachabilityObservation>(), active: new Set<string>(), cursor: '' }
   reachabilityByEnvironment.set(deps.env, observer)
-  const candidates: { id: string; key: string; url: string }[] = []
+  const readyTargets = new Map<string, string>()
+  const candidates: { id: string; key: string; url: string; lastAttempt: number }[] = []
   for (const node of nodes) {
     const status = nodeDisplayStatus(node, readiness)
     if (status !== 'Serving') {
@@ -165,21 +166,36 @@ export async function observeNodeStatuses(deps: RouterDeps, nodes: readonly Node
     const key = JSON.stringify([node.id, node[membershipGeneration], url])
     const prior = observer.results.get(key)
     const age = prior && readiness.now >= prior.attemptedAt ? readiness.now - prior.attemptedAt : Infinity
-    statuses.set(node.id, prior && age < NODE_PROBE_FRESH_MS ? prior.status : 'Preparing')
-    if (age >= NODE_PROBE_REFRESH_MS && !observer.active.has(key)) candidates.push({ id: node.id, key, url })
+    readyTargets.set(node.id, key)
+    if (age >= NODE_PROBE_REFRESH_MS && !observer.active.has(key)) {
+      candidates.push({ id: node.id, key, url, lastAttempt: age === Infinity ? -Infinity : prior?.attemptedAt ?? -Infinity })
+    }
   }
-  if (!candidates.length || observer.active.size >= MAX_PARALLEL_NODE_PROBES) return statuses
+  const projectStatuses = () => {
+    const now = (deps.now ?? Date.now)()
+    for (const [id, key] of readyTargets) {
+      const observed = observer.results.get(key)
+      const age = observed ? now - observed.attemptedAt : Infinity
+      statuses.set(id, observed && age >= 0 && age < NODE_PROBE_FRESH_MS ? observed.status : 'Preparing')
+    }
+    return statuses
+  }
+  // Subset reads leave one shared slot free for full-fleet progress.
+  const probeLimit = fullFleet ? MAX_PARALLEL_NODE_PROBES : MAX_PARALLEL_NODE_PROBES - 1
+  if (!candidates.length || observer.active.size >= probeLimit) return projectStatuses()
 
-  // Rotate bulk reads by node ID, not cache contents; eviction cannot reset progress.
-  const cursor = fullFleet ? observer.cursor : ''
-  candidates.sort((a, b) => Number(a.id <= cursor) - Number(b.id <= cursor) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  // Fleet order survives eviction. Subsets refresh unobserved/oldest targets first.
+  const cursor = observer.cursor
+  candidates.sort((a, b) => (fullFleet
+    ? Number(a.id <= cursor) - Number(b.id <= cursor)
+    : a.lastAttempt - b.lastAttempt) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
   const budget = AbortSignal.timeout(NODE_PROBE_READ_BUDGET_MS)
   const queue = candidates.values()
   let dispatched = 0
   let lastDispatchedId: string | undefined
   let firstCutShort: { order: number; previousCursor: string } | undefined
-  await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL_NODE_PROBES - observer.active.size, candidates.length) }, async () => {
-    while (!budget.aborted && dispatched < MAX_NODE_PROBES_PER_READ && observer.active.size < MAX_PARALLEL_NODE_PROBES) {
+  await Promise.all(Array.from({ length: Math.min(probeLimit - observer.active.size, candidates.length) }, async () => {
+    while (!budget.aborted && dispatched < MAX_NODE_PROBES_PER_READ && observer.active.size < probeLimit) {
       const { value: candidate } = queue.next()
       if (!candidate) break
       const { id, key, url } = candidate
@@ -208,12 +224,11 @@ export async function observeNodeStatuses(deps: RouterDeps, nodes: readonly Node
       observer.results.delete(key)
       observer.results.set(key, { attemptedAt: readiness.now, status })
       if (observer.results.size > MAX_NODE_OBSERVATIONS) observer.results.delete(observer.results.keys().next().value!)
-      statuses.set(id, status)
     }
   }))
   // Retry a truncated tail first on the next fleet read, without undoing another read’s progress.
   if (fullFleet && firstCutShort && observer.cursor === lastDispatchedId) observer.cursor = firstCutShort.previousCursor
-  return statuses
+  return projectStatuses()
 }
 
 function runtimeBinaryStatus(node: NodeRecord, desired: RuntimeBinaryVersions) {

@@ -182,7 +182,7 @@ srv  llama_server: exiting due to model loading error
    ```
 
    Supply explicit source fields only when repairing stored source data without changing the reference. A mismatch is refused with `model_source_mismatch`; a trailing-dot or whitespace quant tag is refused with `invalid_quant_tag`.
-3. Wait for the runtime to report `ready`, then confirm the router shows the node as `Serving`. If it shows `Disconnected`, check the private inference path. Retry inference separately to verify that `no_healthy_node` has cleared.
+3. Wait for the runtime to report `ready`, then check the [router status](api-reference.md#get-apiv1nodes). If it still shows `Preparing`, recheck on the next poll; a pending reachability check is not a failure. If it shows `Disconnected`, check the private inference path. Once it shows `Serving`, retry inference separately to verify that `no_healthy_node` has cleared.
 
 ([REQ-RUN-018](../../sdd/spec/runtime-profiles.md#req-run-018-direct-launch-source-integrity)) ([REQ-RUN-015](../../sdd/spec/runtime-profiles.md#req-run-015-direct-llamacpp-launch-rendering))
 
