@@ -6,10 +6,10 @@
  */
 import { CloudflareGatewayClient } from './cloudflare-api'
 import { DEFAULT_MODEL_PROFILES } from './profiles'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { hashToken } from './auth'
 import { LEGACY_MESH_DEFAULT, MESH_STATE_KEY_B64, bearer, heartbeatBody, routerFixture } from './router-test-support'
-import { nodeFixture } from './test-helpers'
+import { MemoryStore, nodeFixture } from './test-helpers'
 
 describe('multi-mesh machine groups', () => {
   const DEV_GGUF = 'unsloth/Qwen3-14B-GGUF:Q4_K_M'
@@ -571,6 +571,65 @@ describe('multi-mesh machine groups', () => {
     }
     expect(observed.size).toBe(2_025)
   }, 20_000)
+
+  it('REQ-ADM-020 preserves page progress and fresh evidence through cache churn', async () => {
+    const { router, store } = routerFixture()
+    const token = await mintKey(router)
+    for (let i = 0; i < 25; i++) await store.upsertNode(nodeFixture({ id: `page-${String(i).padStart(2, '0')}` }))
+    const readNodes = async (path: string, credential: string) => {
+      const response = await router(new Request(`https://router.test${path}`, { headers: bearer(credential) }))
+      expect(response.status).toBe(200)
+      return (await response.json() as { nodes: { id: string; displayStatus: string }[] }).nodes
+    }
+    const page = () => readNodes('/api/v1/nodes?q=page&limit=25', token)
+    expect((await page()).at(-1)?.displayStatus).toBe('Preparing')
+    for (let i = 0; i < 2_025; i++) await store.upsertNode(nodeFixture({ id: `other-${String(i).padStart(4, '0')}` }))
+    // Fill the cache without advancing the clock, so the first evicted verdicts are still fresh.
+    for (let poll = 0; poll < 85; poll++) {
+      const fleet = await readNodes('/admin/status', 'admin-secret')
+      if (poll === 82) expect(fleet.find(node => node.id === 'page-00')?.displayStatus).toBe('Serving')
+    }
+    expect((await page()).at(-1)?.displayStatus).toBe('Serving')
+  }, 20_000)
+
+  it.each(['/admin/status', '/api/v1/status?detail=full'])('REQ-ADM-020 expires cached labels and counts after final fleet data loading on %s', async path => {
+    const start = 1_700_000_000_000
+    let now = start
+    const store = new MemoryStore(() => now)
+    const original = store.getConfig.bind(store)
+    vi.spyOn(store, 'getConfig').mockImplementation(async <T>(key: string) => {
+      if (key.startsWith('mesh_state:')) now = start + 20_000
+      return original<T>(key)
+    })
+    const { router } = routerFixture({ store, now: () => now, env: { MESH_STATE_KEY: MESH_STATE_KEY_B64 } })
+    const token = await mintKey(router)
+    await store.upsertNode(nodeFixture({ id: 'z-cached' }))
+    const detail = await router(new Request('https://router.test/api/v1/nodes/z-cached', { headers: bearer(token) }))
+    expect(await detail.json()).toMatchObject({ node: { displayStatus: 'Serving' } })
+    for (let i = 0; i < 24; i++) await store.upsertNode(nodeFixture({ id: `a-${String(i).padStart(2, '0')}`, activeProfileIds: [] }))
+    now = start + 19_999
+    const response = await router(new Request(`https://router.test${path}`, { headers: bearer(path === '/admin/status' ? 'admin-secret' : token) }))
+    const body = await response.json() as { details?: unknown }
+    expect(body.details ?? body).toMatchObject({
+      nodes: expect.arrayContaining([expect.objectContaining({ id: 'z-cached', displayStatus: 'Preparing' })]),
+      profileReadiness: expect.arrayContaining([expect.objectContaining({ profileId: 'mesh-smoke-qwen25-1.5b', ready: 0 })])
+    })
+  })
+
+  it('REQ-ADM-020 confirms a reachable node after slow pre-probe loading', async () => {
+    let now = 1_700_000_000_000
+    const store = new MemoryStore(() => now)
+    const { router } = routerFixture({ store, now: () => now })
+    const token = await mintKey(router)
+    await store.upsertNode(nodeFixture())
+    const original = store.listNodes.bind(store)
+    vi.spyOn(store, 'listNodes').mockImplementation(async snapshotAt => {
+      now += 20_000
+      return original(snapshotAt)
+    })
+    const response = await router(new Request('https://router.test/api/v1/nodes/node-a', { headers: bearer(token) }))
+    expect(await response.json()).toMatchObject({ node: { displayStatus: 'Serving' } })
+  })
 
   it('REQ-ADM-020 filtered reads do not rewind fleet observations', async () => {
     let now = 1_700_000_000_000
