@@ -252,6 +252,13 @@ function validNodeMetrics(metrics: unknown): boolean {
       typeof failedVersion !== 'number' || !Number.isSafeInteger(failedVersion) || failedVersion <= 0) return false
   }
   if (value.strataRecovery !== undefined && (value.runtimeKind !== 'strata' || !['unloaded', 'restarting', 'recovered', 'failed'].some((state) => state === value.strataRecovery))) return false
+  if (value.strataPlacement !== undefined || value.strataDecodeSamples !== undefined) {
+    if (value.runtimeKind !== 'strata' || value.runtimeState !== 'ready' || value.apiReady !== true ||
+      typeof value.loadedProfileId !== 'string' || value.loadedProfileId.length === 0 ||
+      typeof value.loadedProfileVersion !== 'number' || !Number.isSafeInteger(value.loadedProfileVersion) || value.loadedProfileVersion <= 0) return false
+    if (value.strataPlacement !== undefined && !validStrataPlacement(value.strataPlacement)) return false
+    if (value.strataDecodeSamples !== undefined && !validStrataDecodeSamples(value.strataDecodeSamples)) return false
+  }
   const context = value.strataContextWindow
   if (context !== undefined && (typeof context !== 'number' || !Number.isSafeInteger(context) || context <= 0)) return false
   if (value.strataDrafting !== undefined && !['off', 'mtp', 'dflash2'].some((mode) => mode === value.strataDrafting)) return false
@@ -262,6 +269,34 @@ function validNodeMetrics(metrics: unknown): boolean {
     // echoing it back is valid telemetry, and rejecting it froze Auto-parallel nodes into a
     // phantom Offline (every heartbeat 400'd while llama-server ran fine locally).
     if (raw !== undefined && (typeof raw !== 'number' || !Number.isFinite(raw) || (raw < 0 && !(key === 'parallel' && raw === -1)))) return false
+  }
+  return true
+}
+
+function validStrataPlacement(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
+  const p = raw as Record<string, unknown>
+  const fields = ['vramExperts', 'nonVramExperts', 'pinnedRamExperts', 'ssdExperts', 'effectiveReserveMib']
+  const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
+  const entries = Object.entries(p)
+  if (entries.length === 0 || !entries.every(([key, n]) => fields.includes(key) && count(n))) return false
+  if (p.pinnedRamExperts !== undefined) return count(p.nonVramExperts) && count(p.ssdExperts) && count(p.pinnedRamExperts) && p.pinnedRamExperts === p.nonVramExperts - p.ssdExperts
+  return !count(p.nonVramExperts) || !count(p.ssdExperts) || p.ssdExperts <= p.nonVramExperts
+}
+
+export function validStrataDecodeSamples(raw: unknown): boolean {
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > 12) return false
+  let previous = 0
+  for (const item of raw as unknown[]) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false
+    const sample = item as Record<string, unknown>
+    const at = sample.observedAt
+    if (typeof at !== 'number' || !Number.isSafeInteger(at) || at <= previous) return false
+    const readings = Object.entries(sample).filter(([key]) => key !== 'observedAt')
+    if (readings.length === 0 || !readings.every(([key, n]) =>
+      typeof n === 'number' && Number.isFinite(n) && n >= 0 &&
+      (key === 'gpuUtilPercent' ? n <= 100 : key === 'gpuPcieRxMiBPerSecond' || key === 'hostDiskReadMiBPerSecond'))) return false
+    previous = at
   }
   return true
 }

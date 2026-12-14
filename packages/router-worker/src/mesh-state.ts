@@ -376,10 +376,19 @@ function nodeParticipatesInProfile(node: NodeRecord, profile: ModelProfile): boo
   return false
 }
 
+export function reportedStageAssignments(node: NodeRecord): readonly StageAssignment[] {
+  const stages = node.metrics?.stageAssignments
+  if (!Array.isArray(stages)) return []
+  return stages.filter(stage => stage && Number.isSafeInteger(stage.stageIndex) && stage.stageIndex >= 0 &&
+    Number.isSafeInteger(stage.layerStart) && stage.layerStart >= 0 && Number.isSafeInteger(stage.layerEnd) &&
+    stage.layerEnd >= stage.layerStart && (stage.state === undefined || typeof stage.state === 'string') &&
+    (stage.nodeId === undefined || typeof stage.nodeId === 'string'))
+}
+
 function meshStageAssignments(nodes: readonly NodeRecord[]): readonly StageAssignment[] {
   const byKey = new Map<string, StageAssignment>()
   for (const node of nodes) {
-    for (const stage of node.metrics?.stageAssignments ?? []) {
+    for (const stage of reportedStageAssignments(node)) {
       const key = `${stage.stageId ?? ''}:${stage.stageIndex}:${stage.nodeId ?? ''}:${stage.layerStart}:${stage.layerEnd}`
       const candidate = { ...stage, reportedByNodeId: node.id }
       const current = byKey.get(key)

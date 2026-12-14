@@ -49,9 +49,11 @@
 
 **Symptom:** The console reports the node offline and `lastSeenAt` stops advancing, but the agent process is alive on the host (possibly with an established connection to the router).
 
-**Cause:** The node's heartbeats are failing — an auth rejection (`router returned 401` after a token problem), an invalid heartbeat body (a corrupted local config), or a network path fault. Agents before v0.1.0-dev.112 swallowed these failures silently and could also block the first heartbeat behind a hanging runtime download.
+**Cause:** The node's heartbeats are failing — an auth rejection (`router returned 401` after a token problem), an invalid heartbeat field (identity, configuration, or runtime metrics), or a network path fault. Agents before v0.1.0-dev.112 swallowed these failures silently and could also block the first heartbeat behind a hanging runtime download.
 
-**Fix:** Run the agent in the foreground (or read its service log): every heartbeat state change is logged (`heartbeat failed: …` / `heartbeat recovered`), and the local dashboard status carries `lastHeartbeatError` until recovery. A `401` means the node credential is no longer valid — re-enroll the machine with a fresh setup token; an `invalid_heartbeat` 400 means the local `config.json` lost a required field — re-enroll or repair it. Update agents older than v0.1.0-dev.112 so failures are visible and startup heartbeats never wait on runtime provisioning. ([REQ-NODE-002](../../sdd/spec/node-agent.md#req-node-002-node-claim-and-heartbeat))
+**Fix:** Check the agent foreground output or service log for `heartbeat failed` and `heartbeat recovered`, or the local dashboard for `lastHeartbeatError`. A `401` means the node credential is no longer valid; re-enroll with a fresh setup token. Update agents older than v0.1.0-dev.112 for heartbeat failure visibility and startup heartbeats that do not wait on provisioning. ([REQ-NODE-002](../../sdd/spec/node-agent.md#req-node-002-node-claim-and-heartbeat))
+
+For HTTP `400`, the agent log and local dashboard show only the status, not the rejected fields. If you have the structured Worker response, inspect `fields`: for `metrics`, consult the [heartbeat contract](api-reference.md#heartbeat-metrics-fields), including [native Strata placement validation](api-reference.md#native-strata-placement). A status-only `400` does not justify re-enrollment or configuration repair.
 
 ## Node service crash-loops after install
 
@@ -153,6 +155,8 @@ If automatic CPU vision selection finds multiple projectors, check the candidate
 
 When **Engine recovery** reports failure, unchanged heartbeats do not retry an exhausted recovery. Inspect the machine drawer's runtime error, use **Force Reload** when appropriate, and check **Inference readiness** separately; reload acknowledgement does not mean the model is serving. ([REQ-RUN-028](../../sdd/spec/runtime-profiles.md#req-run-028-bounded-strata-engine-recovery))
 
+Missing or partial [native Strata placement diagnostics](api-reference.md#native-strata-placement) do not indicate a readiness failure. Check **Inference readiness** and the current profile revision separately. If `lastError` reports native Control exit or a readiness timeout, check the local agent service log (`journalctl -u inference-mesh-agent`). For a timeout, it includes a bounded engine-log excerpt when available; captured output stays local. ([REQ-OBS-016](../../sdd/spec/observability.md#req-obs-016-native-strata-expert-placement-diagnostics))
+
 ## Direct llama.cpp model fails to load (`failed to load model`)
 
 **Symptom:** The node stays `online` but the profile never serves: `runtimeState: failed`, `lastError: "llama.cpp readiness timed out"`, and the gateway returns `503 no_healthy_node` fleet-wide. The runtime's stderr shows the model resolving to nothing:
@@ -178,9 +182,10 @@ srv  llama_server: exiting due to model loading error
    ```
 
    Supply explicit source fields only when repairing stored source data without changing the reference. A mismatch is refused with `model_source_mismatch`; a trailing-dot or whitespace quant tag is refused with `invalid_quant_tag`.
-3. Wait for the node to download, load, and report `ready` again; the profile returns to serving and the `no_healthy_node` clears.
+3. Once the runtime reports `ready`, check [router status](api-reference.md#get-apiv1nodes). `Preparing` means no fresh reachability verdict: recheck on the next poll. For `Disconnected`, check the private inference path.
+4. Once the router shows `Serving`, retry inference separately to verify that `no_healthy_node` has cleared.
 
-([REQ-RUN-018](../../sdd/spec/runtime-profiles.md#req-run-018-direct-launch-source-integrity)) ([REQ-RUN-015](../../sdd/spec/runtime-profiles.md#req-run-015-direct-llamacpp-launch-rendering))
+([REQ-RUN-018](../../sdd/spec/runtime-profiles.md#req-run-018-direct-launch-source-integrity)) ([REQ-RUN-015](../../sdd/spec/runtime-profiles.md#req-run-015-direct-llamacpp-launch-rendering)) ([REQ-ADM-020](../../sdd/spec/setup-admin.md#req-adm-020-node-status-clarity-and-filtering))
 
 ## vLLM model never schedules or reports dependency-missing
 

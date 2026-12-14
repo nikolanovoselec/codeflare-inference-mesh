@@ -142,8 +142,8 @@ func (s *serviceLoop) setManager(manager agent.RuntimeManager, installError stri
 	// Start request accounting for the replacement runtime. Any old handler keeps
 	// its prior generation, so a late completion cannot alter this count
 	// (REQ-NODE-015).
-	s.activeRequests.Reset()
 	s.managerMu.Lock()
+	s.activeRequests.Reset()
 	s.manager = manager
 	s.installError = installError
 	s.managerMu.Unlock()
@@ -307,6 +307,18 @@ func (s *serviceLoop) runtimeTarget() string {
  if manager == nil { return "" }
  if !s.strataControlAllowed(manager) {return ""}
  return manager.TargetURL()
+}
+
+func (s *serviceLoop) TargetURL() string { return s.runtimeTarget() }
+
+func (s *serviceLoop) LongContextTarget(profileID string, version int) (agent.LongContextTarget, bool) {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	manager, ok := s.currentManager().(*agent.StrataManager)
+	if !ok || !s.strataControlAllowedLocked(manager) {
+		return agent.LongContextTarget{}, false
+	}
+	return manager.LongContextTarget(profileID, version)
 }
 
 func (s *serviceLoop) strataControlAllowed(manager agent.RuntimeManager) bool {

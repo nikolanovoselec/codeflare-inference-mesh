@@ -17,7 +17,7 @@ on:
         type: choice
         options: [production, integration]
       version_tag:
-        description: Optional release tag. Production uses vX.Y.Z; integration uses vX.Y.Z-dev.N. Blank auto-generates one.
+        description: Optional release tag. Integration defaults to vX.Y.Z-dev.N and can stage an explicit vX.Y.Z as a prerelease.
         required: false
       worker_base_url:
         description: Optional deployed Worker base URL. Blank uses environment/repository variables.
@@ -211,6 +211,17 @@ jobs:
           go test ./...
           go vet ./...
 
+      - name: Reserve stable release tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.settings.outputs.version_tag }}"
+          if [[ "$tag" != *-dev.* ]]; then
+            # Both environments share stable refs; never publish against an occupied tag.
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$DEPLOY_SHA" --silent
+          fi
+
       - name: Resolve or create D1 database
         working-directory: packages/router-worker
         env:
@@ -347,9 +358,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          PRERELEASE=""
-          if [ "${{ steps.settings.outputs.target_env }}" = "integration" ]; then PRERELEASE="--prerelease"; fi
-          gh release create "${{ steps.settings.outputs.version_tag }}" * --target "$DEPLOY_SHA" --title "${{ steps.settings.outputs.version_tag }}" --notes-file release-notes.md $PRERELEASE
+          set -euo pipefail
+          tag="${{ steps.settings.outputs.version_tag }}"
+          args=(--target "$DEPLOY_SHA")
+          if [[ "$tag" != *-dev.* ]]; then
+            args=(--verify-tag)
+          fi
+          if [ "${{ steps.settings.outputs.target_env }}" = integration ]; then
+            args+=(--prerelease)
+          fi
+          if [[ "$tag" != *-dev.* ]]; then
+            reserved_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object | select(.type == "commit") | .sha')
+            if [ "$reserved_sha" != "$DEPLOY_SHA" ]; then
+              echo '::error::Stable release tag no longer points directly to the validated build commit'
+              exit 1
+            fi
+          fi
+          gh release create "$tag" * --title "$tag" --notes-file release-notes.md "${args[@]}"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

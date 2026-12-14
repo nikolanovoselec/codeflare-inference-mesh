@@ -21,7 +21,7 @@ export interface SpeedTestBody {
   readonly promptTokens?: unknown
   readonly maxTokens?: unknown
 }
-interface SpeedTestMeasurement {
+export interface SpeedTestMeasurement {
   readonly timingsMs: { readonly timeToFirstToken: number; readonly generation: number; readonly total: number }
   readonly tokens: { readonly prompt: number; readonly completion: number; readonly promptEstimated: boolean; readonly completionEstimated: boolean }
   readonly throughput: { readonly promptTokensPerSecond: number; readonly generationTokensPerSecond: number }
@@ -42,7 +42,7 @@ export async function runSpeedTest(deps: SpeedTestDeps, body: SpeedTestBody | un
   const model = cleanString(body?.model) ?? STABLE_PUBLIC_MODEL
   const promptTokens = boundedInt(body?.promptTokens, 64, 8192, 2048)
   const maxTokens = boundedInt(body?.maxTokens, 16, 512, 160)
-  const prompt = speedTestPrompt(promptTokens, requestId)
+  const prompt = speedTestPromptOfLength(promptTokens * 4 + SPEED_TEST_SUFFIX.length, requestId)
   const startedAt = Date.now()
   const upstream = await runInference(deps, {
     body: {
@@ -120,11 +120,13 @@ function boundedInt(value: unknown, min: number, max: number, fallback: number):
   if (typeof value !== 'number' || !Number.isInteger(value)) return fallback
   return Math.min(max, Math.max(min, value))
 }
-function speedTestPrompt(targetTokens: number, nonce: string): string {
+const SPEED_TEST_SUFFIX = '\nReturn a concise numbered list.'
+
+export function speedTestPromptOfLength(chars: number, nonce: string): string {
   const unit = 'Measure inference speed with stable repeated technical text, preserving exact identifiers and dependency edges. '
-  const approxChars = targetTokens * 4
+  const approxChars = chars - SPEED_TEST_SUFFIX.length
   const prefix = `Speed test nonce ${nonce}. `
-  return (prefix + unit.repeat(Math.max(1, Math.ceil(approxChars / unit.length)))).slice(0, approxChars) + '\nReturn a concise numbered list.'
+  return (prefix + unit.repeat(Math.max(1, Math.ceil(approxChars / unit.length)))).slice(0, approxChars) + SPEED_TEST_SUFFIX
 }
 /**
  * A speed test is bounded work, so the read is bounded too. Without a ceiling a node that
@@ -156,18 +158,44 @@ function readWithinDeadline(reader: ReadableStreamDefaultReader<Uint8Array>, dea
   })
 }
 
+export interface SpeedStreamObservation {
+  firstContentAt?: number
+  lastContentAt?: number
+  finishReason?: string
+  done?: boolean
+  capped?: boolean
+  cacheTokens?: number
+  cacheInvalid?: boolean
+  promptRate?: number
+  generationRate?: number
+}
+
+function observeCache(observation: SpeedStreamObservation, usage?: Record<string, unknown>, timings?: Record<string, unknown>) {
+  const details = usage?.prompt_tokens_details
+  if (details !== undefined && (!details || typeof details !== 'object' || Array.isArray(details))) observation.cacheInvalid = true
+  for (const n of [timings?.cache_n, (details as { cached_tokens?: unknown } | undefined)?.cached_tokens]) {
+    if (n === undefined) continue
+    if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0 || (observation.cacheTokens !== undefined && observation.cacheTokens !== n)) {
+      observation.cacheInvalid = true
+    } else observation.cacheTokens = n
+  }
+}
+
 export async function measureSpeedStream(
   body: ReadableStream<Uint8Array>,
   startedAt: number,
   fallbackPromptTokens: number,
   deadlineMs: number = SPEED_TEST_DEADLINE_MS,
-  maxOutputChars: number = SPEED_TEST_MAX_OUTPUT_CHARS
+  maxOutputChars: number = SPEED_TEST_MAX_OUTPUT_CHARS,
+  observation?: SpeedStreamObservation,
+  maxWireBytes?: number
 ): Promise<SpeedTestMeasurement> {
   const reader = body.getReader()
   const decoder = new TextDecoder()
   let buffered = ''
   let firstTokenAt = 0
   let completedAt = startedAt
+  let wireBytes = 0
   let outputChars = 0
   let chunks = 0
   let usage: Record<string, unknown> | undefined
@@ -178,6 +206,7 @@ export async function measureSpeedStream(
   let timedOut = false
   while (true) {
     if (outputChars > maxOutputChars) {
+      if (observation) observation.capped = true
       await reader.cancel().catch(() => undefined)
       completedAt = Date.now()
       break
@@ -190,27 +219,63 @@ export async function measureSpeedStream(
       break
     }
     if (chunk.done) break
-    buffered += decoder.decode(chunk.value, { stream: true })
+    const bytes = chunk.value
+    const take = maxWireBytes === undefined ? bytes.byteLength : Math.min(bytes.byteLength, maxWireBytes - wireBytes)
+    wireBytes += take
+    buffered += decoder.decode(bytes.subarray(0, take), { stream: true })
     const lines = buffered.split('\n')
     buffered = lines.pop() ?? ''
     for (const raw of lines) {
       const line = raw.trim()
       if (!line.startsWith('data:')) continue
       const data = line.slice(5).trim()
-      if (!data || data === '[DONE]') continue
+      if (data === '[DONE]') {
+        if (observation) {
+          observation.done = true
+          break
+        }
+        continue
+      }
+      if (!data) continue
       try {
-        const parsed = JSON.parse(data) as { choices?: Array<{ delta?: { content?: string; reasoning_content?: string } }>; usage?: Record<string, unknown>; timings?: Record<string, unknown> }
+        const parsed = JSON.parse(data) as { choices?: Array<{ delta?: { content?: string; reasoning_content?: string }; finish_reason?: unknown }>; usage?: Record<string, unknown>; timings?: Record<string, unknown> }
+        const readContent = () => parsed.choices?.map(choice => choice.delta?.content ?? choice.delta?.reasoning_content ?? '').join('') ?? ''
+        const observedChars = observation ? parsed.choices?.reduce((chars, { delta }) => chars
+          + (typeof delta?.content === 'string' ? delta.content.length : 0)
+          + (typeof delta?.reasoning_content === 'string' ? delta.reasoning_content.length : 0), 0) ?? 0 : undefined
+        if (observation && observedChars !== undefined && outputChars + observedChars > maxOutputChars) {
+          observation.capped = true
+          break
+        }
+        if (observation) {
+          observeCache(observation, parsed.usage, parsed.timings)
+          const promptRate = timingNumber(parsed.timings, 'prompt_per_second')
+          const generationRate = timingNumber(parsed.timings, 'predicted_per_second')
+          if (promptRate !== undefined && promptRate > 0) observation.promptRate = promptRate
+          if (generationRate !== undefined && generationRate > 0) observation.generationRate = generationRate
+        }
         if (parsed.usage) usage = parsed.usage
         if (parsed.timings) upstreamTimings = parsed.timings
-        const content = parsed.choices?.map((choice) => choice.delta?.content ?? choice.delta?.reasoning_content ?? '').join('') ?? ''
-        if (content) {
+        const reason = parsed.choices?.[0]?.finish_reason
+        if (observation && typeof reason === 'string') observation.finishReason = reason
+        const frameChars = observedChars ?? readContent().length
+        if (frameChars > 0) {
           if (firstTokenAt === 0) firstTokenAt = Date.now()
+          if (observation) {
+            observation.firstContentAt ??= completedAt
+            observation.lastContentAt = completedAt
+          }
           chunks += 1
-          outputChars += content.length
+          outputChars += frameChars
         }
       } catch {
         // Ignore keep-alives and non-OpenAI SSE lines.
       }
+    }
+    if (observation && (take < bytes.byteLength || observation.capped || observation.done)) {
+      if (!observation.done) observation.capped = true
+      void reader.cancel().catch(() => undefined)
+      break
     }
   }
   const reportedPromptTokens = usageNumber(usage, 'prompt_tokens')

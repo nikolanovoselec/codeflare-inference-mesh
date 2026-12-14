@@ -99,7 +99,7 @@ export function isSafeMeshTarget(meshIp: string, port: number, env: Pick<RouterE
   if (!allowedMeshPorts(env).includes(port)) return false
   if (/^https?:\/\//i.test(meshIp)) return false
   const address = ipv4ToNumber(meshIp)
-  if (address === undefined) return false
+  if (address === undefined || meshIp !== meshIp.split('.').map(Number).join('.')) return false
   return allowedMeshCidrs(env).some((cidr) => cidrContains(cidr, address))
 }
 

@@ -140,6 +140,7 @@ export interface StrataProfileSettings {
   readonly expertCache?: 'auto' | number
   readonly pleIO?: 'ram' | 'mmap'
   readonly prefill?: number
+  readonly experimentalJointPrefill?: boolean
   readonly conversationCacheMib?: number
   readonly conversationCacheMinFreeMib?: number
   readonly drafting?: 'auto' | 'off' | 'mtp' | 'dflash2'
@@ -275,6 +276,19 @@ export interface NodeMetrics {
   readonly strataControlVersion?: string
   readonly strataEngineVersion?: string
   readonly strataRecovery?: 'unloaded' | 'restarting' | 'recovered' | 'failed'
+  readonly strataPlacement?: {
+    readonly vramExperts?: number
+    readonly nonVramExperts?: number
+    readonly pinnedRamExperts?: number
+    readonly ssdExperts?: number
+    readonly effectiveReserveMib?: number
+  }
+  readonly strataDecodeSamples?: readonly {
+    readonly observedAt: number
+    readonly gpuUtilPercent?: number
+    readonly gpuPcieRxMiBPerSecond?: number
+    readonly hostDiskReadMiBPerSecond?: number
+  }[]
   readonly strataContextWindow?: number
   readonly strataDrafting?: 'off' | 'mtp' | 'dflash2'
   readonly strataVision?: 'off' | 'cpu' | 'gpu'

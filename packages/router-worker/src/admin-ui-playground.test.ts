@@ -5,7 +5,7 @@
  * `./admin-ui-test-support`.
  */
 import { ADMIN_UI_NODES_TABLE, ADMIN_UI_PLAYGROUND, ADMIN_UI_TOKS_TRACE, adminUiHtml } from './admin-ui'
-import { dashboardHarness, dashboardProfiles, statusFixture } from './admin-ui-test-support'
+import { dashboardHarness, dashboardProfiles, rowOrder, statusFixture } from './admin-ui-test-support'
 import { descendants } from './admin-ui-harness'
 import { describe, expect, it } from 'vitest'
 
@@ -124,6 +124,19 @@ describe('dashboard throughput trace and playground contracts', () => {
     const feedback = harness.byId(ADMIN_UI_PLAYGROUND.speedOutputId).textContent
     expect(feedback).toMatch(/no machine is ready.*deployment status.*machine drawer/i)
     expect(feedback).toContain(requestId)
+  })
+
+  it('REQ-ADM-034 runs the long-context test from the playground', async () => {
+    expect(adminUiHtml('https://router.test', { view: 'dashboard', phase: 'complete', customDomain: 'router.test', recovery: false })).toContain('Long-context test')
+    const result = { qualified: false, results: [{ status: 200, tokens: { prompt: 260000 } }], strataTiming: { requests: [{ order: 1, slot: 0, queuedMs: 12, readingMs: 24, firstTokenMs: 90 }] } }
+    const harness = await dashboardHarness({ respond: (path) => path === ADMIN_UI_PLAYGROUND.speedPath ? Response.json(result) : undefined })
+    harness.byId(ADMIN_UI_PLAYGROUND.selectId).value = 'qwen4-35b-a3b-compact'
+    harness.byId('playground-long-prompt-chars').value = '1700000'
+    harness.byId('playground-long-streams').value = '4'
+    await harness.clickAction('playground-long-context', { out: ADMIN_UI_PLAYGROUND.speedOutputId })
+    const call = harness.fetchCalls.find((entry) => entry.path === ADMIN_UI_PLAYGROUND.speedPath)
+    expect(JSON.parse(String(call?.init?.body))).toEqual({ model: 'qwen4-35b-a3b-compact', longContext: { promptChars: 1700000, streams: 4 } })
+    expect(JSON.parse(harness.byId(ADMIN_UI_PLAYGROUND.speedOutputId).textContent)).toEqual(result)
   })
 
   it('REQ-ADM-034 runs a direct router speed test from the playground', async () => {
@@ -440,6 +453,32 @@ describe('dashboard throughput trace and playground contracts', () => {
   })
 
 
+  it('REQ-ADM-039 excludes disconnected nodes from serving counts and filters until recovery', async () => {
+    const profile = { id: 'model', displayName: 'Model', upstreamModel: 'model', publicAliases: ['codeflare-mesh'], active: true, runtime: 'meshllm', meshllm: { split: false } }
+    const meshes = [{ id: 'default', name: 'Default', alias: 'codeflare-mesh', machineCount: 1, modelCount: 1 }]
+    for (const displayStatus of ['Disconnected', 'Serving']) {
+      const nodes = [{ id: 'node', status: 'online', displayStatus, activeProfileIds: ['model'], metrics: { runtimeState: 'ready', activeRequests: 0, readyModels: ['model'] } }]
+      const harness = await dashboardHarness({ status: statusFixture({ profiles: [profile], meshes, nodes }) })
+      const serving = displayStatus === 'Serving'
+      const tile = descendants(harness.byId('overview-tiles')).find(el => el.dataset.stat === 'nodes')!
+      expect(descendants(tile).find(el => el.dataset.value !== undefined)?.dataset.value).toBe(serving ? '1/1' : '0/1')
+      const card = descendants(harness.byId('overview-mesh')).find(el => el.getAttribute('data-mesh-status') === 'default')!
+      expect(card.getAttribute('data-serving')).toBe(serving ? '1' : '0')
+      await harness.clickAction('nodes-filter', { filter: 'ready' })
+      expect(rowOrder(harness)).toEqual(serving ? ['node'] : [])
+    }
+  })
+
+  it('REQ-ADM-039 counts the router-confirmed split owner for its adopted model only', async () => {
+    const profile = { id: 'split', runtime: 'meshllm', displayName: 'Split', upstreamModel: 'split-model', publicAliases: ['codeflare-mesh'], active: true, meshllm: { split: true } }
+    const owner = { id: 'owner', status: 'online', displayStatus: 'Serving', activeProfileIds: ['split'], metrics: { runtimeState: 'starting', apiReady: true, consoleReady: true, readyModels: ['split-model'], stageAssignments: [{ nodeId: 'owner', stageIndex: 0, layerStart: 0, layerEnd: 15, state: 'ready' }] } }
+    const nodes = [owner, { ...owner, id: 'foreign', displayStatus: 'Preparing' }, { ...owner, id: 'catalog-only', displayStatus: 'Preparing', metrics: { ...owner.metrics, stageAssignments: [] } }, { ...owner, id: 'another-model', metrics: { ...owner.metrics, readyModels: ['other'] } }]
+    const meshes = [{ id: 'default', name: 'Default', alias: 'codeflare-mesh', machineCount: nodes.length, modelCount: 1 }]
+    const harness = await dashboardHarness({ status: statusFixture({ nodes, meshes, profiles: [profile] }) })
+    const card = descendants(harness.byId('overview-mesh')).find(el => el.getAttribute('data-mesh-status') === 'default')!
+    expect(card.getAttribute('data-serving')).toBe('1')
+  })
+
   it('REQ-ADM-039 overview mesh status cards summarize each mesh: model, machines, serving, last speed test', async () => {
     const meshes = [
       { id: 'default', name: 'Default', alias: 'codeflare-mesh', machineCount: 1, modelCount: 1 },
@@ -454,7 +493,7 @@ describe('dashboard throughput trace and playground contracts', () => {
     ]
     const nodes = [
       { id: 'node-serving', status: 'online', activeProfileIds: ['model-default'], metrics: { runtimeState: 'ready', activeRequests: 0, readyModels: ['unsloth/Default-GGUF:Q4'], tokensPerSecond: 42 } },
-      { id: 'node-ops', status: 'online', meshId: 'ops', activeProfileIds: [], metrics: { runtimeState: 'starting', activeRequests: 0 } },
+      { id: 'node-ops', status: 'online', displayStatus: 'Disconnected', meshId: 'ops', activeProfileIds: ['model-ops'], metrics: { runtimeState: 'ready', activeRequests: 0, readyModels: ['unsloth/Ops-GGUF:Q4'] } },
       // Deactivated with stale adopted/ready state: the record still says it runs the
       // Research model, but a deactivated machine must never count as serving.
       { id: 'node-research', status: 'online', deactivated: true, meshId: 'research', activeProfileIds: ['model-research'], metrics: { runtimeState: 'ready', activeRequests: 0, readyModels: ['unsloth/Research-GGUF:Q4'] } }
@@ -485,8 +524,8 @@ describe('dashboard throughput trace and playground contracts', () => {
     // The serving-capacity track fills to the served fraction of the mesh's machines.
     expect(descendants(row('default')).find((el) => el.getAttribute('data-fill') !== null)!.getAttribute('data-fill')).toBe('100')
     expect(descendants(row('ops')).find((el) => el.getAttribute('data-fill') !== null)!.getAttribute('data-fill')).toBe('0')
-    // Ops: model on but its machine has not adopted it yet — amber, zero serving, and no
-    // speed test on record for its model.
+    // Ops: the machine reports ready but the router cannot reach it. It does
+    // not count as serving, and no Speed Test is on record for its model.
     expect(row('ops').getAttribute('data-serving')).toBe('0')
     expect(row('ops').getAttribute('data-speed-gen')).toBeNull()
     expect(row('ops').getAttribute('data-state-tone')).toBe('warn')

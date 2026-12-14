@@ -193,9 +193,14 @@ func prepareStrataModel(ctx context.Context,p ModelProfile,m strataModel,control
   }
   if s.Drafting=="mtp" && files["mtpFile"]=="" && !strings.HasPrefix(m.build,"GSQ-RCO-"){return nil,fmt.Errorf("custom Strata MTP requires a verified mtpFile companion")}
  }
+ // Control 0.1.79 can auto-convert native tiers for the main engine. Mesh's
+ // native profile uses the standalone host, which supports its slot settings.
+ // Control serves the route saved in the run config, so pin it only at setup.
+ setupEnv:=env
+ if m.pack {setupEnv=append(append([]string(nil),env...),"STRATA_QWEN4_ON_MAIN=0")}
  r,w:=io.Pipe()
  run:=make(chan error,1)
- go func(){err:=runStrataCommand(ctx,python,args,env,w);_ = w.CloseWithError(err);run<-err}()
+ go func(){err:=runStrataCommand(ctx,python,args,setupEnv,w);_ = w.CloseWithError(err);run<-err}()
  defer r.Close()
  scanner:=bufio.NewScanner(r);scanner.Buffer(make([]byte,4096),1<<20)
  var config string

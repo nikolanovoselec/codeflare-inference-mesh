@@ -39,6 +39,8 @@ type NodeMetrics struct {
  StrataEngineVersion string `json:"strataEngineVersion,omitempty"`
  StrataContextWindow int `json:"strataContextWindow,omitempty"`
  StrataDrafting string `json:"strataDrafting,omitempty"`
+ StrataPlacement *StrataPlacement `json:"strataPlacement,omitempty"`
+ StrataDecodeSamples []StrataDecodeSample `json:"strataDecodeSamples,omitempty"`
  StrataVision string `json:"strataVision,omitempty"`
  StrataFailedProfileID string `json:"strataFailedProfileId,omitempty"`
  StrataFailedProfileVersion int `json:"strataFailedProfileVersion,omitempty"`

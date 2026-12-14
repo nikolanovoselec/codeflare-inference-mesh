@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -170,6 +171,36 @@ func TestREQRUN027StrataLaunchRendersFormatSpecificSettingsAndUsesOfflineLoopbac
 type strataLaunch struct {
 	argv []string
 	proc strataFixtureProcess
+	env  []string
+}
+
+func TestREQRUN031StrataJointPrefillLaunch(t *testing.T) {
+	const model = "qwen4-35b-a3b:Compact"
+	for _, enabled := range []bool{false, true} {
+		profile := strataProfileFixture(t, model, fmt.Sprintf(`{"modelRef":%q,"parallel":4,"kv":"int8","experimentalJointPrefill":%t}`, model, enabled))
+		launches := make(chan strataLaunch, 1)
+		manager := managerWithStrataFixture(t, profile, "component:strata-q4-lite/strata-q4-lite", []string{"--model", "Compact.strata"}, false, launches)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		if err := manager.Start(ctx); err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		launch := waitForStrataLaunch(t, ctx, launches)
+		cancel()
+		var experiment []string
+		for _, entry := range launch.env {
+			if strings.HasPrefix(entry, "STRATA_COALESCE_") {
+				experiment = append(experiment, entry)
+			}
+		}
+		want := []string(nil)
+		if enabled {
+			want = []string{"STRATA_COALESCE_PREFILL=4", "STRATA_COALESCE_TOKENS=1050000", "STRATA_COALESCE_WAIT_MS=250"}
+		}
+		if !slices.Equal(experiment, want) {
+			t.Errorf("enabled=%t: Control received %v, want %v", enabled, experiment, want)
+		}
+	}
 }
 
 func managerWithStrataFixture(t *testing.T, profile ModelProfile, exe string, args []string, withPreparedDrafter bool, launches chan<- strataLaunch) *StrataManager {
@@ -206,14 +237,14 @@ func managerWithStrataFixture(t *testing.T, profile ModelProfile, exe string, ar
 	if err := os.WriteFile(control, []byte("not executed; fake Control launcher"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	manager := newStrataManager(profile, prepared, control, dataDir, func(ctx context.Context, binary string, argv, _ []string, _ io.Writer) (meshProcess, error) {
+	manager := newStrataManager(profile, prepared, control, dataDir, func(ctx context.Context, binary string, argv, env []string, _ io.Writer) (meshProcess, error) {
 		if binary != control {
 			return nil, fmt.Errorf("started %q instead of the managed Control binary %q", binary, control)
 		}
 		proc := strataFixtureProcess{newFakeMeshProcess(nil)}
 		proc.exitOnSignal = true
 		select {
-		case launches <- strataLaunch{slices.Clone(argv), proc}:
+		case launches <- strataLaunch{argv: slices.Clone(argv), proc: proc, env: slices.Clone(env)}:
 			return proc, nil
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -344,6 +375,10 @@ type strataLiveFixture struct {
 	modelContext, statusContext int
 	loaded, vision, empty       bool
 	inference                   *atomic.Int32
+	batchStatus                 string
+	batchTelemetry              string
+	timingGate                   <-chan struct{}
+	timingEntered                chan<- struct{}
 }
 
 func (f strataLiveFixture) serve(w http.ResponseWriter, r *http.Request) {
@@ -365,12 +400,31 @@ func (f strataLiveFixture) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		fmt.Fprintf(w, `{"object":"list","data":[{"id":%q,"status":{"value":%q},"max_model_len":%d,"architecture":{"input_modalities":[%s]}}]}`, f.model, f.modelState, f.modelContext, modalities)
 	case "/v1/status":
+		if f.batchStatus != "" {
+			fmt.Fprint(w, f.batchStatus)
+			return
+		}
 		inFlight := 0
 		if f.loaded {
 			inFlight = 2
 		}
 		fmt.Fprintf(w, `{"service":"strata","model":%q,"loaded":%t,"context":{"max_positions":%d},"activity":{"in_flight":%d},"vision":{"enabled":%t,"available":%t,"error":null}}`, f.model, f.loaded, f.statusContext, inFlight, f.vision, f.vision)
 	case "/v1/telemetry":
+		if f.timingGate != nil {
+			select {
+			case f.timingEntered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-f.timingGate:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		if f.batchTelemetry != "" {
+			fmt.Fprint(w, f.batchTelemetry)
+			return
+		}
 		state := f.instanceState
 		if state == "" {
 			state = "ready"
@@ -608,7 +662,7 @@ func TestREQRUN027StrataReadinessEnforcesContextFloor(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(live.serve))
 			defer server.Close()
 			manager := NewStrataManager(profile, t.TempDir())
-			result, err := manager.pollStrataLive(context.Background(), server.URL, instance, profile, "", "")
+			result, err := manager.pollStrataLive(context.Background(), server.URL, instance, profile, "", "", &strataLiveObservations{})
 			if tc.ready {
 				if err != nil || !result.APIReady || result.StrataContextWindow != min(tc.models, tc.status) {
 					t.Fatalf("qualifying live context did not yield ready metrics: %+v, %v", result, err)
@@ -980,4 +1034,644 @@ func TestREQOBS015StrataExitClearsUnloadedObservation(t *testing.T) {
 	if got := metrics(); got.StrataRecovery != "" || got.APIReady || got.LastError == "" {
 		t.Errorf("Control exit still reports live recovery evidence: %+v", got)
 	}
+}
+
+func TestREQOBS016NativeStrataReportsObservedExpertPlacement(t *testing.T) {
+	const ref = "qwen4-35b-a3b:Compact"
+	const instance = "10bf71f2392a46cc95e5f87d068a0a2e"
+	var state atomic.Pointer[strataLiveFixture]
+	var duringMetrics atomic.Pointer[func()]
+	var engine atomic.Value
+	engine.Store(`{"engine":{"model":"Compact.strata","gen":1,"vram_experts":8000,"host_experts":2240}}`)
+	state.Store(&strataLiveFixture{model: ref, engineModel: "Compact.strata", instanceID: instance,
+		modelState: "loaded", modelContext: 280576, statusContext: 280576, loaded: true})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/metrics" {
+			if hook := duringMetrics.Swap(nil); hook != nil {
+				(*hook)()
+			}
+			fmt.Fprint(w, engine.Load().(string))
+			return
+		}
+		state.Load().serve(w, r)
+	}))
+	defer server.Close()
+	port := server.Listener.Addr().(*net.TCPAddr).Port
+	profile := strataProfileFixture(t, ref, fmt.Sprintf(`{"modelRef":%q,"bindPort":%d,"parallel":4,"contextWindow":280576,"vramReserveMib":2048}`, ref, port))
+	launches := make(chan strataLaunch, 1)
+	manager := managerWithStrataFixture(t, profile, "component:strata-q4-lite/strata-q4-lite", []string{"--model", "Compact.strata"}, false, launches)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if err := manager.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	launch := waitForStrataLaunch(t, ctx, launches)
+	path := strataArg(launch.argv, "--profile")
+	var config struct{ Log string `json:"log"` }
+	content, err := os.ReadFile(path)
+	if err != nil { t.Fatal(err) }
+	if err := json.Unmarshal(content, &config); err != nil { t.Fatal(err) }
+	if filepath.Dir(config.Log) != filepath.Dir(path) { t.Fatalf("missing private launch diagnostics file: %q", config.Log) }
+	const engineLog = `[strata] 2026-12-13 14:42:29 engine started: /private/strata --serve
+q4lite tier: 240 experts (2.3 %) stay in the model file (RAM budget 4096 MiB): read through a pinned ring of 1024 slots when a layer selects them
+q4lite tier: every expert is in VRAM or pinned RAM, nothing is read from the drive (RAM budget 4096 MiB)
+q4lite tier: 11000 of 14000 MiB of experts on the card (78.1 % of the experts), the rest in pinned RAM; floor 2480 MiB, 10.1 s
+`
+	if err := os.WriteFile(config.Log, []byte(strings.SplitN(engineLog, "\n", 2)[0]+"\n"), 0o600); err != nil { t.Fatal(err) }
+	publishStrataReadyFixture(t, launch, port, ref)
+	awaitStrata(t, ctx, "native profile not ready", manager.APIReady)
+	check := func(want map[string]any) {
+		t.Helper()
+		data, err := json.Marshal(manager.Metrics())
+		if err != nil { t.Fatal(err) }
+		var metrics map[string]any
+		if err := json.Unmarshal(data, &metrics); err != nil { t.Fatal(err) }
+		if got, exists := metrics["strataPlacement"]; (want == nil && exists) || (want != nil && !reflect.DeepEqual(got, want)) { t.Errorf("placement = %#v, want %#v", metrics["strataPlacement"], want) }
+	}
+	awaitPlacement := func(want map[string]any) {
+		t.Helper()
+		awaitStrata(t, ctx, "expected live placement did not arrive", func() bool {
+			data, _ := json.Marshal(manager.Metrics())
+			var metrics map[string]any
+			_ = json.Unmarshal(data, &metrics)
+			return reflect.DeepEqual(metrics["strataPlacement"], want)
+		})
+	}
+	awaitPlacement(map[string]any{"vramExperts": float64(8000), "nonVramExperts": float64(2240)})
+	// Change the original capture during a probe. Hold the next sample until
+	// the counts-only result from that probe has been observed.
+	resume := make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	pauseNext := func() { <-resume }
+	appendDuringProbe := func() {
+		if err := os.WriteFile(config.Log, []byte(engineLog), 0o600); err != nil {
+			t.Error(err)
+		}
+		engine.Store(`{"engine":{"model":"Compact.strata","gen":1,"vram_experts":8001,"host_experts":2239}}`)
+		duringMetrics.Store(&pauseNext)
+	}
+	duringMetrics.Store(&appendDuringProbe)
+	awaitPlacement(map[string]any{"vramExperts": float64(8001), "nonVramExperts": float64(2239)})
+	release()
+	verified := map[string]any{"vramExperts": float64(8001), "nonVramExperts": float64(2239), "pinnedRamExperts": float64(1999), "ssdExperts": float64(240), "effectiveReserveMib": float64(2480)}
+	awaitPlacement(verified)
+
+	// Counts from a later generation remain usable even when the log is
+	// still the same stable, single-attempt file that supplied the reserve.
+	engine.Store(`{"engine":{"model":"Compact.strata","gen":3,"vram_experts":9000,"host_experts":1240}}`)
+	awaitPlacement(map[string]any{"vramExperts": float64(9000), "nonVramExperts": float64(1240)})
+
+	// Restore generation 1 in the fixture to exercise a second attempt
+	// independently of the generation gate. Tag the first settled probe
+	// after the append with new counts so its published result is distinct.
+	engine.Store(`{"engine":{"model":"Compact.strata","gen":1,"vram_experts":8001,"host_experts":2239}}`)
+	awaitPlacement(verified)
+	settledSample := func() {
+		engine.Store(`{"engine":{"model":"Compact.strata","gen":1,"vram_experts":8002,"host_experts":2238}}`)
+	}
+	appendSecondStart := func() {
+		file, err := os.OpenFile(config.Log, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_, err = file.WriteString("[strata] 2026-12-13 14:43:29 engine started: /private/strata --serve\n")
+		closeErr := file.Close()
+		if err != nil || closeErr != nil {
+			t.Errorf("append second start: write=%v close=%v", err, closeErr)
+		}
+		duringMetrics.Store(&settledSample)
+	}
+	duringMetrics.Store(&appendSecondStart)
+	awaitPlacement(map[string]any{"vramExperts": float64(8002), "nonVramExperts": float64(2238)})
+
+	// Restore valid evidence on the original inode so that neither the
+	// attempt count nor the generation can mask the identity check.
+	if err := os.WriteFile(config.Log, []byte(engineLog), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	awaitPlacement(map[string]any{"vramExperts": float64(8002), "nonVramExperts": float64(2238), "pinnedRamExperts": float64(1998), "ssdExperts": float64(240), "effectiveReserveMib": float64(2480)})
+
+	replacement := filepath.Join(filepath.Dir(config.Log), "replacement.log")
+	if err := os.WriteFile(replacement, []byte(strings.Replace(engineLog, "2480 MiB", "3000 MiB", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	replacementSample := func() {
+		engine.Store(`{"engine":{"model":"Compact.strata","gen":1,"vram_experts":9001,"host_experts":1239}}`)
+	}
+	replaceDuringProbe := func() {
+		if err := os.Rename(replacement, config.Log); err != nil {
+			t.Error(err)
+			return
+		}
+		// Use the following probe so the replacement is already in place
+		// when its snapshot is taken.
+		duringMetrics.Store(&replacementSample)
+	}
+	duringMetrics.Store(&replaceDuringProbe)
+	awaitPlacement(map[string]any{"vramExperts": float64(9001), "nonVramExperts": float64(1239)})
+	if err := manager.Stop(ctx); err != nil { t.Fatal(err) }
+	check(nil)
+}
+
+func TestREQOBS016NativeStrataBoundsStartupLogEvidence(t *testing.T) {
+	const reserveLine = "q4lite tier: 11000 of 14000 MiB of experts on the card (78.1 % of the experts), the rest in pinned RAM; floor 2480 MiB, 10.1 s\n"
+	const first = "[strata] 2026-12-13 14:42:29 engine started: /private/strata --serve\n" +
+		"q4lite tier: every expert is in VRAM or pinned RAM, nothing is read from the drive (RAM budget 4096 MiB)\n" + reserveLine
+	const disk = "q4lite tier: 240 experts (2.3 %) stay in the model file (RAM budget 4096 MiB): read through a pinned ring of 1024 slots when a layer selects them\n"
+	if _, ok := readStrataPlacementLog(nil); ok {
+		t.Fatal("an unavailable log must not be cached as a completed scan")
+	}
+	for _, tc := range []struct {
+		name, log    string
+		reserve, ssd string
+	}{
+		{"explicit no SSD", first, "2480", "0"},
+		{"multiple complete attempts", first + first, "", ""},
+		{"partial next marker", first + "[strata] 2026-12-13", "", ""},
+		{"start marker outside read window", first + strings.Repeat("unrelated output\n", 9000), "", ""},
+		{"conflicting reserve", first + strings.Replace(reserveLine, "2480", "3000", 1) + disk, "", "240"},
+		{"conflicting SSD counts", first + disk + strings.Replace(disk, "240 experts", "120 experts", 1) + disk, "2480", ""},
+		{"repeated equal SSD counts", first + disk + disk, "2480", "240"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			capture, err := os.CreateTemp(t.TempDir(), "engine.log")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer capture.Close()
+			if _, err := capture.WriteString(tc.log); err != nil {
+				t.Fatal(err)
+			}
+			scan, ok := readStrataPlacementLog(capture)
+			if !ok || !reflect.DeepEqual(scan.reserve, strataPlacementNumber(tc.reserve)) || !reflect.DeepEqual(scan.ssd, strataPlacementNumber(tc.ssd)) {
+				t.Fatalf("expected reserve=%q, SSD=%q from the capture; got %+v (read=%v)", tc.reserve, tc.ssd, scan, ok)
+			}
+		})
+	}
+}
+
+func TestREQOBS016NativeStrataServesWithoutStartupCapture(t *testing.T) {
+	const model = "qwen4-35b-a3b:Compact"
+	live := strataLiveFixture{model: model, engineModel: "Compact.strata", instanceID: "10bf71f2392a46cc95e5f87d068a0a2e", modelState: "loaded", modelContext: 280576, statusContext: 280576, loaded: true}
+	server := httptest.NewServer(http.HandlerFunc(live.serve))
+	defer server.Close()
+	port := server.Listener.Addr().(*net.TCPAddr).Port
+	profile := strataProfileFixture(t, model, fmt.Sprintf(`{"modelRef":%q,"bindPort":%d,"parallel":4,"contextWindow":280576}`, model, port))
+	launches := make(chan strataLaunch, 1)
+	manager := managerWithStrataFixture(t, profile, "component:strata-q4-lite/strata-q4-lite", []string{"--model", "Compact.strata"}, false, launches)
+	// Use a real path collision to make only the optional capture unavailable.
+	blocked := t.TempDir()
+	if err := os.Mkdir(filepath.Join(blocked, "engine.log"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manager.capturePlacement = func(_ string, plan []byte) ([]byte, *os.File) { return withStrataPlacementLog(blocked, plan) }
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := manager.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	launch := waitForStrataLaunch(t, ctx, launches)
+	publishStrataReadyFixture(t, launch, port, model)
+	awaitStrata(t, ctx, "native profile must serve without optional capture", manager.APIReady)
+	if got := manager.Metrics(); got.StrataPlacement != nil || manager.TargetURL() != server.URL {
+		t.Fatalf("expected serving without fabricated placement, got %+v", got)
+	}
+	const private = "/private/model/engine.log: driver detail"
+	launch.proc.exitNow(errors.New(private))
+	awaitStrata(t, ctx, "native Control failure not observed", func() bool { return manager.State() == "failed" })
+	got := manager.Metrics()
+	if got.APIReady || strings.Contains(got.LastError, private) || !strings.Contains(got.LastError, "Check the node agent service log") {
+		t.Fatalf("expected safe and actionable native failure, got %+v", got)
+	}
+}
+
+func TestREQOBS016NativeStrataTimeoutPointsToServiceLog(t *testing.T) {
+	checkNativeStrataTimeout(t, nil)
+}
+
+func checkNativeStrataTimeout(t *testing.T, replaceCapture func(string) error) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		const model = "qwen4-35b-a3b:Compact"
+		p := strataProfileFixture(t, model, `{"modelRef":"qwen4-35b-a3b:Compact","bindPort":4600}`)
+		launches := make(chan strataLaunch, 1)
+		manager := managerWithStrataFixture(t, p, "component:strata-q4-lite/strata-q4-lite", []string{"--model", "Compact.strata"}, false, launches)
+		var journal strings.Builder
+		manager.nativeLog = &journal
+		ctx, cancel := context.WithTimeout(context.Background(), 46*time.Minute)
+		defer cancel()
+		if err := manager.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		launch := waitForStrataLaunch(t, ctx, launches) // Control never publishes a ready record.
+		path := filepath.Join(filepath.Dir(strataArg(launch.argv, "--profile")), "engine.log")
+		const sentinel = "private native failure"
+		if err := os.WriteFile(path, []byte("old detail\n"+strings.Repeat("x", 4096)+"\x1b[2J"+sentinel+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if replaceCapture != nil {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := replaceCapture(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		time.Sleep(45*time.Minute + time.Second)
+		synctest.Wait()
+		got := manager.Metrics()
+		report, err := json.Marshal(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.APIReady || !strings.Contains(got.LastError, "readiness timed out") || !strings.Contains(got.LastError, "Check the node agent service log") || strings.Contains(string(report), sentinel) {
+			t.Fatalf("expected actionable native readiness timeout without private output, got %+v", got)
+		}
+		excerpt := journal.String()
+		if replaceCapture != nil {
+			if excerpt != "" {
+				t.Error("reported an excerpt from an unsuitable capture path")
+			}
+		} else if !strings.Contains(excerpt, `\x1b[2J`+sentinel+`\n`) || strings.Contains(excerpt, "old detail") || strings.ContainsRune(excerpt, '\x1b') || len(excerpt) > 4300 {
+			t.Errorf("unexpected local timeout excerpt (length %d)", len(excerpt))
+		}
+	})
+}
+
+func TestREQOBS017StrataDecodeSamplesFollowReadyEngine(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const model = "qwen4-35b-a3b:Compact"
+		const instance = "10bf71f2392a46cc95e5f87d068a0a2e"
+		profile := strataProfileFixture(t, model, `{"modelRef":"qwen4-35b-a3b:Compact","bindPort":4600}`)
+		launches := make(chan strataLaunch, 1)
+		manager := managerWithStrataFixture(t, profile, "component:strata-q4-lite/strata-q4-lite", []string{"--model", "Compact.strata"}, false, launches)
+		var sample atomic.Value
+		sample.Store(`{"engine":{"model":"Compact.strata","gen":1},"live":{"state":"reading"},"hardware":{"gpu_util":80}}`)
+		var ready atomic.Bool
+		ready.Store(true)
+		manager.client.Transport = strataProbeTransport(func(req *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			if req.URL.Path == "/metrics" {
+				fmt.Fprint(w, sample.Load().(string))
+			} else {
+				state := "ready"
+				if !ready.Load() {
+					state = "starting"
+				}
+				strataLiveFixture{model: model, modelState: "loaded", instanceID: instance, instanceState: state,
+					loaded: true, modelContext: 327680, statusContext: 327680}.serve(w, req)
+			}
+			return w.Result(), nil
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		if err := manager.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		publishStrataReadyFixture(t, waitForStrataLaunch(t, ctx, launches), 4600, model)
+		check := func(want ...map[string]any) {
+			t.Helper()
+			data, err := json.Marshal(manager.Metrics())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got struct{ StrataDecodeSamples []map[string]any }
+			if err := json.Unmarshal(data, &got); err != nil {
+				t.Fatal(err)
+			}
+			var previous float64
+			for _, row := range got.StrataDecodeSamples {
+				at, ok := row["observedAt"].(float64)
+				if !ok || at <= 0 || at > float64(time.Now().UnixMilli()) || (previous > 0 && at-previous < 1000) {
+					t.Fatalf("bad observation time: %v after %v", at, previous)
+				}
+				previous = at
+				delete(row, "observedAt")
+			}
+			if !reflect.DeepEqual(got.StrataDecodeSamples, want) {
+				t.Fatalf("decode samples: got %v, want %v", got.StrataDecodeSamples, want)
+			}
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if !manager.APIReady() {
+			t.Fatal("profile never became ready")
+		}
+		check()
+		sample.Store(`{"engine":{"model":"Compact.strata","gen":1},"live":{"state":"generating"},"hardware":{"gpu_util":0,"gpu_pcie_rx_mb":123.5,"disk_read_mb":-1,"raw":"private"},"requests":[{"prompt":"private"}]}`)
+		time.Sleep(800 * time.Millisecond)
+		synctest.Wait()
+		first := map[string]any{"gpuUtilPercent": float64(0), "gpuPcieRxMiBPerSecond": 123.5}
+		check(first)
+		// Idle probes do not add a sample or erase the preceding observation.
+		sample.Store(`{"engine":{"model":"Compact.strata","gen":1},"live":{"state":"idle"},"hardware":{"gpu_util":12}}`)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		check(first)
+		sample.Store(`{"engine":{"model":"Compact.strata","gen":2},"live":{"state":"generating"},"hardware":{"gpu_util":"unknown","disk_read_mb":0}}`)
+		time.Sleep(800 * time.Millisecond)
+		synctest.Wait()
+		check(map[string]any{"hostDiskReadMiBPerSecond": float64(0)})
+		ready.Store(false)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if manager.APIReady() {
+			t.Fatal("readiness loss did not take effect")
+		}
+		check()
+		ready.Store(true)
+		sample.Store(`{"engine":{"model":"Compact.strata","gen":2},"live":{"state":"idle"}}`)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if !manager.APIReady() {
+			t.Fatal("restored profile never became ready")
+		}
+		check()
+		sample.Store(`{"engine":{"model":"Compact.strata","gen":2},"live":{"state":"generating"},"hardware":{"gpu_util":50}}`)
+		time.Sleep(16 * time.Second)
+		synctest.Wait()
+		recent := make([]map[string]any, 12)
+		for i := range recent {
+			recent[i] = map[string]any{"gpuUtilPercent": float64(50)}
+		}
+		check(recent...)
+		sample.Store(`{"engine":{"model":"Compact.strata","gen":2},"live":{"state":"idle"}}`)
+		time.Sleep(46 * time.Second)
+		synctest.Wait()
+		check()
+	})
+}
+
+func TestREQAPI009StrataProxyVerifiesLiveAssignmentAndIdle(t *testing.T) {
+	const model = "qwen4-35b-a3b:Compact"
+	const status = `{"service":"strata","model":"qwen4-35b-a3b:Compact","loaded":true,"context":{"max_positions":280576},"concurrency":{"serving":4},"activity":%s}`
+	var live atomic.Pointer[strataLiveFixture]
+	initial := strataLiveFixture{model: model, modelState: "loaded", drafting: "off", instanceID: "10bf71f2392a46cc95e5f87d068a0a2e", modelContext: 280576, statusContext: 280576, loaded: true, batchTelemetry: `{"instance":{"id":"10bf71f2392a46cc95e5f87d068a0a2e","state":"ready"},"activity":{"last_seq":10}}`}
+	live.Store(&initial)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { live.Load().serve(w, r) }))
+	defer server.Close()
+	port := server.Listener.Addr().(*net.TCPAddr).Port
+	profile := strataProfileFixture(t, model, fmt.Sprintf(`{"modelRef":%q,"bindPort":%d,"contextWindow":280576,"parallel":4,"kv":"int8","drafting":"off","vision":"off"}`, model, port))
+	profile.ContextWindow = 280576
+	launches := make(chan strataLaunch, 1)
+	manager := managerWithStrataFixture(t, profile, "component:strata-q4-lite/strata-q4-lite", []string{"--model", "Compact.strata", "--max-ctx", "280576"}, false, launches)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	if err := manager.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	publishStrataReadyFixture(t, waitForStrataLaunch(t, ctx, launches), port, model)
+	awaitStrata(t, ctx, "native assignment not ready", manager.APIReady)
+	proxy, err := ProxyHandler(manager, "upstream", &ActiveCounter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	for _, tc := range []struct {
+		version  int
+		activity string
+		want     int
+	}{
+		{profile.Version + 1, `{"in_flight":0}`, http.StatusConflict},
+		{profile.Version, `{"in_flight":2}`, http.StatusConflict},
+		{profile.Version, `{}`, http.StatusServiceUnavailable},
+		{profile.Version, `{"in_flight":0}`, http.StatusNoContent},
+	} {
+		snapshot := initial
+		snapshot.batchStatus = fmt.Sprintf(status, tc.activity)
+		live.Store(&snapshot)
+		r := makeBatchRequest(ctx, http.MethodPut, "/internal/long-context", id)
+		r.Header.Set("x-inference-mesh-batch-profile", profile.ID)
+		r.Header.Set("x-inference-mesh-batch-version", fmt.Sprint(tc.version))
+		w := httptest.NewRecorder()
+		proxy.ServeHTTP(w, r)
+		if w.Code != tc.want {
+			t.Fatalf("revision=%d live activity=%s: status=%d want=%d", tc.version, tc.activity, w.Code, tc.want)
+		}
+		if (w.Header().Get("x-inference-mesh-batch-verified") == id) != (tc.want == http.StatusNoContent) {
+			t.Fatal("admission acknowledgement did not match the live decision")
+		}
+	}
+	proxy.ServeHTTP(httptest.NewRecorder(), makeBatchRequest(ctx, http.MethodDelete, "/internal/long-context", id))
+
+	t.Run("a stalled telemetry response does not block a short batch", func(t *testing.T) {
+		gate, entered := make(chan struct{}), make(chan struct{}, 1)
+		defer close(gate)
+		snapshot := initial
+		snapshot.batchStatus = fmt.Sprintf(status, `{"in_flight":0}`)
+		snapshot.timingGate, snapshot.timingEntered = gate, entered
+		live.Store(&snapshot)
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal("readiness telemetry did not reach the gate")
+		}
+		const path = "/internal/long-context"
+		const batch = "cccccccccccccccccccccccccccccccc"
+		shortCtx, stop := context.WithTimeout(ctx, time.Second)
+		defer stop()
+		r := makeBatchRequest(shortCtx, http.MethodPut, path, batch)
+		r.Header.Set("x-inference-mesh-batch-profile", profile.ID)
+		r.Header.Set("x-inference-mesh-batch-version", fmt.Sprint(profile.Version))
+		r.Header.Set("x-inference-mesh-batch-timing", "1")
+		w := httptest.NewRecorder()
+		proxy.ServeHTTP(w, r)
+		if w.Code != http.StatusNoContent || w.Header().Get("x-inference-mesh-batch-verified") != batch {
+			t.Fatalf("optional timing interfered with admission: %d", w.Code)
+		}
+		w = httptest.NewRecorder()
+		proxy.ServeHTTP(deadlineRecorder{w}, makeBatchRequest(shortCtx, http.MethodPost, "/v1/chat/completions", batch))
+		if w.Code != http.StatusNotFound { // fixture's native inference response
+			t.Fatalf("short batch did not reach inference: %d", w.Code)
+		}
+		release := makeBatchRequest(shortCtx, http.MethodDelete, path, batch)
+		release.Header.Set("x-inference-mesh-batch-timing", "1")
+		w = httptest.NewRecorder()
+		proxy.ServeHTTP(w, release)
+		if w.Code != http.StatusNoContent || w.Body.Len() != 0 {
+			t.Fatalf("unexpected result without captured timing: %d %s", w.Code, w.Body.String())
+		}
+		awaitStrata(t, ctx, "short batch should drain", func() bool {
+			w := httptest.NewRecorder()
+			proxy.ServeHTTP(w, makeBatchRequest(ctx, http.MethodPost, "/v1/chat/completions", ""))
+			return w.Code == http.StatusNotFound
+		})
+	})
+
+	t.Run("reports only observed Strata phases for the matching live lease", func(t *testing.T) {
+		const path = "/internal/long-context"
+		const batch = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		request := func(method, id string, authorized bool) *httptest.ResponseRecorder {
+			r := makeBatchRequest(ctx, method, path, id)
+			if !authorized {
+				r.Header.Del("Authorization")
+			}
+			r.Header.Set("x-inference-mesh-batch-profile", profile.ID)
+			r.Header.Set("x-inference-mesh-batch-version", fmt.Sprint(profile.Version))
+			r.Header.Set("x-inference-mesh-batch-timing", "1")
+			r.Header.Set("x-inference-mesh-batch-streams", "4")
+			w := httptest.NewRecorder()
+			proxy.ServeHTTP(w, r)
+			return w
+		}
+		snapshot := initial
+		snapshot.batchStatus = fmt.Sprintf(status, `{"in_flight":0}`)
+		snapshot.batchTelemetry = fmt.Sprintf(`{"instance":{"id":%q,"state":"ready"},"activity":{"last_seq":10}}`, initial.instanceID)
+		live.Store(&snapshot)
+		admitted := request(http.MethodPut, batch, true)
+		if admitted.Code != http.StatusNoContent || admitted.Header().Get("x-inference-mesh-batch-timing") != "1" {
+			t.Fatalf("expected timing support for admitted lease: %d", admitted.Code)
+		}
+		if got := request(http.MethodGet, batch, false); got.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated timing lookup: %d", got.Code)
+		}
+		if got := request(http.MethodGet, id, true); got.Code != http.StatusNotFound {
+			t.Fatalf("wrong lease timing lookup: %d", got.Code)
+		}
+		chat := makeBatchRequest(ctx, http.MethodPost, "/v1/chat/completions", batch)
+		proxy.ServeHTTP(deadlineRecorder{httptest.NewRecorder()}, chat)
+		at := float64(time.Now().UnixNano()) / 1e9
+		sample := snapshot
+		sample.batchTelemetry = fmt.Sprintf(`{"instance":{"id":%q,"state":"ready"},"activity":{"last_seq":13,"events":[{"seq":10,"request_id":"abcdef012345","event":"queued","at":%.6f},{"seq":11,"request_id":"1234abcd5678","event":"queued","at":%.6f},{"seq":12,"request_id":"1234abcd5678","event":"reading","at":%.6f},{"seq":13,"request_id":"1234abcd5678","event":"first_token","at":%.6f}]},"work":{"requests":[{"id":"1234abcd5678","slot":0,"prompt":"not exposed"}]}}`, initial.instanceID, at, at, at, at)
+		live.Store(&sample)
+		var response *httptest.ResponseRecorder
+		awaitStrata(t, ctx, "native phases not captured", func() bool {
+			response = request(http.MethodGet, batch, true)
+			return response.Code == http.StatusOK
+		})
+		var payload map[string][]map[string]int
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &payload) != nil || len(payload["requests"]) != 1 {
+			t.Fatalf("unexpected timing result: %d %s", response.Code, response.Body.String())
+		}
+		row := payload["requests"][0]
+		if slot, ok := row["slot"]; !ok || slot != 0 || row["order"] != 1 || len(row) != 5 || strings.Contains(response.Body.String(), "1234abcd5678") || strings.Contains(response.Body.String(), "not exposed") {
+			t.Fatalf("expected only projected phases and observed slot: %s", response.Body.String())
+		}
+		conflict := sample
+		conflict.batchTelemetry = strings.Replace(conflict.batchTelemetry, `"slot":0,"prompt":"not exposed"}`, `"slot":0},{"id":"1234abcd5678","slot":"bad"},{"id":"1234abcd5678","slot":1}`, 1)
+		live.Store(&conflict)
+		awaitStrata(t, ctx, "conflicting slot should be omitted", func() bool {
+			response = request(http.MethodGet, batch, true)
+			var data map[string][]map[string]int
+			if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &data) != nil || len(data["requests"]) != 1 {
+				return false
+			}
+			row := data["requests"][0]
+			_, hasSlot := row["slot"]
+			_, hasFirstToken := row["firstTokenMs"]
+			return !hasSlot && hasFirstToken && row["order"] == 1
+		})
+
+		proxy.ServeHTTP(deadlineRecorder{httptest.NewRecorder()}, makeBatchRequest(ctx, http.MethodPost, "/v1/chat/completions", batch))
+		later := float64(time.Now().UnixNano()) / 1e9
+		mixed := sample
+		mixed.batchTelemetry = fmt.Sprintf(`{"instance":{"id":%q,"state":"ready"},"activity":{"last_seq":17,"events":[{"seq":14,"request_id":"1234abcd5678","event":"first_token","at":%.9f},{"seq":15,"request_id":"fedcba654321","event":"queued","at":%.9f},{"seq":16,"request_id":"fedcba654321","event":"reading","at":"bad"},{"seq":17,"request_id":"fedcba654321","event":"first_token","at":%.9f}]},"work":{"requests":[{"id":"1234abcd5678","slot":"bad"},{"id":"fedcba654321","slot":2}]}}`, initial.instanceID, later, later, later)
+		live.Store(&mixed)
+		awaitStrata(t, ctx, "independent phase evidence should survive", func() bool {
+			response = request(http.MethodGet, batch, true)
+			var data map[string][]map[string]int
+			return response.Code == http.StatusOK && json.Unmarshal(response.Body.Bytes(), &data) == nil && len(data["requests"]) == 2
+		})
+
+		// Finish the remaining handlers, then prove ordinary traffic is admitted
+		// before taking the completed projection through release.
+		for range 2 {
+			proxy.ServeHTTP(deadlineRecorder{httptest.NewRecorder()}, makeBatchRequest(ctx, http.MethodPost, "/v1/chat/completions", batch))
+		}
+		awaitStrata(t, ctx, "lease should drain normally", func() bool {
+			w := httptest.NewRecorder()
+			proxy.ServeHTTP(w, makeBatchRequest(ctx, http.MethodPost, "/v1/chat/completions", ""))
+			return w.Code == http.StatusNotFound // fixture's native inference response
+		})
+		if got := request(http.MethodDelete, batch, true); got.Code != http.StatusOK || got.Body.String() != response.Body.String() {
+			t.Fatalf("release after ordinary drain lost timing: %d %s", got.Code, got.Body.String())
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		rows := payload["requests"]
+		_, hasReading := rows[0]["readingMs"]
+		_, hasConflict := rows[0]["firstTokenMs"]
+		_, hasSecondToken := rows[1]["firstTokenMs"]
+		_, hasBadSlot := rows[0]["slot"]
+		_, hasBadReading := rows[1]["readingMs"]
+		if !hasReading || hasConflict || !hasSecondToken || hasBadSlot || hasBadReading || rows[1]["slot"] != 2 || rows[1]["order"] != 2 {
+			t.Fatalf("independent release evidence was lost or misstated: %s", response.Body.String())
+		}
+
+		for i, malformed := range []struct{ watermark, events string }{
+			{`$next`, `{"seq":null,"request_id":"aabbccddeeff","event":"queued","at":"bad"}`},
+			{`"bad"`, ``},
+			{`$next`, `{"seq":$next,"request_id":"aabbccddeeff","event":"queued","at":"bad"}`},
+			{`$next`, `{"seq":$above,"request_id":"aabbccddeeff","event":"finished"}`},
+			{`$next`, `{"seq":$next,"request_id":"aabbccddeeff","event":"finished"},{"seq":$next,"request_id":"fedcba654321","event":"finished"}`},
+			{`$next`, `{"seq":$next,"request_id":"aabbccddeeff","event":null}`},
+			{`$last`, `{"seq":$next,"request_id":"aabbccddeeff","event":"finished"},{"seq":$last,"request_id":"aabbccddeeff","event":"finished"}`},
+			{`$next`, `{"seq":$next,"request_id":"aabbccddeeff","event":" \t"}`},
+			{}, // A later lease can publish timing even if optional activity disappears.
+		} {
+			lease := fmt.Sprintf("%032x", i+1)
+			admitted := request(http.MethodPut, lease, true)
+			if admitted.Code != http.StatusNoContent || admitted.Header().Get("x-inference-mesh-batch-timing") != "1" {
+				t.Fatalf("expected timing admission: %d", admitted.Code)
+			}
+			chat := makeBatchRequest(ctx, http.MethodPost, "/v1/chat/completions", lease)
+			w := httptest.NewRecorder()
+			proxy.ServeHTTP(deadlineRecorder{w}, chat)
+			if w.Code != http.StatusNotFound { // fixture's native inference response
+				t.Fatalf("inference did not reach the runtime: %d", w.Code)
+			}
+			seq := 18 + i
+			good := snapshot
+			good.batchTelemetry = fmt.Sprintf(`{"instance":{"id":%q,"state":"ready"},"activity":{"last_seq":%d,"events":[{"seq":%d,"request_id":"aabbccddeeff","event":"queued","at":%.9f}]}}`, initial.instanceID, seq, seq, float64(time.Now().UnixNano())/1e9)
+			live.Store(&good)
+			awaitStrata(t, ctx, "expected initial valid timing", func() bool {
+				response = request(http.MethodGet, lease, true)
+				return response.Code == http.StatusOK
+			})
+
+			want := http.StatusOK
+			if malformed.watermark != "" {
+				sequences := strings.NewReplacer("$next", fmt.Sprint(seq+1), "$above", fmt.Sprint(seq+2), "$last", fmt.Sprint(seq+3))
+				bad := snapshot
+				bad.batchTelemetry = fmt.Sprintf(`{"instance":{"id":%q,"state":"ready"},"activity":{"last_seq":%s,"events":[%s]}}`, initial.instanceID, sequences.Replace(malformed.watermark), sequences.Replace(malformed.events))
+				// Use the published context to synchronize readiness polls without
+				// reading timing and latching invalidation in the proxy.
+				bad.modelContext++
+				bad.batchStatus = strings.Replace(bad.batchStatus, "280576", "280577", 1)
+				live.Store(&bad)
+				awaitStrata(t, ctx, "expected malformed poll to leave inference ready", func() bool {
+					return manager.Metrics().StrataContextWindow == 280577 && manager.APIReady()
+				})
+				live.Store(&good)
+				awaitStrata(t, ctx, "expected recovered poll before release", func() bool {
+					return manager.Metrics().StrataContextWindow == 280576 && manager.APIReady()
+				})
+				want = http.StatusNoContent
+			} else {
+				unavailable := snapshot
+				unavailable.batchTelemetry = fmt.Sprintf(`{"instance":{"id":%q,"state":"ready"}}`, initial.instanceID)
+				unavailable.modelContext++
+				unavailable.batchStatus = strings.Replace(unavailable.batchStatus, "280576", "280577", 1)
+				live.Store(&unavailable)
+				awaitStrata(t, ctx, "expected ready poll without activity before release", func() bool {
+					return manager.Metrics().StrataContextWindow == 280577 && manager.APIReady()
+				})
+			}
+			wantBody := ""
+			if want == http.StatusOK {
+				wantBody = response.Body.String()
+			}
+			if got := request(http.MethodDelete, lease, true); got.Code != want || got.Body.String() != wantBody {
+				t.Fatalf("release after sample replacement: got %d %s, want %d %s", got.Code, got.Body.String(), want, wantBody)
+			}
+			awaitStrata(t, ctx, "ordinary traffic should resume", func() bool {
+				w := httptest.NewRecorder()
+				proxy.ServeHTTP(w, makeBatchRequest(ctx, http.MethodPost, "/v1/chat/completions", ""))
+				return w.Code == http.StatusNotFound && manager.APIReady()
+			})
+		}
+	})
 }
