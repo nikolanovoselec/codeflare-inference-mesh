@@ -475,6 +475,40 @@ describe('multi-mesh machine groups', () => {
   })
 
 
+  it('REQ-ADM-020 reports a ready node as Disconnected when the router cannot reach it and restores Serving on recovery', async () => {
+    let transport: 'reachable' | 'unreachable' | 'redirect' = 'reachable'
+    const { router, store } = routerFixture({ mesh: { fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+      const probe = new Request(input, init)
+      expect(probe.url).toBe('http://100.64.1.10:8080/v1/chat/completions')
+      expect(probe.method).toBe('HEAD')
+      expect(probe.redirect).toBe('manual')
+      expect(probe.headers.has('authorization')).toBe(false)
+      if (transport === 'unreachable') throw new Error('inference transport unreachable')
+      if (transport === 'redirect') return Response.redirect('https://router.test/')
+      return new Response(null, { status: 401, headers: { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff' } })
+    } } as Fetcher })
+    const token = await mintKey(router)
+    const node = nodeFixture({ id: 'omarchy', meshIp: '100.64.1.10', inferencePort: 8080, metrics: { runtimeState: 'ready', activeRequests: 0, readyModels: ['m'] } })
+    await store.upsertNode(node)
+    const expectStatus = async (label: string, heartbeatStatus: string) => {
+      for (const [path, credential] of [['/admin/status', 'admin-secret'], ['/api/v1/nodes', token], ['/api/v1/nodes/omarchy', token], ['/api/v1/status?detail=full', token]] as const) {
+        const response = await router(new Request(`https://router.test${path}`, { headers: bearer(credential) }))
+        expect(response.status).toBe(200)
+        const body = await response.json() as { node?: unknown; nodes: unknown[]; details?: { nodes: unknown[] } }
+        expect(body.node ? [body.node] : body.details?.nodes ?? body.nodes).toContainEqual(expect.objectContaining({ id: 'omarchy', status: heartbeatStatus, displayStatus: label }))
+      }
+    }
+    await expectStatus('Serving', 'online')
+    transport = 'unreachable'
+    await expectStatus('Disconnected', 'online')
+    transport = 'redirect'
+    await expectStatus('Disconnected', 'online')
+    transport = 'reachable'
+    await expectStatus('Serving', 'online')
+    await store.upsertNode({ ...node, status: 'offline' })
+    await expectStatus('Offline', 'offline')
+  })
+
   it('REQ-ADM-020 REQ-API-004 node projections carry the derived operator status vocabulary', async () => {
     const { router, store } = routerFixture()
     const token = await mintKey(router)

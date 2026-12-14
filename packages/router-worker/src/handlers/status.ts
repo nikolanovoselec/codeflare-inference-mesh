@@ -12,7 +12,7 @@ import { nodeMeshId, profileMeshId } from '../profiles'
 import { redactSecrets } from '../auth'
 import type { RouterDeps } from '../deps'
 import { toApiModel } from './models'
-import { isDirectEligible } from '../scheduler'
+import { isDirectEligible, meshUrl } from '../scheduler'
 import { type ConsoleRole } from '../auth-gates'
 
 // DEFAULT_OFFLINE_PRUNE_SECONDS removes a node that has been offline this long (30 days).
@@ -63,10 +63,12 @@ export async function handleAdminStatus(deps: RouterDeps, requestId: string, now
   const runtimeVersions = await desiredRuntimeVersions(deps.store)
   const lastSpeedTests = await storedSpeedTests(deps.store)
   const lastSpeedTest = newestSpeedTest(lastSpeedTests)
+  const readiness = { profiles, now, env: deps.env }
+  const statuses = await observeNodeStatuses(deps, nodes, readiness)
   const statusNodes = nodes.map((node) => {
     const { metrics, ...other } = node
     const { strataDecodeSamples: _decodeSamples, ...consoleMetrics } = metrics ?? {}
-    return { ...other, ...(metrics ? { metrics: consoleMetrics } : {}), displayStatus: nodeDisplayStatus(node, { profiles, now, env: deps.env }), runtimeInstall: runtimeBinaryStatus(node, runtimeVersions) }
+    return { ...other, ...(metrics ? { metrics: consoleMetrics } : {}), displayStatus: statuses.get(node.id), runtimeInstall: runtimeBinaryStatus(node, runtimeVersions) }
   })
   // The read-only user role sees the live operational picture (nodes, profiles,
   // mesh health, throughput) but never configuration state or the admin action log:
@@ -82,7 +84,7 @@ export async function handleAdminStatus(deps: RouterDeps, requestId: string, now
         audit: await deps.store.listAudit(20)
       }
     : {}
-  const redacted = redactSecrets({ nodes: statusNodes, profiles, profileReadiness: profileReadiness(profiles, nodes, now, deps.env), ...(lastSpeedTest ? { lastSpeedTest, lastSpeedTests } : {}), ...adminOnly, generatedAt: now }) as Record<string, unknown>
+  const redacted = redactSecrets({ nodes: statusNodes, profiles, profileReadiness: profileReadiness(profiles, nodes, now, deps.env, statuses), ...(lastSpeedTest ? { lastSpeedTest, lastSpeedTests } : {}), ...adminOnly, generatedAt: now }) as Record<string, unknown>
   // meshHealth is composed after redaction: its contract carries token presence/age/count
   // fields (never values), which the key-name redactor would otherwise blank out.
   // Machine groups are visible to both console roles (the nodes table and drawers
@@ -103,7 +105,7 @@ export async function handleAdminStatus(deps: RouterDeps, requestId: string, now
 // disagree about what a machine is doing (REQ-ADM-020 / REQ-API-004).
 type NodeReadiness = { profiles: readonly ModelProfile[]; now: number; env: RouterDeps['env'] }
 
-function nodeDisplayStatus(node: NodeRecord, readiness?: NodeReadiness): string {
+function nodeDisplayStatus(node: NodeRecord, readiness: NodeReadiness): string {
   if (node.status === 'offline') return 'Offline'
   if (node.status === 'revoked') return 'Removed'
   if (node.status === 'draining') return 'Draining'
@@ -115,12 +117,46 @@ function nodeDisplayStatus(node: NodeRecord, readiness?: NodeReadiness): string 
   // mesh's models on its local catalog while holding no stage, so a ready/running
   // runtime or an actual split-stage assignment must corroborate the claim.
   const serving = node.runtime === 'strata'
-    ? readiness !== undefined && readiness.profiles.some((profile) => profile.runtime === 'strata' && profile.id === metrics?.loadedProfileId && nodeReadyForProfile(node, profile, readiness.now, readiness.env))
+    ? readiness.profiles.some((profile) => profile.runtime === 'strata' && profile.id === metrics?.loadedProfileId && nodeReadyForProfile(node, profile, readiness.now, readiness.env))
     : ((metrics?.readyModels?.length ?? 0) > 0 && (runtimeState === 'ready' || runtimeState === 'running'))
     || ((metrics?.stageCount ?? 0) > 0 && metrics?.apiReady === true && metrics?.consoleReady === true)
   if (serving) return 'Serving'
   if (runtimeState === 'downloading' || runtimeState === 'starting' || runtimeState === 'loading' || metrics?.apiReady === true || metrics?.consoleReady === true) return 'Preparing'
   return 'Disconnected'
+}
+
+const MAX_PARALLEL_NODE_PROBES = 6
+
+export async function observeNodeStatuses(deps: RouterDeps, nodes: readonly NodeRecord[], readiness: NodeReadiness): Promise<ReadonlyMap<string, string>> {
+  const statuses = new Map<string, string>()
+  const candidates = nodes.filter((node) => {
+    const status = nodeDisplayStatus(node, readiness)
+    // Do not display Serving without current reachability evidence.
+    statuses.set(node.id, status === 'Serving' ? 'Disconnected' : status)
+    return status === 'Serving'
+  })
+  if (!candidates.length) return statuses
+  const budget = AbortSignal.timeout(3_000)
+  const pending = candidates.values()
+  await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL_NODE_PROBES, candidates.length) }, async () => {
+    for (const node of pending) {
+      if (budget.aborted) break
+      try {
+        // The agent rejects an unauthenticated HEAD on its inference path before
+        // forwarding anything. This tests the private route without credentials,
+        // generation, reservations, or a new endpoint on deployed agents.
+        const response = await deps.mesh.fetch(meshUrl(node, '/v1/chat/completions', deps.env), {
+          method: 'HEAD', redirect: 'manual', signal: AbortSignal.any([budget, AbortSignal.timeout(1_500)])
+        })
+        if (response.status === 401 && response.headers.get('x-content-type-options') === 'nosniff' &&
+          response.headers.get('content-type') === 'text/plain; charset=utf-8') statuses.set(node.id, 'Serving')
+        await response.body?.cancel()
+      } catch {
+        // A failed observation leaves only this node Disconnected.
+      }
+    }
+  }))
+  return statuses
 }
 
 function runtimeBinaryStatus(node: NodeRecord, desired: RuntimeBinaryVersions) {
@@ -146,12 +182,12 @@ function runtimeBinaryStatus(node: NodeRecord, desired: RuntimeBinaryVersions) {
   }
 }
 
-function profileReadiness(profiles: readonly ModelProfile[], nodes: readonly NodeRecord[], now: number, env: RouterDeps['env']): Array<{ profileId: string; version: number; ready: number; downloading: number; failed: number }> {
+function profileReadiness(profiles: readonly ModelProfile[], nodes: readonly NodeRecord[], now: number, env: RouterDeps['env'], statuses: ReadonlyMap<string, string>): Array<{ profileId: string; version: number; ready: number; downloading: number; failed: number }> {
   return profiles.map((profile) => {
     // Readiness counts only same-group machines (REQ-SCH-006): a reassigned node
     // still self-reporting the profile id must not count toward another mesh.
     const matching = nodes.filter((node) => nodeMeshId(node) === profileMeshId(profile) && node.activeProfileIds.includes(profile.id))
-    const readyNodes = matching.filter((node) => nodeReadyForProfile(node, profile, now, env))
+    const readyNodes = matching.filter((node) => statuses.get(node.id) !== 'Disconnected' && nodeReadyForProfile(node, profile, now, env))
     const ready = readyNodes.length
     const readyIds = new Set(readyNodes.map((node) => node.id))
     const downloading = matching.filter((node) => !readyIds.has(node.id) && (node.metrics?.runtimeState === 'downloading' || node.metrics?.runtimeState === 'starting')).length
@@ -182,6 +218,8 @@ export async function handleApiStatus(request: Request, deps: RouterDeps, reques
   const runtimeVersions = await desiredRuntimeVersions(deps.store)
   const lastSpeedTests = await storedSpeedTests(deps.store)
   const lastSpeedTest = newestSpeedTest(lastSpeedTests)
+  const readiness = { profiles, now, env: deps.env }
+  const statuses = detailed ? await observeNodeStatuses(deps, nodes, readiness) : new Map<string, string>()
   const runtimeInstalls = nodes.map((node) => ({ nodeId: node.id, ...runtimeBinaryStatus(node, runtimeVersions) }))
   return json({
     generatedAt: now,
@@ -192,9 +230,9 @@ export async function handleApiStatus(request: Request, deps: RouterDeps, reques
     runtimeInstalls,
     ...(detailed ? {
       details: {
-        nodes: nodes.map((node) => toApiNode(node, runtimeVersions, { profiles, now, env: deps.env })),
+        nodes: nodes.map((node) => toApiNode(node, runtimeVersions, readiness, statuses.get(node.id)!)),
         profiles: profiles.map(toApiModel),
-        profileReadiness: profileReadiness(profiles, nodes, now, deps.env),
+        profileReadiness: profileReadiness(profiles, nodes, now, deps.env, statuses),
         meshHealth: await meshHealth(deps.store, deps.env, profiles, nodes, now)
       }
     } : {}),
@@ -203,8 +241,7 @@ export async function handleApiStatus(request: Request, deps: RouterDeps, reques
 }
 
 /** Machine-facing node projection: identity, state, and metrics — never token verifiers or internal ports. */
-export function toApiNode(node: NodeRecord, runtimeVersions?: RuntimeBinaryVersions, readiness?: NodeReadiness) {
-  const displayStatus = nodeDisplayStatus(node, readiness)
+export function toApiNode(node: NodeRecord, runtimeVersions: RuntimeBinaryVersions, readiness: NodeReadiness, displayStatus: string) {
   let metrics = node.metrics
   if (metrics?.strataPlacement && (node.runtime !== 'strata' || displayStatus !== 'Serving')) {
     const { strataPlacement: _placement, ...otherMetrics } = metrics
@@ -213,7 +250,7 @@ export function toApiNode(node: NodeRecord, runtimeVersions?: RuntimeBinaryVersi
   if (metrics?.strataDecodeSamples !== undefined) {
     const { strataDecodeSamples, ...otherMetrics } = metrics
     // Older heartbeat validators could persist incompatible values for this key.
-    const samples = readiness && node.runtime === 'strata' && displayStatus === 'Serving' && validStrataDecodeSamples(strataDecodeSamples)
+    const samples = node.runtime === 'strata' && displayStatus === 'Serving' && validStrataDecodeSamples(strataDecodeSamples)
       ? strataDecodeSamples.filter(({ observedAt }) => observedAt <= readiness.now && readiness.now - observedAt <= 45_000)
       : []
     metrics = samples.length ? { ...otherMetrics, strataDecodeSamples: samples } : otherMetrics
@@ -233,7 +270,7 @@ export function toApiNode(node: NodeRecord, runtimeVersions?: RuntimeBinaryVersi
     ...(node.runtimeModel !== undefined ? { runtimeModel: node.runtimeModel } : {}),
     ...(node.agentVersion !== undefined ? { agentVersion: node.agentVersion } : {}),
     ...(metrics !== undefined ? { metrics } : {}),
-    ...(runtimeVersions !== undefined ? { runtimeInstall: runtimeBinaryStatus(node, runtimeVersions) } : {}),
+    runtimeInstall: runtimeBinaryStatus(node, runtimeVersions),
     maxVramGbOverride: node.maxVramGbOverride ?? null,
     meshId: nodeMeshId(node),
     deactivated: node.deactivated === true

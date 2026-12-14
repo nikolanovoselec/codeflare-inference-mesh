@@ -467,7 +467,7 @@ describe('dashboard throughput trace and playground contracts', () => {
     ]
     const nodes = [
       { id: 'node-serving', status: 'online', activeProfileIds: ['model-default'], metrics: { runtimeState: 'ready', activeRequests: 0, readyModels: ['unsloth/Default-GGUF:Q4'], tokensPerSecond: 42 } },
-      { id: 'node-ops', status: 'online', meshId: 'ops', activeProfileIds: [], metrics: { runtimeState: 'starting', activeRequests: 0 } },
+      { id: 'node-ops', status: 'online', displayStatus: 'Disconnected', meshId: 'ops', activeProfileIds: ['model-ops'], metrics: { runtimeState: 'ready', activeRequests: 0, readyModels: ['unsloth/Ops-GGUF:Q4'] } },
       // Deactivated with stale adopted/ready state: the record still says it runs the
       // Research model, but a deactivated machine must never count as serving.
       { id: 'node-research', status: 'online', deactivated: true, meshId: 'research', activeProfileIds: ['model-research'], metrics: { runtimeState: 'ready', activeRequests: 0, readyModels: ['unsloth/Research-GGUF:Q4'] } }
@@ -498,8 +498,8 @@ describe('dashboard throughput trace and playground contracts', () => {
     // The serving-capacity track fills to the served fraction of the mesh's machines.
     expect(descendants(row('default')).find((el) => el.getAttribute('data-fill') !== null)!.getAttribute('data-fill')).toBe('100')
     expect(descendants(row('ops')).find((el) => el.getAttribute('data-fill') !== null)!.getAttribute('data-fill')).toBe('0')
-    // Ops: model on but its machine has not adopted it yet — amber, zero serving, and no
-    // speed test on record for its model.
+    // Ops: the machine reports ready but the router cannot reach it. It does
+    // not count as serving, and no Speed Test is on record for its model.
     expect(row('ops').getAttribute('data-serving')).toBe('0')
     expect(row('ops').getAttribute('data-speed-gen')).toBeNull()
     expect(row('ops').getAttribute('data-state-tone')).toBe('warn')
