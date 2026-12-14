@@ -23,8 +23,14 @@ if (targetEnv === 'production' && githubRef !== 'refs/heads/main' && eventName !
 }
 
 const versionTag = inputVersionTag || (targetEnv === 'production' ? `v0.1.${runNumber}` : `v0.1.0-dev.${runNumber}`)
-const expectedTag = targetEnv === 'production' ? /^v[0-9]+\.[0-9]+\.[0-9]+$/ : /^v[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+$/
-if (!expectedTag.test(versionTag)) {
+const stableTag = /^v[0-9]+\.[0-9]+\.[0-9]+$/
+const devTag = /^v[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+$/
+const validTag = targetEnv === 'production'
+  ? stableTag.exec(versionTag)?.[0] === versionTag
+  : devTag.exec(versionTag)?.[0] === versionTag || (
+    eventName === 'workflow_dispatch' && inputVersionTag !== '' && stableTag.exec(versionTag)?.[0] === versionTag
+  )
+if (!validTag) {
   console.error(`Invalid ${targetEnv} version tag: ${versionTag}`)
   process.exit(1)
 }

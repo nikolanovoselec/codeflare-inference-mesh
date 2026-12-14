@@ -17,7 +17,7 @@ on:
         type: choice
         options: [production, integration]
       version_tag:
-        description: Optional release tag. Production uses vX.Y.Z; integration uses vX.Y.Z-dev.N. Blank auto-generates one.
+        description: Optional release tag. Integration defaults to vX.Y.Z-dev.N and can stage an explicit vX.Y.Z as a prerelease.
         required: false
       worker_base_url:
         description: Optional deployed Worker base URL. Blank uses environment/repository variables.

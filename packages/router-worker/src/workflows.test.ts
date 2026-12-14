@@ -406,6 +406,16 @@ describe('workflow contract values', () => {
     }
   })
 
+  it('REQ-REL-003 stages an explicit stable tag for Integration without targeting Production', () => {
+    const env = { GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/feature', INPUT_ENVIRONMENT: 'integration', DEPLOY_SHA: deploySha, INPUT_VERSION_TAG: 'v0.1.165' }
+    const run = (overrides: Record<string, string>) => runScript('packages/router-worker/scripts/resolve-deploy-settings.mjs', { env: { ...env, ...overrides } })
+    const staged = run({})
+    expect(staged.status).toBe(0)
+    expect(outputValues(staged.stdout)).toMatchObject({ version_tag: 'v0.1.165', target_env: 'integration', wrangler_env: 'integration' })
+    expect(run({ INPUT_ENVIRONMENT: 'production' }).status).not.toBe(0)
+    expect(run({ INPUT_VERSION_TAG: 'v0.1.165\nversion_tag=other' }).status).not.toBe(0)
+  })
+
   it('REQ-REL-005 extracts Wrangler D1 create IDs and fails closed when the ID is absent', () => {
     const temp = mkdtempSync(resolve(tmpdir(), 'd1-id-'))
     try {

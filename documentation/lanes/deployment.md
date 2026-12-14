@@ -95,7 +95,7 @@ Manual verification for a new environment using two WARP-enrolled nodes. Expecte
 
 ## Release channels
 
-Production releases use stable semantic tags such as `v0.1.0`. Integration releases use prerelease tags such as `v0.1.0-dev.<run_number>`. The deployed Worker stores the selected tag in `AGENT_RELEASE_TAG`, so install scripts download from `/releases/download/<tag>/` and integration installs use prerelease artifacts instead of GitHub `latest`. After install, node agents converge to the operator-selected release tag exactly, stable or prerelease (see [Agent self-update](#agent-self-update)). ([REQ-REL-003](../../sdd/spec/release-ci.md))
+Production releases use stable semantic tags such as `v0.1.0`. Integration defaults to prerelease tags such as `v0.1.0-dev.<run_number>`. An explicitly supplied stable tag stages the artifacts as a GitHub prerelease on manual Integration dispatch; promotion to Latest is separate and does not deploy Production. The deployed Worker stores the selected tag in `AGENT_RELEASE_TAG`, so install scripts download from `/releases/download/<tag>/` and integration installs use prerelease artifacts instead of GitHub `latest`. After install, node agents converge to the operator-selected release tag exactly, stable or prerelease (see [Agent self-update](#agent-self-update)). ([REQ-REL-003](../../sdd/spec/release-ci.md))
 
 ## Agent self-update
 

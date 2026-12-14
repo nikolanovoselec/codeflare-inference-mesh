@@ -147,9 +147,12 @@ export function resolveStrataSettings(input: {
     }
     // New Compact profiles (or explicit resets) use the safe KV format.
     // Missing KV on an existing profile remains delegated to its prepared config.
-    const compactKv = key === 'kv' && modelRef === 'qwen4-35b-a3b:Compact' && (!existing || patch !== undefined)
+    const usePreset = !existing || patch !== undefined
+    const compactKv = key === 'kv' && modelRef === 'qwen4-35b-a3b:Compact' && usePreset
+    const nativePrefill = key === 'prefill' && source === 'native' && usePreset
+    const unboundDrafting = key === 'drafting' && modelRef.toLowerCase() === 'nokeepai/qwen4-35b-a3b-unbound-gguf:iq4_xs' && usePreset
     const resolved = candidate == null || (auto(candidate) && !rule.choices?.includes('auto') && rule.kind !== 'expert')
-      ? (compactKv ? 'int8' : defaultValue(key, source, bindPort)) : candidate
+      ? (compactKv ? 'int8' : nativePrefill ? 1024 : unboundDrafting ? 'dflash2' : defaultValue(key, source, bindPort)) : candidate
     if (resolved === undefined) continue
     if (!validField(resolved, rule)) return { error: `invalid_${key}` }
     next[key] = resolved

@@ -501,7 +501,7 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
     expect(reset.status).toBe(200)
     const { model: restored } = await reset.json() as { model: { contextWindow: number; strata: { prefill?: number } } }
     expect(restored.contextWindow).toBe(0)
-    expect(restored.strata).not.toHaveProperty('prefill')
+    expect(restored.strata).toHaveProperty('prefill', 1024)
   })
 
   it('REQ-RUN-026: creates an inactive single-machine profile and returns the resolved Qwen4 GGUF defaults', async () => {
@@ -575,6 +575,22 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
     const reset = await config(model.id, { strata: { kv: null } })
     expect(reset.status).toBe(200)
     expect(await reset.json()).toMatchObject({ model: { strata: { kv: 'int8', parallel: 3 } } })
+  })
+
+  it('REQ-RUN-032: prefills benchmarked Qwen4 settings without overriding saved choices', async () => {
+    const { create, config } = await setup()
+    const unbound = await create({ modelRef: 'nokeepai/Qwen4-35B-A3B-Unbound-GGUF:IQ4_XS' })
+    expect(unbound).toMatchObject({ strata: { prefill: 1024, drafting: 'dflash2', kv: 'int8' } })
+    const changed = await config(unbound.id, { strata: { prefill: 2048, drafting: 'off' } })
+    expect(changed.status).toBe(200)
+    const omitted = await config(unbound.id, { name: 'Unbound override' })
+    expect(omitted.status).toBe(200)
+    expect(await omitted.json()).toMatchObject({ model: { strata: { prefill: 2048, drafting: 'off' } } })
+    const reset = await config(unbound.id, { strata: { prefill: null, drafting: null } })
+    expect(reset.status).toBe(200)
+    expect(await reset.json()).toMatchObject({ model: { strata: { prefill: 1024, drafting: 'dflash2' } } })
+    expect(await create({ modelRef: 'qwen4-35b-a3b:Compact' })).toMatchObject({ strata: { prefill: 1024, drafting: 'auto', kv: 'int8' } })
+    expect(await create()).toMatchObject({ strata: { prefill: 1024, drafting: 'auto' } })
   })
 
   it('REQ-RUN-026: applies explicit settings on create and resolves the remaining defaults', async () => {
