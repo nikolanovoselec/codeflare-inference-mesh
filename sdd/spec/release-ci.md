@@ -97,9 +97,8 @@ This domain covers GitHub Actions checks, deploy gating, release packaging, arti
 3. Deploy signs the checksums file when signing is configured. <!-- @impl: .github/workflows/deploy.yml::REL003ReleaseArtifacts --> <!-- @test: packages/router-worker/src/workflows.test.ts (REQ-REL-003 builds cross-platform release assets, manifest, optional signature, and GitHub Release) -->
 4. Deploy uploads a release manifest containing version, channel, the validated checkout commit, publish time, and artifact metadata; the GitHub Release target uses that same validated commit. <!-- @impl: .github/workflows/deploy.yml::REL003ReleaseArtifacts --> <!-- @test: packages/router-worker/src/workflows.test.ts (REQ-REL-003 builds cross-platform release assets, manifest, optional signature, and GitHub Release) -->
 5. Stable production releases use a semantic version tag. <!-- @impl: .github/workflows/deploy.yml::REL003ReleaseArtifacts --> <!-- @test: packages/router-worker/src/workflows.test.ts (REQ-REL-003 builds cross-platform release assets, manifest, optional signature, and GitHub Release) -->
-6. Prerelease integration releases use a prerelease tag that update clients ignore unless configured for that channel. <!-- @impl: .github/workflows/deploy.yml::REL003ReleaseArtifacts --> <!-- @test: packages/router-worker/src/workflows.test.ts (REQ-REL-003 builds cross-platform release assets, manifest, optional signature, and GitHub Release) -->
+6. Integration publishes prereleases with dev tags by default. Manual staging with an explicit stable tag creates a fresh ref at the validated commit and publishes a prerelease for separate promotion, without changing the deploy target or Production gates. <!-- @impl: .github/workflows/deploy.yml::REL003ReleaseArtifacts --> <!-- @test: packages/router-worker/src/workflows.test.ts (REQ-REL-003 builds cross-platform release assets, manifest, optional signature, and GitHub Release) --> <!-- @impl: packages/router-worker/scripts/resolve-deploy-settings.mjs::manual integration deploy settings --> <!-- @test: packages/router-worker/src/workflows.test.ts (REQ-REL-003 stages an explicit stable tag for Integration without targeting Production) --> <!-- @test: packages/router-worker/src/workflows.test.ts (REQ-REL-003 refuses stable staging collisions and publishes a fresh tag as a prerelease) -->
 7. Deploy injects the selected release tag into the Worker so installer scripts download agent archives from that exact release instead of GitHub `latest`. <!-- @impl: .github/workflows/deploy.yml::REL003ReleaseArtifacts --> <!-- @test: packages/router-worker/src/workflows.test.ts (REQ-REL-003 builds cross-platform release assets, manifest, optional signature, and GitHub Release) -->
-8. An explicit stable tag on manual Integration dispatch stages the release as a GitHub prerelease for separate promotion. It does not change the deploy target or Production gates. <!-- @impl: packages/router-worker/scripts/resolve-deploy-settings.mjs::manual integration deploy settings --> <!-- @test: packages/router-worker/src/workflows.test.ts (REQ-REL-003 stages an explicit stable tag for Integration without targeting Production) -->
 
 **Constraints:** [CON-REL-001](constraints.md#con-rel-001-release-artifacts-are-verifiable), [CON-CI-001](constraints.md#con-ci-001-ci-is-the-verification-surface)
 
@@ -107,7 +106,7 @@ This domain covers GitHub Actions checks, deploy gating, release packaging, arti
 
 **Dependencies:** [REQ-REL-002](#req-rel-002-deploy-workflow-gating)
 
-**Verification:** Automated test
+**Verification:** Automated: [Deployment workflow tests](../../packages/router-worker/src/workflows.test.ts)
 
 **Status:** Implemented
 

@@ -1,5 +1,9 @@
 # Changes
 
+## 2026-12-14
+
+- New Qwen4 Strata profiles and explicit prefill resets use 1,024-token chunks without overwriting existing operator choices. ([REQ-RUN-032](runtime-profiles.md#req-run-032-qwen4-performance-presets))
+
 ## 2026-12-13
 
 - Add an optional joint-prefill experiment for four-slot INT8 native Compact profiles without changing the existing defaults. ([REQ-RUN-031](runtime-profiles.md#req-run-031-experimental-compact-joint-prefill))

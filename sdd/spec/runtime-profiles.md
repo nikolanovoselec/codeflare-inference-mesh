@@ -873,7 +873,7 @@ This domain covers stable aliases, concrete model profiles, profile rollout, man
 
 **Acceptance Criteria:**
 
-1. New Strata Qwen4 profiles and explicit prefill resets use 1,024-token chunks. The tested Unbound IQ4_XS reference defaults to DFlash2 on create and drafting reset. Omitted edits preserve saved values, and explicit overrides take precedence. <!-- @impl: packages/router-worker/src/strata-profile.ts::resolveStrataSettings --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-032: prefills benchmarked Qwen4 settings without overriding saved choices) -->
+1. New Strata Qwen4 profiles and explicit prefill resets use 1,024-token chunks. Omitted edits preserve saved settings and native legacy omissions, subject to source-change rules. Explicit overrides take precedence. <!-- @impl: packages/router-worker/src/strata-profile.ts::resolveStrataSettings --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-032: prefills benchmarked Qwen4 settings without overriding saved choices) --> <!-- @test: packages/router-worker/src/router-api-models.test.ts (REQ-RUN-032: drops inapplicable native defaults but rejects incompatible overrides on a source change) -->
 
 **Constraints:** [CON-RUNTIME-001](constraints.md#con-runtime-001-runtime-boundaries)
 

@@ -580,17 +580,31 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
   it('REQ-RUN-032: prefills benchmarked Qwen4 settings without overriding saved choices', async () => {
     const { create, config } = await setup()
     const unbound = await create({ modelRef: 'nokeepai/Qwen4-35B-A3B-Unbound-GGUF:IQ4_XS' })
-    expect(unbound).toMatchObject({ strata: { prefill: 1024, drafting: 'dflash2', kv: 'int8' } })
-    const changed = await config(unbound.id, { strata: { prefill: 2048, drafting: 'off' } })
+    expect(unbound).toMatchObject({ strata: { prefill: 1024, drafting: 'auto', kv: 'int8' } })
+    const changed = await config(unbound.id, { strata: { prefill: 2048, drafting: 'dflash2' } })
     expect(changed.status).toBe(200)
     const omitted = await config(unbound.id, { name: 'Unbound override' })
     expect(omitted.status).toBe(200)
-    expect(await omitted.json()).toMatchObject({ model: { strata: { prefill: 2048, drafting: 'off' } } })
+    expect(await omitted.json()).toMatchObject({ model: { strata: { prefill: 2048, drafting: 'dflash2' } } })
     const reset = await config(unbound.id, { strata: { prefill: null, drafting: null } })
     expect(reset.status).toBe(200)
-    expect(await reset.json()).toMatchObject({ model: { strata: { prefill: 1024, drafting: 'dflash2' } } })
+    expect(await reset.json()).toMatchObject({ model: { strata: { prefill: 1024, drafting: 'auto' } } })
     expect(await create({ modelRef: 'qwen4-35b-a3b:Compact' })).toMatchObject({ strata: { prefill: 1024, drafting: 'auto', kv: 'int8' } })
     expect(await create()).toMatchObject({ strata: { prefill: 1024, drafting: 'auto' } })
+  })
+
+  it('REQ-RUN-032: drops inapplicable native defaults but rejects incompatible overrides on a source change', async () => {
+    const { create, config } = await setup()
+    const compact = await create({ modelRef: 'qwen4-35b-a3b:Compact' })
+    const modelRef = 'qwen:IQ2_XS'
+    expect((await config(compact.id, { strata: { prefill: 2048 } })).status).toBe(200)
+    expect(await (await config(compact.id, { modelRef })).json()).toMatchObject({ error: 'invalid_prefill' })
+    expect((await config(compact.id, { strata: { prefill: null } })).status).toBe(200)
+    const moved = await config(compact.id, { modelRef })
+    expect(moved.status).toBe(200)
+    const { model } = await moved.json() as { model: { strata: Record<string, unknown> } }
+    expect(model.strata).toMatchObject({ modelRef, kv: 'int8' })
+    expect(model.strata).not.toHaveProperty('prefill')
   })
 
   it('REQ-RUN-026: applies explicit settings on create and resolves the remaining defaults', async () => {
