@@ -98,6 +98,16 @@ describe('nodes table and node drawer contracts', () => {
     expect(blocker.getAttribute('data-stage-count')).toBe('0')
   })
 
+  it('REQ-ADM-020 shows the router reachability verdict in the node drawer', async () => {
+    for (const displayStatus of ['Preparing', 'Disconnected', 'Serving']) {
+      const nodes = [{ id: 'node', status: 'online', displayStatus, metrics: { runtimeState: 'ready', readyModels: ['m'] } }]
+      const harness = await dashboardHarness({ status: statusFixture({ nodes }) })
+      await harness.clickAction('node-detail', { nodeId: 'node' })
+      const field = descendants(harness.byId(ADMIN_UI_DRAWER.bodyId)).find(node => node.dataset.drawerField === 'status')!
+      expect(fieldValue(field)).toBe(displayStatus)
+    }
+  })
+
   it('REQ-ADM-015 filters the nodes table by status chip and by search', async () => {
     const harness = await dashboardHarness()
     // Default fixture: node-big + node-small are serving (ready), node-down is offline.

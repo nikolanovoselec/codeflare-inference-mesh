@@ -502,8 +502,12 @@ describe('multi-mesh machine groups', () => {
       }
     }
     await expectStatus('Serving', 'online')
-    now += 5_000
+    const confirmedCalls = calls
     transport = 'unreachable'
+    now += 1_000
+    await expectStatus('Serving', 'online')
+    expect(calls).toBe(confirmedCalls)
+    now += 9_000
     await expectStatus('Disconnected', 'online')
     now += 5_000
     transport = 'redirect'
@@ -542,6 +546,56 @@ describe('multi-mesh machine groups', () => {
     expect(await bulk()).toBe('Serving')
     const detail = await router(new Request('https://router.test/api/v1/nodes/z-healthy', { headers: bearer(token) }))
     expect(await detail.json()).toMatchObject({ node: { displayStatus: 'Serving' } })
+  })
+
+  it('REQ-ADM-020 keeps a healthy fleet Serving across normal polls', async () => {
+    let now = 1_700_000_000_000
+    const { router, store } = routerFixture({ now: () => now })
+    for (let i = 0; i < 7; i++) await store.upsertNode(nodeFixture({ id: `ready-${i}`, meshIp: `100.64.1.${i + 10}` }))
+    for (let poll = 0; poll < 3; poll++, now += 5_000) {
+      const response = await router(new Request('https://router.test/admin/status', { headers: bearer('admin-secret') }))
+      const { nodes } = await response.json() as { nodes: { displayStatus: string }[] }
+      expect(nodes.map(node => node.displayStatus)).toEqual(Array(7).fill('Serving'))
+    }
+  })
+
+  it('REQ-ADM-020 keeps bulk traversal fair after evicting old results', async () => {
+    let now = 1_700_000_000_000
+    const { router, store } = routerFixture({ now: () => now })
+    for (let i = 0; i < 2_007; i++) await store.upsertNode(nodeFixture({ id: `ready-${String(i).padStart(4, '0')}` }))
+    const observed = new Set<string>()
+    for (let poll = 0; poll < 345 && observed.size < 2_007; poll++, now += 5_000) {
+      const response = await router(new Request('https://router.test/admin/status', { headers: bearer('admin-secret') }))
+      const { nodes } = await response.json() as { nodes: { id: string; displayStatus: string }[] }
+      for (const node of nodes) if (node.displayStatus === 'Serving') observed.add(node.id)
+    }
+    expect(observed.size).toBe(2_007)
+  }, 20_000)
+
+  it('REQ-ADM-020 bounds concurrent probes across overlapping projections', async () => {
+    let active = 0
+    let peak = 0
+    let started!: () => void
+    const occupied = new Promise<void>(resolve => { started = resolve })
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    const { router, store } = routerFixture({ mesh: { fetch: async () => {
+      peak = Math.max(peak, ++active)
+      if (active === 6) started()
+      await held
+      active--
+      return new Response(null, { status: 401, headers: { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff' } })
+    } } as Fetcher })
+    const token = await mintKey(router)
+    for (let i = 0; i < 12; i++) await store.upsertNode(nodeFixture({ id: `ready-${i}` }))
+    const admin = router(new Request('https://router.test/admin/status', { headers: bearer('admin-secret') }))
+    await occupied
+    try {
+      const response = await router(new Request('https://router.test/api/v1/nodes', { headers: bearer(token) }))
+      const { nodes } = await response.json() as { nodes: { displayStatus: string }[] }
+      expect(nodes.map(node => node.displayStatus)).toEqual(Array(12).fill('Preparing'))
+    } finally { release(); await admin }
+    expect(peak).toBe(6)
   })
 
   it('REQ-ADM-020 REQ-API-004 node projections carry the derived operator status vocabulary', async () => {

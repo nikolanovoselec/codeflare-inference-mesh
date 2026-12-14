@@ -117,7 +117,7 @@ Admin status carries one mesh health entry per MeshLLM profile so operators can 
 | `peerNodeIds` | Member nodes currently joined. |
 | `stageAssignments` | Layer ownership reported by MeshLLM (`stageIndex`, `nodeId`, `layerStart`, `layerEnd`, state, and reporter). |
 | `splitReadiness` | MeshLLM planner diagnostic for split profiles, including capacity advice, participants, blockers, and recommendations when the planner cannot place the model. Aggregated status adds participant `routerNodeId`/`displayName` when the heartbeat `meshNodeId` maps the MeshLLM participant back to an enrolled machine. |
-| `readyModels` | Models the mesh currently serves. |
+| `readyModels` | Member-reported model readiness, not confirmation that the router can reach the inference path. |
 | `failedNodeIds` | Member nodes reporting a failed runtime. |
 | `deactivatedNodeIds` | Member nodes tainted deactivated (enrolled and heartbeating but running no model). |
 | `active` | The profile's own active state; the console renders an inactive model as "deactivated" in a neutral tone rather than a green "ready", however much stale mesh state it still carries. |

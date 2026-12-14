@@ -119,26 +119,35 @@ function nodeDisplayStatus(node: NodeRecord, readiness: NodeReadiness): string {
   const serving = node.runtime === 'strata'
     ? readiness.profiles.some((profile) => profile.runtime === 'strata' && profile.id === metrics?.loadedProfileId && nodeReadyForProfile(node, profile, readiness.now, readiness.env))
     : ((metrics?.readyModels?.length ?? 0) > 0 && (runtimeState === 'ready' || runtimeState === 'running'))
-    || ((metrics?.stageCount ?? 0) > 0 && metrics?.apiReady === true && metrics?.consoleReady === true)
+    || (metrics?.apiReady === true && metrics.consoleReady === true && (
+      (metrics.stageCount ?? 0) > 0 || (node.runtime === 'meshllm' && metrics.stageAssignments?.some(stage =>
+        stage.state === 'ready' && (stage.nodeId === node.id || stage.nodeId === metrics.meshNodeId)))
+    ))
   if (serving) return 'Serving'
   if (runtimeState === 'downloading' || runtimeState === 'starting' || runtimeState === 'loading' || metrics?.apiReady === true || metrics?.consoleReady === true) return 'Preparing'
   return 'Disconnected'
 }
 
 const MAX_PARALLEL_NODE_PROBES = 6
-const NODE_PROBE_FRESH_MS = 5_000
+const MAX_NODE_PROBES_PER_READ = 24
+const NODE_PROBE_REFRESH_MS = 5_000
+const NODE_PROBE_FRESH_MS = 10_000
 const MAX_NODE_OBSERVATIONS = 2_000
 
-type ReachabilityObservation = { attemptedAt: number; status?: 'Serving' | 'Disconnected' }
-// Share observations across projections in a warm Worker for the same bindings.
-// A cold Worker starts unobserved, never with an inferred transport failure.
-const reachabilityByEnvironment = new WeakMap<RouterDeps['env'], Map<string, ReachabilityObservation>>()
+type ReachabilityObservation = { attemptedAt: number; status: 'Serving' | 'Disconnected' }
+type ReachabilityObserver = {
+  results: Map<string, ReachabilityObservation>
+  active: Set<string>
+  cursor: string
+}
+// Keep only settled observations across requests; fetches belong to their initiating request.
+const reachabilityByEnvironment = new WeakMap<RouterDeps['env'], ReachabilityObserver>()
 
 export async function observeNodeStatuses(deps: RouterDeps, nodes: readonly NodeRecord[], readiness: NodeReadiness): Promise<ReadonlyMap<string, string>> {
   const statuses = new Map<string, string>()
-  const observations = reachabilityByEnvironment.get(deps.env) ?? new Map<string, ReachabilityObservation>()
-  reachabilityByEnvironment.set(deps.env, observations)
-  const candidates: { id: string; key: string; url: string; lastAttempt: number }[] = []
+  const observer = reachabilityByEnvironment.get(deps.env) ?? { results: new Map<string, ReachabilityObservation>(), active: new Set<string>(), cursor: '' }
+  reachabilityByEnvironment.set(deps.env, observer)
+  const candidates: { id: string; key: string; url: string }[] = []
   for (const node of nodes) {
     const status = nodeDisplayStatus(node, readiness)
     if (status !== 'Serving') {
@@ -153,35 +162,45 @@ export async function observeNodeStatuses(deps: RouterDeps, nodes: readonly Node
       continue
     }
     const key = JSON.stringify([node.id, node[membershipGeneration], url])
-    const prior = observations.get(key)
-    if (prior && prior.attemptedAt <= readiness.now && readiness.now - prior.attemptedAt < NODE_PROBE_FRESH_MS) {
-      statuses.set(node.id, prior.status ?? 'Preparing')
-      continue
-    }
-    statuses.set(node.id, 'Preparing')
-    candidates.push({ id: node.id, key, url, lastAttempt: prior?.attemptedAt ?? -Infinity })
+    const prior = observer.results.get(key)
+    const age = prior && readiness.now >= prior.attemptedAt ? readiness.now - prior.attemptedAt : Infinity
+    statuses.set(node.id, prior && age < NODE_PROBE_FRESH_MS ? prior.status : 'Preparing')
+    if (age >= NODE_PROBE_REFRESH_MS && !observer.active.has(key)) candidates.push({ id: node.id, key, url })
   }
-  // Untested and least-recently attempted nodes go first, regardless of earlier timeouts.
-  const next = candidates.sort((a, b) => a.lastAttempt - b.lastAttempt).slice(0, MAX_PARALLEL_NODE_PROBES)
-  await Promise.all(next.map(async ({ id, key, url }) => {
-    const observation: ReachabilityObservation = { attemptedAt: readiness.now }
-    observations.delete(key)
-    observations.set(key, observation)
-    if (observations.size > MAX_NODE_OBSERVATIONS) observations.delete(observations.keys().next().value!)
-    let status: NonNullable<ReachabilityObservation['status']> = 'Disconnected'
-    try {
-      // The agent rejects this unauthenticated HEAD before reaching the runtime.
-      const response = await deps.mesh.fetch(url, {
-        method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(1_500)
-      })
-      if (response.status === 401 && response.headers.get('x-content-type-options') === 'nosniff' &&
-        response.headers.get('content-type') === 'text/plain; charset=utf-8') status = 'Serving'
-      await response.body?.cancel()
-    } catch {
-      // Failure affects only this node; skipped candidates remain unconfirmed.
+  if (!candidates.length || observer.active.size >= MAX_PARALLEL_NODE_PROBES) return statuses
+
+  // Rotate bulk reads by node ID, not cache contents; eviction cannot reset progress.
+  const cursor = observer.cursor
+  candidates.sort((a, b) => Number(a.id <= cursor) - Number(b.id <= cursor) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  const budget = AbortSignal.timeout(1_500)
+  const queue = candidates.values()
+  let dispatched = 0
+  await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL_NODE_PROBES - observer.active.size, candidates.length) }, async () => {
+    while (!budget.aborted && dispatched < MAX_NODE_PROBES_PER_READ && observer.active.size < MAX_PARALLEL_NODE_PROBES) {
+      const { value: candidate } = queue.next()
+      if (!candidate) break
+      const { id, key, url } = candidate
+      if (observer.active.has(key) || (observer.results.get(key)?.attemptedAt ?? -Infinity) >= readiness.now) continue
+      dispatched++
+      observer.active.add(key)
+      if (nodes.length > 1) observer.cursor = id
+      let status: ReachabilityObservation['status'] = 'Disconnected'
+      try {
+        // The agent rejects this unauthenticated HEAD before reaching the runtime.
+        const response = await deps.mesh.fetch(url, { method: 'HEAD', redirect: 'manual', signal: budget })
+        if (response.status === 401 && response.headers.get('x-content-type-options') === 'nosniff' &&
+          response.headers.get('content-type') === 'text/plain; charset=utf-8') status = 'Serving'
+        await response.body?.cancel()
+      } catch {
+        // A failed observation affects only this node.
+      } finally {
+        observer.active.delete(key)
+      }
+      observer.results.delete(key)
+      observer.results.set(key, { attemptedAt: readiness.now, status })
+      if (observer.results.size > MAX_NODE_OBSERVATIONS) observer.results.delete(observer.results.keys().next().value!)
+      statuses.set(id, status)
     }
-    observation.status = status
-    statuses.set(id, status)
   }))
   return statuses
 }

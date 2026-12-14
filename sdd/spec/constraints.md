@@ -10,7 +10,7 @@ Router code must run in the Cloudflare Workers runtime and use web-standard APIs
 
 ## CON-NET-001: Mesh destination validation
 
-The router must build node URLs from validated Mesh IP and allowed port fields. Nodes must never register arbitrary upstream URLs.
+The router must build node URLs from validated Mesh IP and allowed port fields. Nodes must never register arbitrary upstream URLs. Status probes must be bounded and must not send credentials, run inference, or follow redirects.
 
 ## CON-SEC-001: Separate credential classes
 
