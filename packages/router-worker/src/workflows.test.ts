@@ -417,7 +417,14 @@ describe('workflow contract values', () => {
   })
 
   it('REQ-REL-003 refuses stable staging collisions and publishes a fresh tag as a prerelease', () => {
-    const publish = stepByName(workflow('deploy.yml').jobs.deploy!, 'Publish GitHub Release')!.run!
+    const job = workflow('deploy.yml').jobs.deploy!
+    const reserve = stepByName(job, 'Reserve stable release tag')!
+    const position = (name: string) => job.steps.findIndex(step => step.name === name)
+    expect(position('Repeat critical checks')).toBeLessThan(position(reserve.name!))
+    for (const step of ['Resolve or create D1 database', 'Apply D1 migrations', 'Set Worker runtime secrets', 'Publish GitHub Release']) {
+      expect(position(reserve.name!)).toBeLessThan(position(step))
+    }
+    const publish = [reserve.run!, stepByName(job, 'Publish GitHub Release')!.run!].join('\n')
       .replaceAll('${{ steps.settings.outputs.version_tag }}', 'v0.1.165')
     const assets = ['inference-mesh-agent-linux-amd64.tar.gz', 'checksums.txt', 'release-manifest.json']
     const run = (environment: string, collision: string) => runShellBlockWithFiles(

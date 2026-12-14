@@ -211,6 +211,17 @@ jobs:
           go test ./...
           go vet ./...
 
+      - name: Reserve stable release tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.settings.outputs.version_tag }}"
+          if [[ "$tag" != *-dev.* ]]; then
+            # Both environments share stable refs; never publish against an occupied tag.
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$DEPLOY_SHA" --silent
+          fi
+
       - name: Resolve or create D1 database
         working-directory: packages/router-worker
         env:
@@ -351,8 +362,6 @@ jobs:
           tag="${{ steps.settings.outputs.version_tag }}"
           args=(--target "$DEPLOY_SHA")
           if [[ "$tag" != *-dev.* ]]; then
-            # Both environments share stable refs; never publish against an occupied tag.
-            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$DEPLOY_SHA" --silent
             args=(--verify-tag)
           fi
           if [ "${{ steps.settings.outputs.target_env }}" = integration ]; then

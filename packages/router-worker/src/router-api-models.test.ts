@@ -600,7 +600,9 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
     const { prefill: _prefill, ...legacySettings } = saved.strata!
     expect(await store.setProfileIfCurrent({ ...saved, strata: legacySettings }, saved)).toBe(true)
     expect((await config(id, { name: 'Legacy native profile' })).status).toBe(200)
-    expect((await store.listProfiles()).find(profile => profile.id === id)?.strata).not.toHaveProperty('prefill')
+    const renamed = (await store.listProfiles()).find(profile => profile.id === id)!
+    expect(renamed.displayName).toBe('Legacy native profile')
+    expect(renamed.strata).not.toHaveProperty('prefill')
     expect((await config(id, { strata: { prefill: null } })).status).toBe(200)
     expect((await store.listProfiles()).find(profile => profile.id === id)?.strata).toHaveProperty('prefill', 1024)
   })
@@ -617,6 +619,14 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
     const { model } = await moved.json() as { model: { strata: Record<string, unknown> } }
     expect(model.strata).toMatchObject({ modelRef, kv: 'int8' })
     expect(model.strata).not.toHaveProperty('prefill')
+
+    const atomic = await setup()
+    const override = await atomic.create({ modelRef: 'qwen4-35b-a3b:Compact', strata: { prefill: 2048 } })
+    const cleared = await atomic.config(override.id, { modelRef, strata: { prefill: null } })
+    expect(cleared.status).toBe(200)
+    const result = await cleared.json() as { model: { strata: Record<string, unknown> } }
+    expect(result.model.strata).toMatchObject({ modelRef, kv: 'int8' })
+    expect(result.model.strata).not.toHaveProperty('prefill')
   })
 
   it('REQ-RUN-026: applies explicit settings on create and resolves the remaining defaults', async () => {
