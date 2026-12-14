@@ -419,10 +419,11 @@ describe('workflow contract values', () => {
   it('REQ-REL-003 refuses stable staging collisions and publishes a fresh tag as a prerelease', () => {
     const publish = stepByName(workflow('deploy.yml').jobs.deploy!, 'Publish GitHub Release')!.run!
       .replaceAll('${{ steps.settings.outputs.version_tag }}', 'v0.1.165')
-      .replaceAll('${{ steps.settings.outputs.target_env }}', 'integration')
-    const run = (collision: string) => runShellBlockWithFiles(publish,
+    const assets = ['inference-mesh-agent-linux-amd64.tar.gz', 'checksums.txt', 'release-manifest.json']
+    const run = (environment: string, collision: string) => runShellBlockWithFiles(
+      publish.replaceAll('${{ steps.settings.outputs.target_env }}', environment),
       { DEPLOY_SHA: deploySha, GITHUB_REPOSITORY: 'owner/repo', COLLISION: collision },
-      { 'release-notes.md': 'notes' },
+      { ...Object.fromEntries(assets.map(name => [name, 'fixture'])), 'release-notes.md': 'notes' },
       { gh: `#!/bin/sh
 case "$1" in
   api) printf '%s\n' "$@" > ref.args; test "$COLLISION" = no ;;
@@ -430,17 +431,21 @@ case "$1" in
   *) exit 1 ;;
 esac
 ` }, ['ref.args', 'release.args'])
-    const fresh = run('no')
-    expect(fresh.result.status).toBe(0)
-    expect(fresh.outputs['ref.args']!.trim().split('\n')).toEqual([
-      'api', '--method', 'POST', 'repos/owner/repo/git/refs', '-f', 'ref=refs/tags/v0.1.165', '-f', `sha=${deploySha}`, '--silent'
-    ])
-    expect(fresh.outputs['release.args']!.trim().split('\n')).toEqual(expect.arrayContaining([
-      'create', 'v0.1.165', '--verify-tag', '--prerelease'
-    ]))
-    const collision = run('yes')
-    expect(collision.result.status).not.toBe(0)
-    expect(collision.outputs['release.args']).toBe('')
+    for (const environment of ['integration', 'production']) {
+      const fresh = run(environment, 'no')
+      expect(fresh.result.status).toBe(0)
+      expect(fresh.outputs['ref.args']!.trim().split('\n')).toEqual([
+        'api', '--method', 'POST', 'repos/owner/repo/git/refs', '-f', 'ref=refs/tags/v0.1.165', '-f', `sha=${deploySha}`, '--silent'
+      ])
+      const args = fresh.outputs['release.args']!.trim().split('\n')
+      expect(args.slice(0, 3)).toEqual(['release', 'create', 'v0.1.165'])
+      expect(args.slice(3, args.indexOf('--title'))).toEqual(expect.arrayContaining(assets))
+      expect(args).toContain('--verify-tag')
+      expect(args.includes('--prerelease')).toBe(environment === 'integration')
+      const collision = run(environment, 'yes')
+      expect(collision.result.status).not.toBe(0)
+      expect(collision.outputs['release.args']).toBe('')
+    }
   })
 
   it('REQ-REL-005 extracts Wrangler D1 create IDs and fails closed when the ID is absent', () => {

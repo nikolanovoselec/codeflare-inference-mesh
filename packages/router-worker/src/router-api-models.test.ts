@@ -593,6 +593,18 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
     expect(await create()).toMatchObject({ strata: { prefill: 1024, drafting: 'auto' } })
   })
 
+  it('REQ-RUN-032: preserves omitted legacy native prefill until an explicit reset', async () => {
+    const { create, config, store } = await setup()
+    const { id } = await create({ modelRef: 'qwen4-35b-a3b:Compact' })
+    const saved = (await store.listProfiles()).find(profile => profile.id === id)!
+    const { prefill: _prefill, ...legacySettings } = saved.strata!
+    expect(await store.setProfileIfCurrent({ ...saved, strata: legacySettings }, saved)).toBe(true)
+    expect((await config(id, { name: 'Legacy native profile' })).status).toBe(200)
+    expect((await store.listProfiles()).find(profile => profile.id === id)?.strata).not.toHaveProperty('prefill')
+    expect((await config(id, { strata: { prefill: null } })).status).toBe(200)
+    expect((await store.listProfiles()).find(profile => profile.id === id)?.strata).toHaveProperty('prefill', 1024)
+  })
+
   it('REQ-RUN-032: drops inapplicable native defaults but rejects incompatible overrides on a source change', async () => {
     const { create, config } = await setup()
     const compact = await create({ modelRef: 'qwen4-35b-a3b:Compact' })

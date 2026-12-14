@@ -95,9 +95,11 @@ Manual verification for a new environment using two WARP-enrolled nodes. Expecte
 
 ## Release channels
 
-Production releases use stable semantic tags such as `v0.1.0`. Integration publishes GitHub prereleases with dev tags by default. A manual Integration dispatch can instead stage a fresh stable tag at the validated build commit. After publishing the prerelease, the workflow deploys the Integration Worker with `AGENT_RELEASE_TAG` pinned to that tag. Install scripts use its exact assets regardless of GitHub release status. ([REQ-REL-003](../../sdd/spec/release-ci.md#req-rel-003-node-agent-release-artifacts))
+Production releases require fresh stable semantic tags such as `v0.1.0`; an existing tag blocks publication. Integration publishes GitHub prereleases with dev tags by default. A manual Integration dispatch can instead stage a fresh stable tag at the validated build commit. After publishing the prerelease, the workflow deploys the Integration Worker with `AGENT_RELEASE_TAG` pinned to that tag. Install scripts download published assets from that exact tag before or after Latest promotion. A retained tag or version-picker entry alone does not mean the assets still exist. ([REQ-REL-003](../../sdd/spec/release-ci.md#req-rel-003-node-agent-release-artifacts))
 
-Before promoting a staged release to Latest, verify the remote tag commit, manifest, and published asset checksums. Promotion does not deploy Production or change the desired agent version. Select the verified stable release separately in Integration and check node adoption (see [Agent self-update](#agent-self-update)).
+Before promoting a staged release to Latest, confirm that the remote tag and manifest `commit` both match the validated build SHA. The manifest must name the staged version and the `integration` channel. Download the expected platform archives and verify their SHA-256 digests against the manifest and `checksums.txt`. Do not promote if any evidence is missing or mismatched.
+
+Promotion does not deploy Production or change the desired agent version. Select the verified stable release separately in Integration. Confirm adoption from each intended node’s fresh reported `agentVersion`; the desired version alone is not proof (see [Agent self-update](#agent-self-update)).
 
 ## Agent self-update
 

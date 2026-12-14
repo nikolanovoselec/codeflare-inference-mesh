@@ -350,13 +350,13 @@ jobs:
           set -euo pipefail
           tag="${{ steps.settings.outputs.version_tag }}"
           args=(--target "$DEPLOY_SHA")
+          if [[ "$tag" != *-dev.* ]]; then
+            # Both environments share stable refs; never publish against an occupied tag.
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$DEPLOY_SHA" --silent
+            args=(--verify-tag)
+          fi
           if [ "${{ steps.settings.outputs.target_env }}" = integration ]; then
             args+=(--prerelease)
-            if [[ "$tag" != *-dev.* ]]; then
-              # Creating a ref fails if it already exists; never retarget it.
-              gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$DEPLOY_SHA" --silent
-              args=(--verify-tag --prerelease)
-            fi
           fi
           gh release create "$tag" * --title "$tag" --notes-file release-notes.md "${args[@]}"
 
