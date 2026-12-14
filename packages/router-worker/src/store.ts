@@ -592,7 +592,7 @@ export function singleActiveActivation(profiles: readonly ModelProfile[], profil
   }
 }
 
-function materializeNode(node: NodeRecord, now: number): NodeRecord {
+export function materializeNode(node: NodeRecord, now: number): NodeRecord {
   const status = node.status === 'online' && now - node.lastSeenAt > 45_000 ? 'offline' : node.status
   return status === node.status ? node : { ...node, status }
 }

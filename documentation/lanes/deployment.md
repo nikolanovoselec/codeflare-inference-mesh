@@ -86,8 +86,8 @@ Manual verification for a new environment using two WARP-enrolled nodes. Expecte
 
 1. **One-node mesh.** Install the agent on node A only. Expect the active profile's mesh entry to converge to `seedNodeId` and `coordinatorNodeId` naming node A, `rotation` 0, `tokenCount` 1, and the profile's model in `readyModels`.
 2. **Second node joins.** Install the agent on node B. The router distributes join tokens through heartbeat mesh bootstrap — no manual token handling. Expect `peerNodeIds` to list both nodes and `tokenCount` 2.
-3. **Split readiness.** Activate the split profile from the Admin UI. Both nodes restart `mesh-llm` in split mode; nodes are not ready while reloading. Expect `readyModels` to repopulate with the split profile's model once layer distribution completes.
-4. **Failover and rejoin.** Stop the agent service on node B. Expect node B to appear in `failedNodeIds` while node A keeps serving; after restart, node B rejoins from distributed tokens and `failedNodeIds` clears.
+3. **Split readiness.** Activate the split profile from the Admin UI. Both nodes restart `mesh-llm` in split mode; nodes are not ready while reloading. Expect `readyModels` to reflect member-reported readiness. Separately check the router’s `Serving` labels and the split profile’s ready count. ([REQ-ADM-020](../../sdd/spec/setup-admin.md#req-adm-020-node-status-clarity-and-filtering))
+4. **Failover and rejoin.** Stop the agent service on node B. Expect node B to become `Offline` after heartbeat expiry, not necessarily to appear in `failedNodeIds`. After restart, check that node B rejoins and recovers readiness and reachability. Verify inference separately in step 6.
 5. **Rotation test.** Rotate the mesh token from the Admin UI. Expect `rotation` to increment, mesh state to reset, token count to recover, and the mesh to reform within two minutes.
    - Run this under idle or short-stream load.
    - Model readiness restoration additionally waits on model reload. ([CON-SEC-003](../../sdd/spec/constraints.md#con-sec-003-mesh-secret-custody-and-rotation)) ([REQ-SEC-006](../../sdd/spec/security.md))

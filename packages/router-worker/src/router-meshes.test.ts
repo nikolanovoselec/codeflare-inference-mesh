@@ -514,13 +514,14 @@ describe('multi-mesh machine groups', () => {
     await expectStatus('Disconnected', 'online')
     now += 20_000
     transport = 'reachable'
+    await store.upsertNode({ ...node, lastSeenAt: now })
     await expectStatus('Serving', 'online')
     await store.upsertNode({ ...node, status: 'offline' })
     await expectStatus('Offline', 'offline')
     const before = calls
     const octets = node.meshIp.split('.')
     octets[2] = octets[2]!.padStart(3, '0')
-    await store.upsertNode({ ...node, meshIp: octets.join('.') })
+    await store.upsertNode({ ...node, lastSeenAt: now, meshIp: octets.join('.') })
     await expectStatus('Disconnected', 'online')
     expect(calls).toBe(before)
   })
@@ -562,9 +563,12 @@ describe('multi-mesh machine groups', () => {
   it('REQ-ADM-020 keeps bulk traversal fair after evicting old results', async () => {
     let now = 1_700_000_000_000
     const { router, store } = routerFixture({ now: () => now })
-    for (let i = 0; i < 2_025; i++) await store.upsertNode(nodeFixture({ id: `ready-${String(i).padStart(4, '0')}` }))
+    const renewHeartbeats = async () => {
+      for (let i = 0; i < 2_025; i++) await store.upsertNode(nodeFixture({ id: `ready-${String(i).padStart(4, '0')}`, lastSeenAt: now }))
+    }
     const observed = new Set<string>()
     for (let poll = 0; poll < 345 && observed.size < 2_025; poll++, now += 5_000) {
+      if (poll % 8 === 0) await renewHeartbeats()
       const response = await router(new Request('https://router.test/admin/status', { headers: bearer('admin-secret') }))
       const { nodes } = await response.json() as { nodes: { id: string; displayStatus: string }[] }
       for (const node of nodes) if (node.displayStatus === 'Serving') observed.add(node.id)
@@ -681,6 +685,23 @@ describe('multi-mesh machine groups', () => {
       nodes: expect.arrayContaining([expect.objectContaining({ id: 'z-cached', displayStatus: 'Preparing' })]),
       profileReadiness: expect.arrayContaining([expect.objectContaining({ profileId: 'mesh-smoke-qwen25-1.5b', ready: 0 })])
     })
+  })
+
+  it.each(['/admin/status', '/api/v1/status?detail=full'])('REQ-ADM-020 expires heartbeat readiness during a successful probe on %s', async path => {
+    let now = 1_700_000_000_000 + 45_000
+    const { router, store } = routerFixture({ now: () => now, mesh: { fetch: async (_input: RequestInfo | URL, _init?: RequestInit) => {
+      now++
+      return new Response(null, { status: 401, headers: { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff' } })
+    } } as Fetcher })
+    const token = await mintKey(router)
+    await store.upsertNode(nodeFixture())
+    const response = await router(new Request(`https://router.test${path}`, { headers: bearer(path === '/admin/status' ? 'admin-secret' : token) }))
+    const body = await response.json() as { details?: unknown }
+    expect(body.details ?? body).toMatchObject({
+      nodes: [expect.objectContaining({ id: 'node-a', status: 'offline', displayStatus: 'Offline' })],
+      profileReadiness: expect.arrayContaining([expect.objectContaining({ profileId: 'mesh-smoke-qwen25-1.5b', ready: 0 })])
+    })
+    if (body.details) expect(body).toMatchObject({ nodes: { online: 0 } })
   })
 
   it('REQ-ADM-020 confirms a reachable node after slow pre-probe loading', async () => {
@@ -845,6 +866,8 @@ describe('multi-mesh machine groups', () => {
     await store.upsertNode({ ...base, id: 'n-ghost', metrics: { runtimeState: 'starting', activeRequests: 0, readyModels: ['m'] } })
     await store.upsertNode({ ...base, id: 'n-stage', metrics: { runtimeState: 'starting', activeRequests: 0, readyModels: [], apiReady: true, consoleReady: true, stageAssignments: [{ nodeId: 'n-stage', stageIndex: 0, layerStart: 0, layerEnd: 1, state: 'ready' }] } })
 
+    await store.upsertNode({ ...base, id: 'n-stopped-stage', metrics: { runtimeState: 'stopped', activeRequests: 0, apiReady: true, consoleReady: true, stageAssignments: [{ nodeId: 'n-stopped-stage', stageIndex: 0, layerStart: 0, layerEnd: 1, state: 'ready' }] } })
+
     const res = await router(new Request('https://router.test/api/v1/nodes', { headers: bearer(token) }))
     const nodes = (await res.json() as { nodes: Array<{ id: string; displayStatus: string }> }).nodes
     const statusOf = (id: string) => nodes.find((node) => node.id === id)?.displayStatus
@@ -852,6 +875,7 @@ describe('multi-mesh machine groups', () => {
     expect(statusOf('n-preparing')).toBe('Preparing')
     expect(statusOf('n-ghost')).toBe('Preparing')
     expect(statusOf('n-stage')).toBe('Serving')
+    expect(statusOf('n-stopped-stage')).toBe('Disconnected')
     expect(statusOf('n-disconnected')).toBe('Disconnected')
     expect(statusOf('n-error')).toBe('Error')
     expect(statusOf('n-offline')).toBe('Offline')

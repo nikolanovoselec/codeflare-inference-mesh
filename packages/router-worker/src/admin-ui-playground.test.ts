@@ -139,6 +139,29 @@ describe('dashboard throughput trace and playground contracts', () => {
     expect(JSON.parse(harness.byId(ADMIN_UI_PLAYGROUND.speedOutputId).textContent)).toEqual(result)
   })
 
+  it('REQ-ADM-034 Stop cancels a pending long-context test', async () => {
+    let started!: () => void
+    const pending = new Promise<void>(resolve => { started = resolve })
+    let finish!: () => void
+    let aborted = false
+    const harness = await dashboardHarness({ respond: (path, init) => {
+      if (path !== ADMIN_UI_PLAYGROUND.speedPath) return undefined
+      return new Response(new ReadableStream({ start(controller) {
+        finish = () => { if (!aborted) controller.close() }
+        init?.signal?.addEventListener('abort', () => { aborted = true; controller.error(init.signal?.reason) }, { once: true })
+        started()
+      } }), { headers: { 'content-type': 'application/json' } })
+    } })
+    harness.byId(ADMIN_UI_PLAYGROUND.selectId).value = 'qwen4-35b-a3b-compact'
+    harness.byId('playground-long-prompt-chars').value = '1700000'
+    harness.byId('playground-long-streams').value = '4'
+    const run = harness.clickAction(ADMIN_UI_PLAYGROUND.longAction, { out: ADMIN_UI_PLAYGROUND.speedOutputId })
+    await pending
+    try { await harness.clickAction(ADMIN_UI_PLAYGROUND.stopAction) } finally { finish(); await run }
+    expect(aborted).toBe(true)
+    expect(harness.byId(ADMIN_UI_PLAYGROUND.speedOutputId).textContent).toBe('Long-context test stopped.')
+  })
+
   it('REQ-ADM-034 runs a direct router speed test from the playground', async () => {
     const result = {
       model: 'qwen3.6:35b-a3b',

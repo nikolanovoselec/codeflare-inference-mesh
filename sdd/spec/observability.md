@@ -442,7 +442,7 @@ This domain covers response metadata, admin status, node metrics, mesh health, a
 
 **Verification:** Automated: [Native manager](../../packages/node-agent/internal/agent/strata_manager_test.go), [Clock rollback](../../packages/node-agent/internal/agent/strata_decode_test.go), [Nodes API](../../packages/router-worker/src/router-api-nodes.test.ts), [Dashboard status](../../packages/node-agent/internal/agent/agent_node_test.go)
 
-**Status:** Planned
+**Status:** Implemented
 
 ---
 

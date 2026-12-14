@@ -476,8 +476,21 @@ export const CLIENT_ACTIONS = `\
         setOutput(out, 'Choose 8,192–1,850,000 characters and either one or four streams.');
         return;
       }
+      if (playgroundController) playgroundController.abort();
+      const controller = new AbortController();
+      playgroundController = controller;
       setOutput(out, 'Running long-context test. It can take up to 15 minutes.');
-      setOutput(out, await request(config.playground.speedPath, { method: 'POST', headers: headers(true), body: JSON.stringify({ model, longContext: { promptChars, streams } }) }));
+      try {
+        const result = await request(config.playground.speedPath, { method: 'POST', headers: headers(true), body: JSON.stringify({ model, longContext: { promptChars, streams } }), signal: controller.signal });
+        if (!controller.signal.aborted) setOutput(out, result);
+      } catch (error) {
+        if (!controller.signal.aborted) throw error;
+      } finally {
+        if (playgroundController === controller) {
+          playgroundController = null;
+          if (controller.signal.aborted) setOutput(out, 'Long-context test stopped.');
+        }
+      }
   });
   // What the playground is about to send, or null once the reason it cannot has been shown.
   const playgroundRequest = (out) => {

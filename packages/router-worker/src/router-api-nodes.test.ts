@@ -4,7 +4,7 @@
  * One slice of the control-plane suite; shared fixtures live in
  * `./router-test-support`.
  */
-import { bearer, heartbeatBody, mintKey, routerFixture } from './router-test-support'
+import { bearer, heartbeatBody, makeMesh, mintKey, routerFixture } from './router-test-support'
 import { createTokenRecord, hashToken } from './auth'
 import { describe, expect, it } from 'vitest'
 import { buildCustomProfile } from './profiles'
@@ -134,9 +134,52 @@ describe('control-plane API: node listing and lifecycle', () => {
     await checkPlacement(undefined, false)
   })
 
+  it('REQ-ADM-020 reports ready Strata with a rejected destination as Disconnected without dispatch', async () => {
+    const capture: { request?: Request } = {}
+    const { router, store } = routerFixture({ mesh: { fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+      capture.request = new Request(input, init)
+      return new Response(null, { status: 401 })
+    } } as Fetcher })
+    const profile = { ...buildCustomProfile({ modelRef: 'qwen4-35b-a3b:Compact', split: false, runtime: 'strata', strata: { modelRef: 'qwen4-35b-a3b:Compact', contextWindow: 280576, bindPort: 4600 }, existing: [] }), active: true, rolloutPercent: 100, version: 14 }
+    expect(await store.setProfile(profile)).toBe(true)
+    const key = await mintKey(router)
+    await store.upsertNode(nodeFixture({ runtime: 'strata', inferencePort: 9000, activeProfileIds: [profile.id], publicModels: profile.publicAliases,
+      metrics: { runtimeKind: 'strata', runtimeState: 'ready', activeRequests: 0, apiReady: true, loadedProfileId: profile.id, loadedProfileVersion: 14, platform: 'linux', cudaAvailable: true, readyModels: [profile.upstreamModel], strataContextWindow: 327680 } }))
+    for (const [path, token] of [['/api/v1/nodes/node-a', key.token], ['/admin/status', 'admin-secret']] as const) {
+      const response = await router(new Request(`https://router.test${path}`, { headers: bearer(token) }))
+      const body = await response.json() as { node?: unknown; nodes?: unknown[] }
+      expect(body.node ?? body.nodes?.[0]).toMatchObject({ status: 'online', displayStatus: 'Disconnected' })
+    }
+    expect(capture.request).toBeUndefined()
+  })
+
+  it('REQ-ADM-020 reconfigures an expired node without probing or restoring Serving', async () => {
+    let probes = 0
+    const transport = makeMesh()
+    const { router, store } = routerFixture({ mesh: { fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+      probes++
+      return transport.fetch(input, init)
+    } } as Fetcher })
+    const key = await mintKey(router)
+    await store.upsertNode(nodeFixture({ lastSeenAt: 1_700_000_000_000 - 45_001 }))
+    const url = 'https://router.test/api/v1/nodes/node-a'
+    const changed = await router(new Request(`${url}/reconfigure`, { method: 'POST', headers: { ...bearer(key.token), 'content-type': 'application/json' }, body: JSON.stringify({ displayName: 'Renamed' }) }))
+    const detail = await router(new Request(url, { headers: bearer(key.token) }))
+    for (const response of [changed, detail]) {
+      expect(response.status).toBe(200)
+      expect(await response.json()).toMatchObject({ node: { displayName: 'Renamed', status: 'offline', displayStatus: 'Offline' } })
+    }
+    expect(probes).toBe(0)
+  })
+
   it('REQ-OBS-017 bounds decode observations to fresh authenticated serving projections', async () => {
     let now = 1_700_000_000_000
-    const { router, store } = routerFixture({ now: () => now })
+    let probeDelay = 0
+    const transport = makeMesh()
+    const { router, store } = routerFixture({ now: () => now, mesh: { fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+      now += probeDelay
+      return transport.fetch(input, init)
+    } } as Fetcher })
     const profile = { ...buildCustomProfile({ modelRef: 'qwen4-35b-a3b:Compact', split: false, runtime: 'strata', strata: { modelRef: 'qwen4-35b-a3b:Compact', contextWindow: 280576, bindPort: 4600 }, existing: [] }), active: true, rolloutPercent: 100, version: 14 }
     expect(await store.setProfile(profile)).toBe(true)
     const key = await mintKey(router)
@@ -164,7 +207,8 @@ describe('control-plane API: node listing and lifecycle', () => {
     const console = await get('/admin/status', 'admin-secret')
     expect(console.status).toBe(200)
     expect((await console.json() as { nodes: Array<{ metrics: unknown }> }).nodes[0]?.metrics).not.toHaveProperty('strataDecodeSamples')
-    now += 40_000
+    now += 35_000
+    probeDelay = 1
     expect((await detail()).strataDecodeSamples).toEqual([newer])
     const current = (await store.listProfiles()).find((p) => p.id === profile.id)!
     expect(await store.setProfileIfCurrent({ ...current, version: 15 }, current)).toBe(true)
