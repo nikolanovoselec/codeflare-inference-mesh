@@ -7,6 +7,7 @@
 import { describe, expect, it } from 'vitest'
 import { MESH_STATE_KEY_B64, SMOKE_UPSTREAM, apiAddModel, bearer, githubReleasesFetcher, mintKey, routerFixture } from './router-test-support'
 import { nodeFixture } from './test-helpers'
+import type { StageAssignment } from './types'
 
 describe('control-plane API: fleet status, settings, versions and body handling', () => {
   it('REQ-API-010 syncs the Gateway over the automation API and returns the provider token once', async () => {
@@ -61,11 +62,27 @@ describe('control-plane API: fleet status, settings, versions and body handling'
       }
     }))
 
+    for (const [id, stageAssignments] of [
+      ['foreign', [{ nodeId: 'battlestation', stageIndex: 0, layerStart: 0, layerEnd: 15, state: 'ready' }]],
+      ['ownerless', [{ stageIndex: 1, layerStart: 16, layerEnd: 31, state: 'ready' }]],
+      ['catalog-only', []],
+      ['invalid', [null, { state: 'ready', nodeId: 'invalid' }]],
+      ['not-array', {}]
+    ] as const) {
+      // A stale or malformed runtime report must not erase the fleet projection.
+      await store.upsertNode(nodeFixture({ id, metrics: { runtimeState: 'loading', activeRequests: 0, apiReady: true, consoleReady: true,
+        readyModels: [SMOKE_UPSTREAM], stageCount: 1, stageAssignments: stageAssignments as unknown as readonly StageAssignment[] } }))
+    }
+
     const res = await router(new Request('https://router.test/api/v1/status?detail=full', { headers: bearer(key.token) }))
     expect(res.status).toBe(200)
     const body = await res.json() as { details?: { nodes: Array<{ id: string; runtimeInstall?: Record<string, unknown>; metrics?: Record<string, unknown> }>; profileReadiness: Array<Record<string, unknown>>; meshHealth: Array<{ profileId: string; coordinatorNodeId?: string; stageAssignments?: Array<Record<string, unknown>> }> } }
     const node = body.details?.nodes.find((candidate) => candidate.id === 'battlestation')
     expect(node?.metrics).toMatchObject({ meshRole: 'api-client', nodeState: 'standby' })
+    expect(node).toMatchObject({ displayStatus: 'Serving' })
+    expect(body.details?.nodes.filter(candidate => candidate.id !== 'battlestation')).toEqual(expect.arrayContaining(
+      ['foreign', 'ownerless', 'catalog-only', 'invalid', 'not-array'].map(id => expect.objectContaining({ id, displayStatus: 'Preparing' }))
+    ))
     expect(node?.runtimeInstall).toMatchObject({ runtime: 'meshllm', desiredVersion: 'v0.72.2', installedVersion: '0.72.2', state: 'installed', error: null })
     expect(body.details?.profileReadiness.find((entry) => entry.profileId === 'mesh-smoke-qwen25-1.5b')).toMatchObject({ ready: 1, downloading: 0, failed: 0 })
     const mesh = body.details?.meshHealth.find((entry) => entry.profileId === 'mesh-smoke-qwen25-1.5b')

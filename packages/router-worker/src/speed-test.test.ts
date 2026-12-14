@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { DEFAULT_MODEL_PROFILES } from './profiles'
 import { StoreScheduler } from './scheduler'
 import { measureSpeedStream, runSpeedTest } from './speed-test'
@@ -10,6 +10,63 @@ function sseChunk(text: string): Uint8Array {
 }
 
 describe('speed test stream measurement', () => {
+  it('REQ-API-009 ignores trailing bytes only after an in-budget terminal marker', async () => {
+    const encoder = new TextEncoder()
+    const prefix = 'data: {"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+    const tail = 'x'.repeat(prefix.length)
+    for (const [parts, budget, complete] of [
+      [[prefix + tail], prefix.length, true],
+      [[prefix, tail], prefix.length, true],
+      [[prefix + tail], prefix.indexOf('data: [DONE]'), false]
+    ] as const) {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const part of parts) controller.enqueue(encoder.encode(part))
+          controller.close()
+        }
+      })
+      const evidence: import('./speed-test').SpeedStreamObservation = {}
+      const result = await measureSpeedStream(stream, Date.now(), 0, 1000, 64, evidence, budget)
+      expect(result.outputChars).toBe(5)
+      expect(evidence.done === true && evidence.capped !== true).toBe(complete)
+      if (!complete) expect(evidence.capped).toBe(true)
+    }
+  })
+
+  it('REQ-API-009 separates ordinary wall-clock timings from upstream throughput', async () => {
+    const startedAt = 1_700_000_000_000
+    let now = startedAt
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    try {
+      const encoder = new TextEncoder()
+      for (const { label, timings, throughput } of [
+        { label: 'reported rates', timings: { prompt_per_second: 3000, predicted_per_second: 120, prompt_ms: 50, predicted_ms: 20 }, throughput: { promptTokensPerSecond: 3000, generationTokensPerSecond: 120 } },
+        { label: 'upstream durations', timings: { prompt_ms: 50, predicted_ms: 20 }, throughput: { promptTokensPerSecond: 4000, generationTokensPerSecond: 500 } },
+        { label: 'router wall clock', timings: { prompt_ms: 0, predicted_ms: -1 }, throughput: { promptTokensPerSecond: 2000, generationTokensPerSecond: 40 } }
+      ]) {
+        now = startedAt
+        const terminal = { usage: { prompt_tokens: 200, completion_tokens: 10 }, timings }
+        const events = [
+          { at: 100, data: sseChunk('hello') },
+          { at: 350, data: encoder.encode(`data: ${JSON.stringify(terminal)}\n\ndata: [DONE]\n\n`) }
+        ]
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            const event = events.shift()
+            if (!event) { controller.close(); return }
+            now = startedAt + event.at
+            controller.enqueue(event.data)
+          }
+        }, { highWaterMark: 0 })
+        const result = await measureSpeedStream(stream, startedAt, 64)
+        expect(result.timingsMs, label).toEqual({ timeToFirstToken: 100, generation: 250, total: 350 })
+        expect(result.throughput, label).toEqual(throughput)
+      }
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
   it('REQ-ADM-034 returns a bounded partial measurement when the upstream stops sending', async () => {
     // The case a between-chunks check cannot catch: one chunk arrives, then the upstream goes
     // quiet without closing, so the next read never resolves. The deadline has to race it.

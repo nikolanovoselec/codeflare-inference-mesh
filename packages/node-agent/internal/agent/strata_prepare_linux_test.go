@@ -567,3 +567,129 @@ exit 3
 		})
 	}
 }
+
+func TestREQNODE018StrataRetainsStandaloneNativeSetupAcrossControlVersions(t *testing.T) {
+	for _, tc := range []struct {
+		name, selection, ref, settings, exe string
+		wantFlags                          map[string]string
+		wantError                          string
+	}{
+		{
+			name: "0.1.78 native standalone", selection: "standalone", ref: "qwen4-35b-a3b:Compact",
+			settings: `"parallel":4,"contextWindow":280576,"kv":"int8","drafting":"mtp","vision":"cpu","prefill":1024,"vramReserveMib":3072`,
+			exe:      "component:strata-q4-lite/strata-q4-lite",
+			wantFlags: map[string]string{"--max-ctx": "280576", "--parallel": "4", "--kv": "int8", "--vision-device": "cpu", "--chunk": "1024", "--vram-reserve": "3072"},
+		},
+		{
+			name: "0.1.79 fresh four-slot setup with drafting off", selection: "auto", ref: "qwen4-35b-a3b:Compact",
+			settings: `"parallel":4,"contextWindow":280576,"kv":"int8","drafting":"off","vision":"cpu","prefill":1024,"vramReserveMib":2048`,
+			exe:      "component:strata-q4-lite/strata-q4-lite",
+			wantFlags: map[string]string{"--max-ctx": "280576", "--parallel": "4", "--kv": "int8", "--vision-device": "cpu", "--chunk": "1024", "--vram-reserve": "2048"},
+		},
+		{
+			name: "rejects converted native plan if Control ignores route selection", selection: "main", ref: "qwen4-35b-a3b:Compact",
+			settings: `"parallel":4,"drafting":"mtp","vision":"cpu"`, wantError: "unexpected engine component",
+		},
+		{
+			name: "leaves GGUF on the main engine", selection: "gguf", ref: "qwen4-35b-a3b:UD-IQ4_XS",
+			settings: `"parallel":1,"contextWindow":280576,"drafting":"off","vision":"off","pleIO":"ram","prefill":1024,"vramReserveMib":3072`,
+			exe:      "component:strata-q4-lite",
+			wantFlags: map[string]string{"--max-context": "280576", "--prefill": "1024", "--vram-reserve-mib": "3072", "--ple-io": "ram"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			profile := strataProfileFixture(t, tc.ref, fmt.Sprintf(`{"modelRef":%q,%s}`, tc.ref, tc.settings))
+			model, err := validateStrataProfile(profile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := t.TempDir()
+			python := filepath.Join(root, "python", "bin", "python3.12")
+			if err := os.MkdirAll(filepath.Dir(python), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			// Control 0.1.79 receives --parallel but does not pass it to its main-route selector.
+			const setup = `#!/bin/sh
+set -eu
+route="$TEST_SELECTION"
+if [ "$route" = auto ]; then
+  slots=1
+  while [ "$#" -gt 1 ]; do
+    if [ "$1" = --parallel ]; then slots="$2"; break; fi
+    shift
+  done
+  [ "$slots" = 4 ]
+  if [ "${STRATA_QWEN4_ON_MAIN:-}" = 0 ]; then route=standalone; else route=main; fi
+fi
+if [ "$route" = gguf ]; then [ -z "${STRATA_QWEN4_ON_MAIN:-}" ]; fi
+printf '%s\n' "{\"event\":\"done\",\"exit_code\":0,\"run_config\":\"$TEST_ROOT/$route.json\"}"
+`
+			if err := os.WriteFile(python, []byte(setup), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			for _, asset := range []string{"tokenizer.json", "Compact.strata", "vision.strata", "MTP.strata", "Compact.gguf", "ple.gguf"} {
+				if err := os.WriteFile(filepath.Join(root, asset), []byte("fixture"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pack := filepath.Join(root, "pack")
+			if err := os.Mkdir(pack, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			for route, spec := range map[string]struct {
+				exe  string
+				args []string
+			}{
+				"standalone": {"component:strata-q4-lite/strata-q4-lite", []string{"--model", filepath.Join(root, "Compact.strata"), "--ple-gguf", filepath.Join(root, "ple.gguf"), "--vision", filepath.Join(root, "vision.strata"), "--mtp", filepath.Join(root, "MTP.strata"), "--max-ctx", "262144"}},
+				"main":       {"component:strata-q4-lite", []string{"--pack", pack, "--native", filepath.Join(root, "Compact.gguf"), "--native-dense-gguf", filepath.Join(root, "Compact.gguf"), "--ple-gguf", filepath.Join(root, "ple.gguf"), "--ple-io", "ram", "--expert-cache", "auto", "--kv-grow", "--prefill", "1024", "--max-context", "262144"}},
+				"gguf":       {"component:strata-q4-lite", []string{"--native", filepath.Join(root, "Compact.gguf"), "--ple-gguf", filepath.Join(root, "ple.gguf"), "--max-context", "262144"}},
+			} {
+				cfg := map[string]any{"exe": spec.exe, "cwd": root, "tokenizer": filepath.Join(root, "tokenizer.json"), "args": spec.args, "arch": "qwen4exp_q4_lite"}
+				if err := writeStrataFixtureJSON(filepath.Join(root, route+".json"), cfg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			prepared, err := prepareStrataModel(ctx, profile, model, root, filepath.Join(root, "strata"), root, root, root,
+				[]string{"TEST_ROOT=" + root, "TEST_SELECTION=" + tc.selection}, nil)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("expected the unsupported launch to be rejected, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var config map[string]any
+			if err := json.Unmarshal(prepared, &config); err != nil {
+				t.Fatal(err)
+			}
+			rendered, err := renderStrataConfig(profile, config, root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var launch strataPreparedFixture
+			if err := json.Unmarshal(rendered, &launch); err != nil {
+				t.Fatal(err)
+			}
+			if launch.Exe != tc.exe {
+				t.Fatalf("launch selected %q, want %q", launch.Exe, tc.exe)
+			}
+			for flag, expected := range tc.wantFlags {
+				if got := strataFlagValue(launch.Args, flag); got != expected {
+					t.Errorf("%s = %q, want %q", flag, got, expected)
+				}
+			}
+			if tc.selection != "gguf" {
+				hasMTP := strataFlagValue(launch.Args, "--mtp") != ""
+				if launch.Drafting != profile.Strata.Drafting || hasMTP != (profile.Strata.Drafting == "mtp") || strataFlagValue(launch.Args, "--vision") == "" || slices.Contains(launch.Args, "--pack") || slices.Contains(launch.Args, "--max-context") {
+					t.Fatalf("launch did not honor native drafting and vision settings: %s", rendered)
+				}
+			} else if slices.Contains(launch.Args, "--parallel") || slices.Contains(launch.Args, "--max-ctx") {
+				t.Fatalf("GGUF launch includes standalone engine flags: %s", rendered)
+			}
+		})
+	}
+}

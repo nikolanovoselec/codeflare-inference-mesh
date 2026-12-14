@@ -42,7 +42,7 @@ export const CLIENT_DRAWERS = `\
     const isDirectRuntime = isStrata || node.runtime === 'llamacpp' || metrics.runtimeKind === 'llamacpp' || node.runtime === 'vllm' || metrics.runtimeKind === 'vllm';
     const vram = nodeVramInfo(node);
     const vramValue = vram.totalMiB <= 0 ? 'not reported' : fmtVramTelemetry(node);
-    bodyEl.appendChild(drawerField('status', 'Status', nodeStatusText(node)));
+    bodyEl.appendChild(drawerField('status', 'Status', node.displayStatus || nodeStatusText(node)));
     const vramRow = drawerField('vram', 'VRAM', vramValue, vram.totalMiB > 0 ? (vram.usedMiB == null ? String(Math.round(vram.totalMiB)) : vram.usedMiB + '/' + Math.round(vram.totalMiB)) : '');
     vramRow.setAttribute('data-vram-source', vram.source);
     bodyEl.appendChild(vramRow);

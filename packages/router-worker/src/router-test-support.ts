@@ -15,6 +15,7 @@ import { expect } from 'vitest'
 export function makeMesh(capture: { request?: Request } = {}): Fetcher {
   return {
     fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'HEAD') return new Response(null, { status: 401, headers: { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff' } })
       capture.request = new Request(input, init)
       return new Response(JSON.stringify({ id: 'chatcmpl-test', model: 'upstream' }), {
         status: 200,

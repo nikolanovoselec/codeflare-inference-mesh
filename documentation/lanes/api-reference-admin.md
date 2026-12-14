@@ -251,7 +251,7 @@ POST /admin/playground/direct-chat
 
 ### POST /admin/playground/speed-test
 
-Runs a bounded synthetic prompt through the router's direct scheduling path and returns timing measurements for prompt ingestion and generation. When the caller holds the admin role, or calls the automation-keyed `POST /api/v1/speed-test` variant, the result is stored keyed by the resolved profile id so each model keeps its own latest Speed Test summary (rendered on its Overview mesh card); a read-only viewer receives the same measurement without updating the stored summary. This bypasses AI Gateway so the result isolates Worker → node-agent → runtime behavior. The synthetic prompt starts with a per-request nonce so raw ingestion is not dominated by prompt-cache reuse.
+An ordinary Speed Test runs a bounded synthetic prompt through the router's direct scheduling path and returns timing measurements for prompt ingestion and generation. When the caller holds the admin role, or calls the automation-keyed `POST /api/v1/speed-test` variant, the result is stored keyed by the resolved profile id so each model keeps its own latest Speed Test summary (rendered on its Overview mesh card); a read-only viewer receives the same measurement without updating the stored summary. A result with `timedOut: true` is partial and is never stored. This bypasses AI Gateway so the result isolates Worker → node-agent → runtime behavior. The synthetic prompt starts with a per-request nonce so raw ingestion is not dominated by prompt-cache reuse.
 
 ```http
 POST /admin/playground/speed-test
@@ -261,13 +261,17 @@ POST /admin/playground/speed-test
 
 **Origin check:** Conditional for Access-backed mutations; requires same-origin `Origin`/`Referer` or `Sec-Fetch-Site: same-origin` / `none`. Bearer paths are exempt.
 
-**Request body:** Optional JSON body. `model` selects the callable model and defaults to `codeflare-mesh`. `promptTokens` bounds the synthetic prompt size from `64` to `8192` tokens and defaults to `2048`. `maxTokens` bounds generated output from `16` to `512` tokens and defaults to `160`.
+**Request body:** Without `longContext`, the ordinary test accepts an optional JSON body. `model` selects the callable model and defaults to `codeflare-mesh`. `promptTokens` bounds the synthetic prompt size from `64` to `8192` tokens and defaults to `2048`. `maxTokens` bounds generated output from `16` to `512` tokens and defaults to `160`.
+
+The Playground’s **Long-context test** uses the [shared long-context options, admission rules and response format](api-reference.md#long-context-speed-test), without updating ordinary history. Calibrate with one stream before selecting four. This console route uses console credentials, not an automation key: an invalid console session or failed origin check returns `401`, and a verified read-only viewer requesting long-context mode receives `403 forbidden`. Viewers can still run the ordinary Speed Test.
 
 **Response**
 
+Ordinary Speed Test:
+
 | Status | Outcome | Body |
 | --- | --- | --- |
-| `200` | Speed test completed. | `{ model, nodeId?, cacheTokens?, promptChars, requestedPromptTokens, requestedMaxTokens, timingsMs, tokens, throughput, chunks, outputChars, usage, upstreamTimings }`. `timingsMs` is end-to-end wall-clock; `throughput` prefers llama.cpp upstream timing fields when present (`upstreamTimings.prompt_per_second` / `predicted_per_second`) and otherwise falls back to wall-clock estimates. |
+| `200` | Speed test result, partial if the deadline elapsed. | `{ model, nodeId?, cacheTokens?, promptChars, requestedPromptTokens, requestedMaxTokens, timingsMs, tokens, throughput, chunks, outputChars, usage, upstreamTimings, timedOut }`. `timingsMs` is end-to-end wall-clock; Each `throughput` rate uses the reported upstream rate (`prompt_per_second` or `predicted_per_second`), then derives from the corresponding positive upstream duration (`prompt_ms` or `predicted_ms`), then falls back to router wall-clock timing. |
 | `401` | No valid console role resolved for the caller. | Error object. |
 | `404` | No profile matched the model. | `{ "error": "no-profile", "requestId": string }` |
 | `502` | The selected node could not be reached over Mesh transport. | `{ "error": "node_unreachable", "requestId": string }` |

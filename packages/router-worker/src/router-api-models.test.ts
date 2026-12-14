@@ -501,7 +501,7 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
     expect(reset.status).toBe(200)
     const { model: restored } = await reset.json() as { model: { contextWindow: number; strata: { prefill?: number } } }
     expect(restored.contextWindow).toBe(0)
-    expect(restored.strata).not.toHaveProperty('prefill')
+    expect(restored.strata).toHaveProperty('prefill', 1024)
   })
 
   it('REQ-RUN-026: creates an inactive single-machine profile and returns the resolved Qwen4 GGUF defaults', async () => {
@@ -575,6 +575,59 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
     const reset = await config(model.id, { strata: { kv: null } })
     expect(reset.status).toBe(200)
     expect(await reset.json()).toMatchObject({ model: { strata: { kv: 'int8', parallel: 3 } } })
+  })
+
+  it('REQ-RUN-032: prefills benchmarked Qwen4 settings without overriding saved choices', async () => {
+    const { create, config } = await setup()
+    const unbound = await create({ modelRef: 'nokeepai/Qwen4-35B-A3B-Unbound-GGUF:IQ4_XS' })
+    expect(unbound).toMatchObject({ strata: { prefill: 1024, drafting: 'auto', kv: 'int8' } })
+    const changed = await config(unbound.id, { strata: { prefill: 2048, drafting: 'dflash2' } })
+    expect(changed.status).toBe(200)
+    const omitted = await config(unbound.id, { name: 'Unbound override' })
+    expect(omitted.status).toBe(200)
+    expect(await omitted.json()).toMatchObject({ model: { strata: { prefill: 2048, drafting: 'dflash2' } } })
+    const reset = await config(unbound.id, { strata: { prefill: null, drafting: null } })
+    expect(reset.status).toBe(200)
+    expect(await reset.json()).toMatchObject({ model: { strata: { prefill: 1024, drafting: 'auto' } } })
+    expect(await create({ modelRef: 'qwen4-35b-a3b:Compact' })).toMatchObject({ strata: { prefill: 1024, drafting: 'auto', kv: 'int8' } })
+    expect(await create()).toMatchObject({ strata: { prefill: 1024, drafting: 'auto' } })
+  })
+
+  it('REQ-RUN-032: preserves omitted legacy native prefill until an explicit reset', async () => {
+    const { create, config, store } = await setup()
+    const { id } = await create({ modelRef: 'qwen4-35b-a3b:Compact' })
+    const saved = (await store.listProfiles()).find(profile => profile.id === id)!
+    const { prefill: _prefill, ...legacySettings } = saved.strata!
+    expect(await store.setProfileIfCurrent({ ...saved, strata: legacySettings }, saved)).toBe(true)
+    expect((await config(id, { name: 'Legacy native profile' })).status).toBe(200)
+    const renamed = (await store.listProfiles()).find(profile => profile.id === id)!
+    expect(renamed.displayName).toBe('Legacy native profile')
+    expect(renamed.strata).not.toHaveProperty('prefill')
+    expect((await config(id, { strata: { prefill: null } })).status).toBe(200)
+    expect((await store.listProfiles()).find(profile => profile.id === id)?.strata).toHaveProperty('prefill', 1024)
+  })
+
+  it('REQ-RUN-032: drops inapplicable native defaults but rejects incompatible overrides on a source change', async () => {
+    const { create, config } = await setup()
+    const compact = await create({ modelRef: 'qwen4-35b-a3b:Compact' })
+    const modelRef = 'qwen:IQ2_XS'
+    expect((await config(compact.id, { strata: { prefill: 2048 } })).status).toBe(200)
+    expect(await (await config(compact.id, { modelRef })).json()).toMatchObject({ error: 'invalid_prefill' })
+    expect((await config(compact.id, { strata: { prefill: null } })).status).toBe(200)
+    const moved = await config(compact.id, { modelRef })
+    expect(moved.status).toBe(200)
+    const { model } = await moved.json() as { model: { strata: Record<string, unknown> } }
+    expect(model.strata).toMatchObject({ modelRef, kv: 'int8' })
+    expect(model.strata).not.toHaveProperty('prefill')
+
+    const atomic = await setup()
+    const override = await atomic.create({ modelRef: 'qwen4-35b-a3b:Compact', strata: { prefill: 2048 } })
+    expect((await atomic.list()).find(profile => profile.id === override.id)?.strata).toHaveProperty('prefill', 2048)
+    const cleared = await atomic.config(override.id, { modelRef, strata: { prefill: null } })
+    expect(cleared.status).toBe(200)
+    const result = (await atomic.list()).find(profile => profile.id === override.id)
+    expect(result?.strata).toMatchObject({ modelRef, kv: 'int8' })
+    expect(result?.strata).not.toHaveProperty('prefill')
   })
 
   it('REQ-RUN-026: applies explicit settings on create and resolves the remaining defaults', async () => {
@@ -715,6 +768,43 @@ describe.each(['API', 'console'] as const)('Strata model mutations through the %
     expect((await add({ modelRef: 'qwen:IQ2_XS', strata: { contextWindow: 262145 } })).status).toBe(400)
     expect((await add({ modelRef: 'qwen:IQ2_XS', strata: { prefill: 512 } })).status).toBe(400)
     expect(await create({ modelRef: 'qwen:IQ2_XS', strata: { contextWindow: 262144, vision: 'cpu', visionTokens: 300 } })).toMatchObject({ strata: { contextWindow: 262144, visionTokens: 300 } })
+  })
+
+  it('REQ-RUN-031: joint prefill is opt-in and limited to four-slot INT8 Compact', async () => {
+    const { add, create, config, list } = await setup()
+    const compact = await create({ modelRef: 'qwen4-35b-a3b:Compact', strata: { parallel: 4, kv: 'int8' } })
+    const saved = async () => (await list()).find(model => model.id === compact.id)?.strata
+    expect(await saved()).not.toHaveProperty('experimentalJointPrefill')
+    expect((await config(compact.id, { strata: { experimentalJointPrefill: 'true' } })).status).toBe(400)
+    expect((await add({ modelRef: 'qwen4-35b-a3b:Balanced', strata: { parallel: 4, kv: 'int8', experimentalJointPrefill: true } })).status).toBe(400)
+    expect((await config(compact.id, { strata: { experimentalJointPrefill: true } })).status).toBe(200)
+    expect(await saved()).toHaveProperty('experimentalJointPrefill', true)
+    expect((await config(compact.id, { strata: { parallel: 2 } })).status).toBe(400)
+    expect((await config(compact.id, { strata: { kv: 'fp16' } })).status).toBe(400)
+    expect((await config(compact.id, { name: 'Joint prefill experiment' })).status).toBe(200)
+    expect(await saved()).toHaveProperty('experimentalJointPrefill', true)
+    expect((await config(compact.id, { strata: { experimentalJointPrefill: false } })).status).toBe(200)
+    expect(await saved()).toHaveProperty('experimentalJointPrefill', false)
+    expect((await config(compact.id, { strata: { experimentalJointPrefill: true } })).status).toBe(200)
+    expect((await config(compact.id, { strata: { experimentalJointPrefill: null } })).status).toBe(200)
+    expect(await saved()).not.toHaveProperty('experimentalJointPrefill')
+  })
+
+  it.each(['inherited', 'explicit'] as const)('REQ-RUN-031: %s false does not block a compatible GGUF source change', async (mode) => {
+    const { create, config, list } = await setup()
+    const compact = await create({ modelRef: 'qwen4-35b-a3b:Compact', strata: { parallel: 4, kv: 'int8' } })
+    if (mode === 'inherited') {
+      expect((await config(compact.id, { strata: { experimentalJointPrefill: false } })).status).toBe(200)
+    }
+    const gguf = 'qwen4-35b-a3b:UD-IQ4_XS'
+    const edit = (value: object) => config(compact.id, { modelRef: gguf, strata: { parallel: 1, ...value } })
+    for (const invalid of [true, 'false']) {
+      expect((await edit({ experimentalJointPrefill: invalid })).status).toBe(400)
+    }
+    expect((await edit(mode === 'explicit' ? { experimentalJointPrefill: false } : {})).status).toBe(200)
+    const saved = (await list()).find(model => model.id === compact.id)
+    expect(saved).toMatchObject({ modelRef: gguf, strata: { modelRef: gguf, parallel: 1 } })
+    expect(saved?.strata).not.toHaveProperty('experimentalJointPrefill')
   })
 
   it('REQ-RUN-026: does not carry saved artifact paths and revision to a different source without explicit edits', async () => {

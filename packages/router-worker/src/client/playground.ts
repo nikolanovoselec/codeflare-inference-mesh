@@ -137,9 +137,13 @@ export const CLIENT_PLAYGROUND = `\
     // mesh's models while holding no stage, so a ready/running runtime or an actual
     // split-stage assignment must corroborate the claim.
     const metrics = node.metrics || {};
+    if (node.displayStatus && node.displayStatus !== 'Serving') return false;
+    if (metrics.runtimeState === 'stopped' || metrics.runtimeState === 'failed' || metrics.runtimeState === 'dependency-missing') return false;
     if (profile.runtime === 'strata') return node.displayStatus === 'Serving' && node.runtime === 'strata' && metrics.loadedProfileId === profile.id;
-    const corroborated = metrics.runtimeState === 'ready' || metrics.runtimeState === 'running' || (metrics.stageCount || 0) > 0;
+    // Current projections already corroborate runtime or owned-stage readiness.
+    const corroborated = node.displayStatus === 'Serving' || metrics.runtimeState === 'ready' || metrics.runtimeState === 'running' || (metrics.stageCount || 0) > 0;
     return node.status === 'online' && !node.deactivated
+      && (node.meshId || 'default') === (profile.meshId || 'default')
       && Array.isArray(node.activeProfileIds) && node.activeProfileIds.indexOf(profile.id) >= 0
       && Array.isArray(metrics.readyModels) && metrics.readyModels.indexOf(profile.upstreamModel) >= 0
       && corroborated;

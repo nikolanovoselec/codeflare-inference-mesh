@@ -7,7 +7,7 @@ import { nodeMeshId } from '../profiles'
 import { membershipGeneration, type NodeRecord } from '../types'
 import { removeNodeMeshTokens } from '../mesh-state'
 import type { RouterDeps } from '../deps'
-import { toApiNode } from './status'
+import { observeNodeStatuses, toApiNode } from './status'
 
 // handleNodeRevoke removes a machine outright: it revokes the node's credentials
 // and mesh tokens (so a still-running agent is rejected on its next heartbeat and
@@ -92,8 +92,14 @@ export async function handleApiNodeList(deps: RouterDeps, url: URL, requestId: s
   const page = nodes.slice(0, limit)
   const nextCursor = nodes.length > limit ? page[page.length - 1]!.id : null
   const runtimeVersions = await desiredRuntimeVersions(deps.store)
-  const readiness = page.some((node) => node.runtime === 'strata') ? { profiles: await deps.store.listProfiles(), now, env: deps.env } : undefined
-  return json({ nodes: page.map((node) => toApiNode(node, runtimeVersions, readiness)), nextCursor }, 200, requestId)
+  const readiness = { profiles: page.some((node) => node.runtime === 'strata') ? await deps.store.listProfiles() : [], now, env: deps.env }
+  const fullFleet = !statusFilter && !query && !cursor && nextCursor === null
+  const subsetKey = !fullFleet && page.length > 1 ? JSON.stringify([statusFilter, query, cursor, limit]) : undefined
+  const observation = await observeNodeStatuses(deps, page, readiness, fullFleet, subsetKey)
+  try {
+    const statuses = observation.project()
+    return json({ nodes: page.map((node) => toApiNode(node, runtimeVersions, readiness, statuses.get(node.id)!)), nextCursor }, 200, requestId)
+  } finally { observation.release() }
 }
 
 export async function handleApiNodeGet(deps: RouterDeps, url: URL, requestId: string, now: number): Promise<Response> {
@@ -105,8 +111,11 @@ export async function handleApiNodeGet(deps: RouterDeps, url: URL, requestId: st
 
 async function apiNodeWithReadiness(deps: RouterDeps, node: NodeRecord, now: number) {
   const runtimeVersions = await desiredRuntimeVersions(deps.store)
-  const readiness = node.runtime === 'strata' ? { profiles: await deps.store.listProfiles(), now, env: deps.env } : undefined
-  return toApiNode(node, runtimeVersions, readiness)
+  const readiness = { profiles: node.runtime === 'strata' ? await deps.store.listProfiles() : [], now, env: deps.env }
+  const observation = await observeNodeStatuses(deps, [node], readiness, false)
+  try {
+    return toApiNode(node, runtimeVersions, readiness, observation.project().get(node.id)!)
+  } finally { observation.release() }
 }
 
 /** Decommission a node: revoke it and its node/mesh tokens so it must re-enroll. */
