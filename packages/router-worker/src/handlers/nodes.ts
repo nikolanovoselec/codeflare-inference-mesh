@@ -7,7 +7,7 @@ import { nodeMeshId } from '../profiles'
 import { membershipGeneration, type NodeRecord } from '../types'
 import { removeNodeMeshTokens } from '../mesh-state'
 import type { RouterDeps } from '../deps'
-import { observeNodeStatuses, toApiNode } from './status'
+import { observeNodeStatuses, toApiNode, unobservedNodeDisplayStatus } from './status'
 import { materializeNode } from '../store'
 
 // handleNodeRevoke removes a machine outright: it revokes the node's credentials
@@ -87,20 +87,26 @@ export async function handleApiNodeList(deps: RouterDeps, url: URL, requestId: s
   const limit = Number.isFinite(limitParam) && limitParam > 0 ? Math.min(Math.floor(limitParam), 1000) : 100
   const cursor = url.searchParams.get('cursor') ?? ''
   let nodes = [...await deps.store.listNodes(now)].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-  if (statusFilter) nodes = nodes.filter((node) => node.status === statusFilter)
   if (query.length > 0) nodes = nodes.filter((node) => node.id.toLowerCase().includes(query) || node.displayName.toLowerCase().includes(query))
   if (cursor) nodes = nodes.filter((node) => node.id > cursor)
-  const page = nodes.slice(0, limit)
-  const nextCursor = nodes.length > limit ? page[page.length - 1]!.id : null
+  const matchingAt = (at: number) => nodes.map(node => materializeNode(node, at))
+    .filter(node => !statusFilter || node.status === statusFilter)
   const runtimeVersions = await desiredRuntimeVersions(deps.store)
-  const readiness = { profiles: page.some((node) => node.runtime === 'strata') ? await deps.store.listProfiles() : [], now }
-  const fullFleet = !statusFilter && !query && !cursor && nextCursor === null
+  const profiles = nodes.some(node => node.runtime === 'strata') ? await deps.store.listProfiles() : []
+  const initial = matchingAt((deps.now ?? Date.now)())
+  const page = initial.slice(0, limit)
+  const readiness = { profiles, now }
+  const fullFleet = !statusFilter && !query && !cursor && initial.length <= limit
   const subsetKey = !fullFleet && page.length > 1 ? JSON.stringify([statusFilter, query, cursor, limit]) : undefined
   const observation = await observeNodeStatuses(deps, page, readiness, fullFleet, subsetKey)
   try {
     const projectedAt = (deps.now ?? Date.now)()
     const statuses = observation.project(projectedAt)
-    return json({ nodes: page.map((node) => toApiNode(materializeNode(node, projectedAt), runtimeVersions, projectedAt, statuses.get(node.id)!)), nextCursor }, 200, requestId)
+    const matching = matchingAt(projectedAt)
+    const finalPage = matching.slice(0, limit)
+    const nextCursor = matching.length > limit ? finalPage[finalPage.length - 1]!.id : null
+    return json({ nodes: finalPage.map(node => toApiNode(node, runtimeVersions, projectedAt,
+      statuses.get(node.id) ?? unobservedNodeDisplayStatus(node, { profiles, now: projectedAt }, deps.env))), nextCursor }, 200, requestId)
   } finally { observation.release() }
 }
 

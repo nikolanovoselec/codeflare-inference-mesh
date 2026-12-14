@@ -12,7 +12,7 @@ import { nodeMeshId, profileMeshId } from '../profiles'
 import { redactSecrets } from '../auth'
 import type { RouterDeps } from '../deps'
 import { toApiModel } from './models'
-import { directNodeReportsReady, isDirectEligible, meshUrl } from '../scheduler'
+import { directNodeReportsReady, isDirectEligible, isSafeMeshTarget, meshUrl } from '../scheduler'
 import { materializeNode } from '../store'
 import { type ConsoleRole } from '../auth-gates'
 
@@ -133,6 +133,13 @@ function nodeDisplayStatus(node: NodeRecord, readiness: NodeReadiness): string {
   if (serving) return 'Serving'
   if (runtimeState === 'downloading' || runtimeState === 'starting' || runtimeState === 'loading' || metrics?.apiReady === true || metrics?.consoleReady === true) return 'Preparing'
   return 'Disconnected'
+}
+
+// A replacement row can enter a filtered page after heartbeat expiry without being probed.
+export function unobservedNodeDisplayStatus(node: NodeRecord, readiness: NodeReadiness, env: RouterDeps['env']): string {
+  const status = nodeDisplayStatus(node, readiness)
+  if (status !== 'Serving') return status
+  return isSafeMeshTarget(node.meshIp, node.inferencePort, env) ? 'Preparing' : 'Disconnected'
 }
 
 const MAX_PARALLEL_NODE_PROBES = 6
@@ -304,7 +311,7 @@ function profileReadiness(profiles: readonly ModelProfile[], nodes: readonly Nod
   return profiles.map((profile) => {
     // Readiness counts only same-group machines (REQ-SCH-006): a reassigned node
     // still self-reporting the profile id must not count toward another mesh.
-    const matching = nodes.filter((node) => nodeMeshId(node) === profileMeshId(profile) && node.activeProfileIds.includes(profile.id))
+    const matching = nodes.filter((node) => node.status !== 'offline' && nodeMeshId(node) === profileMeshId(profile) && node.activeProfileIds.includes(profile.id))
     const readyNodes = matching.filter((node) => statuses.get(node.id) === 'Serving' && nodeReadyForProfile(node, profile, now, env))
     const ready = readyNodes.length
     const readyIds = new Set(readyNodes.map((node) => node.id))

@@ -695,12 +695,17 @@ describe('multi-mesh machine groups', () => {
     } } as Fetcher })
     const token = await mintKey(router)
     await store.upsertNode(nodeFixture())
+    for (const runtimeState of ['starting', 'failed']) {
+      await store.upsertNode(nodeFixture({ id: `stale-${runtimeState}`, metrics: { runtimeState, activeRequests: 0 } }))
+    }
     const response = await router(new Request(`https://router.test${path}`, { headers: bearer(path === '/admin/status' ? 'admin-secret' : token) }))
-    const body = await response.json() as { details?: unknown }
+    const body = await response.json() as { details?: { nodes: unknown[] }; nodes: unknown }
     expect(body.details ?? body).toMatchObject({
-      nodes: [expect.objectContaining({ id: 'node-a', status: 'offline', displayStatus: 'Offline' })],
-      profileReadiness: expect.arrayContaining([expect.objectContaining({ profileId: 'mesh-smoke-qwen25-1.5b', ready: 0 })])
+      profileReadiness: expect.arrayContaining([expect.objectContaining({ profileId: 'mesh-smoke-qwen25-1.5b', ready: 0, downloading: 0, failed: 0 })])
     })
+    for (const id of ['node-a', 'stale-starting', 'stale-failed']) {
+      expect(body.details?.nodes ?? body.nodes).toContainEqual(expect.objectContaining({ id, status: 'offline', displayStatus: 'Offline' }))
+    }
     if (body.details) expect(body).toMatchObject({ nodes: { online: 0 } })
   })
 

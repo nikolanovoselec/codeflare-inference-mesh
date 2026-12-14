@@ -3,7 +3,7 @@ import { buildCustomProfile } from './profiles'
 import { bearer, mintKey, routerFixture } from './router-test-support'
 import { nodeFixture } from './test-helpers'
 
-type Evidence = { strataTiming?: unknown; reasoningOnly?: boolean; contentOverflow?: 'content' | 'mixed' | 'empty-content' | 'carried-reasoning'; finalizationDelayMs?: number; timingFrames?: readonly Record<string, number>[]; singleContent?: boolean; promptRate?: number; legacyAdmission?: boolean; generationRate?: number;  earlyDone?: boolean; earlierCache?: number; quiet?: boolean; crossing?: boolean;  noDone?: boolean; noUsage?: boolean; completion?: number; cache?: unknown; timingCache?: unknown; oversized?: boolean; disconnect?: boolean; denied?: boolean }
+type Evidence = { waitForAbort?: boolean; strataTiming?: unknown; reasoningOnly?: boolean; contentOverflow?: 'content' | 'mixed' | 'empty-content' | 'carried-reasoning'; finalizationDelayMs?: number; timingFrames?: readonly Record<string, number>[]; singleContent?: boolean; promptRate?: number; legacyAdmission?: boolean; generationRate?: number;  earlyDone?: boolean; earlierCache?: number; quiet?: boolean; crossing?: boolean;  noDone?: boolean; noUsage?: boolean; completion?: number; cache?: unknown; timingCache?: unknown; oversized?: boolean; disconnect?: boolean; denied?: boolean }
 
 async function fixture(promptTokens = 262144, complete = true, busy = false, overlap = true, evidence: Evidence = {}) {
   const model = 'qwen4-35b-a3b-compact'
@@ -11,6 +11,7 @@ async function fixture(promptTokens = 262144, complete = true, busy = false, ove
   const forwarded: { prompt: string; maxTokens: number }[] = []
   const encoder = new TextEncoder()
   const sse = (v: unknown) => encoder.encode(`data: ${JSON.stringify(v)}\n\n`)
+  const upstreamAborted = new Set<number>()
   let expectedDispatches = 0
   let allDispatched = Promise.resolve()
   let dispatchReady: (() => void) | undefined
@@ -36,6 +37,14 @@ async function fixture(promptTokens = 262144, complete = true, busy = false, ove
       const body = JSON.parse(String(init.body))
       forwarded.push({ prompt: body.messages[0].content, maxTokens: body.max_tokens })
       if (forwarded.length === expectedDispatches) dispatchReady?.()
+      if (evidence.waitForAbort) {
+        const stream = forwarded.length
+        return new Response(new ReadableStream<Uint8Array>({ start(controller) {
+          const abort = () => { upstreamAborted.add(stream); controller.error(init.signal?.reason) }
+          if (init.signal?.aborted) abort()
+          else init.signal?.addEventListener('abort', abort, { once: true })
+        } }))
+      }
       const firstStream = forwarded.length === 1
       const offset = overlap ? 0 : (forwarded.length - 1) * 40
       const timers: ReturnType<typeof setTimeout>[] = []
@@ -92,12 +101,27 @@ async function fixture(promptTokens = 262144, complete = true, busy = false, ove
   await store.upsertNode(nodeFixture({ runtime: 'strata', runtimeModel: profile.upstreamModel, publicModels: profile.publicAliases, activeProfileIds: [profile.id], metrics: { runtimeKind: 'strata', runtimeState: 'ready', activeRequests: busy ? 1 : 0, apiReady: true, loadedProfileId: profile.id, loadedProfileVersion: 22, platform: 'linux', cudaAvailable: true, readyModels: [profile.upstreamModel], strataContextWindow: 280576 } }))
   const key = await mintKey(router)
   const test = (longContext: unknown, token = key.token, path = '/api/v1/speed-test') => router(new Request(`https://router.test${path}`, { method: 'POST', headers: { ...bearer(token), 'content-type': 'application/json' }, body: JSON.stringify({ model, longContext }) }))
-  return { forwarded, admissions, test, store }
+  return { forwarded, admissions, test, store, upstreamAborted, dispatched: () => allDispatched }
 }
 
 const options = { promptChars: 1_760_000, streams: 4 }
 
 describe('long-context speed test', () => {
+  it('REQ-API-009 cancelling the admitted response aborts all streams and releases its reservation', async () => {
+    const { test, dispatched, upstreamAborted, admissions } = await fixture(262144, true, false, true, { waitForAbort: true })
+    const response = await test(options)
+    expect(response.status).toBe(200)
+    const reader = response.body!.getReader()
+    expect((await reader.read()).done).toBe(false)
+    await dispatched()
+    await reader.cancel()
+    expect([...upstreamAborted].sort()).toEqual([1, 2, 3, 4])
+    expect(admissions).toEqual([
+      { method: 'PUT', id: expect.any(String) },
+      { method: 'DELETE', id: admissions[0]?.id }
+    ])
+  })
+
   it('REQ-API-009 rejects unsafe long-context submissions before inference', async () => {
     const { test, forwarded } = await fixture(262144, true, true)
     expect((await test(options, 'provider-secret')).status).toBe(401)

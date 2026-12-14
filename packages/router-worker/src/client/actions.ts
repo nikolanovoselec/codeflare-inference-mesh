@@ -479,17 +479,21 @@ export const CLIENT_ACTIONS = `\
       if (playgroundController) playgroundController.abort();
       const controller = new AbortController();
       playgroundController = controller;
-      setOutput(out, 'Running long-context test. It can take up to 15 minutes.');
+      const runningMessage = 'Running long-context test. It can take up to 15 minutes.';
+      setOutput(out, runningMessage);
+      const showStopped = () => {
+        const output = byId(out);
+        if (output && output.textContent === runningMessage) setOutput(out, 'Long-context test stopped.');
+      };
+      controller.signal.addEventListener('abort', showStopped, { once: true });
       try {
         const result = await request(config.playground.speedPath, { method: 'POST', headers: headers(true), body: JSON.stringify({ model, longContext: { promptChars, streams } }), signal: controller.signal });
         if (!controller.signal.aborted) setOutput(out, result);
       } catch (error) {
         if (!controller.signal.aborted) throw error;
       } finally {
-        if (playgroundController === controller) {
-          playgroundController = null;
-          if (controller.signal.aborted) setOutput(out, 'Long-context test stopped.');
-        }
+        controller.signal.removeEventListener('abort', showStopped);
+        if (playgroundController === controller) playgroundController = null;
       }
   });
   // What the playground is about to send, or null once the reason it cannot has been shown.

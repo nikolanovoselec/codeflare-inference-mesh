@@ -139,7 +139,7 @@ describe('dashboard throughput trace and playground contracts', () => {
     expect(JSON.parse(harness.byId(ADMIN_UI_PLAYGROUND.speedOutputId).textContent)).toEqual(result)
   })
 
-  it('REQ-ADM-034 Stop cancels a pending long-context test', async () => {
+  it.each(['Stop', 'Send'])('REQ-ADM-034 %s cancels a pending long-context test', async action => {
     let started!: () => void
     const pending = new Promise<void>(resolve => { started = resolve })
     let finish!: () => void
@@ -157,7 +157,13 @@ describe('dashboard throughput trace and playground contracts', () => {
     harness.byId('playground-long-streams').value = '4'
     const run = harness.clickAction(ADMIN_UI_PLAYGROUND.longAction, { out: ADMIN_UI_PLAYGROUND.speedOutputId })
     await pending
-    try { await harness.clickAction(ADMIN_UI_PLAYGROUND.stopAction) } finally { finish(); await run }
+    try {
+      if (action === 'Stop') await harness.clickAction(ADMIN_UI_PLAYGROUND.stopAction)
+      else {
+        harness.byId(ADMIN_UI_PLAYGROUND.promptId).value = 'hello'
+        await harness.clickAction(ADMIN_UI_PLAYGROUND.sendAction, { out: ADMIN_UI_PLAYGROUND.outputId })
+      }
+    } finally { finish(); await run }
     expect(aborted).toBe(true)
     expect(harness.byId(ADMIN_UI_PLAYGROUND.speedOutputId).textContent).toBe('Long-context test stopped.')
   })

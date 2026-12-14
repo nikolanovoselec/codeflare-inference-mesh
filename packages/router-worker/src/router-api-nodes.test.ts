@@ -284,6 +284,22 @@ describe('control-plane API: node listing and lifecycle', () => {
     expect(bySearch.nodes.map((node) => node.id)).toEqual(['node-fresh'])
   })
 
+  it('REQ-API-012 filters and pages on the heartbeat status at projection time', async () => {
+    const start = 1_700_000_000_000 + 45_000
+    let now = start
+    const transport = makeMesh()
+    const { router, store } = routerFixture({ now: () => now, mesh: { fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+      now = start + 1
+      return transport.fetch(input, init)
+    } } as Fetcher })
+    const key = await mintKey(router)
+    await store.upsertNode(nodeFixture({ id: 'a-expiring' }))
+    await store.upsertNode(nodeFixture({ id: 'b-live', lastSeenAt: start }))
+    const list = async (status: string) => await (await router(new Request(`https://router.test/api/v1/nodes?status=${status}&limit=1`, { headers: bearer(key.token) }))).json()
+    expect(await list('online')).toMatchObject({ nodes: [{ id: 'b-live', status: 'online', displayStatus: 'Preparing' }], nextCursor: null })
+    expect(await list('offline')).toMatchObject({ nodes: [{ id: 'a-expiring', status: 'offline', displayStatus: 'Offline' }], nextCursor: null })
+  })
+
   it('REQ-API-012 paginates the node list by id cursor', async () => {
     const { router, store } = routerFixture()
     const key = await mintKey(router)
