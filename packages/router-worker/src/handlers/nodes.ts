@@ -93,7 +93,7 @@ export async function handleApiNodeList(deps: RouterDeps, url: URL, requestId: s
   const nextCursor = nodes.length > limit ? page[page.length - 1]!.id : null
   const runtimeVersions = await desiredRuntimeVersions(deps.store)
   const readiness = { profiles: page.some((node) => node.runtime === 'strata') ? await deps.store.listProfiles() : [], now, env: deps.env }
-  const statuses = await observeNodeStatuses(deps, page, readiness)
+  const statuses = await observeNodeStatuses(deps, page, readiness, !statusFilter && !query && !cursor && nextCursor === null)
   return json({ nodes: page.map((node) => toApiNode(node, runtimeVersions, readiness, statuses.get(node.id)!)), nextCursor }, 200, requestId)
 }
 
@@ -107,7 +107,7 @@ export async function handleApiNodeGet(deps: RouterDeps, url: URL, requestId: st
 async function apiNodeWithReadiness(deps: RouterDeps, node: NodeRecord, now: number) {
   const runtimeVersions = await desiredRuntimeVersions(deps.store)
   const readiness = { profiles: node.runtime === 'strata' ? await deps.store.listProfiles() : [], now, env: deps.env }
-  const statuses = await observeNodeStatuses(deps, [node], readiness)
+  const statuses = await observeNodeStatuses(deps, [node], readiness, false)
   return toApiNode(node, runtimeVersions, readiness, statuses.get(node.id)!)
 }
 

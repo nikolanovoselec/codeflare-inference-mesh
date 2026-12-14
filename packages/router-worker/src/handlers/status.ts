@@ -4,7 +4,7 @@ import { desiredRuntimeVersions, type RuntimeBinaryVersions } from '../runtime-v
 import { desiredRuntimeVersionsPayload, validStrataDecodeSamples } from './node-protocol'
 import { json, readJson } from '../http'
 import { listMeshes } from '../meshes'
-import { meshHealth } from '../mesh-state'
+import { meshHealth, reportedStageAssignments } from '../mesh-state'
 import { meshSummary } from './meshes'
 import { membershipGeneration, type ModelProfile, type NodeRecord } from '../types'
 import { newestSpeedTest, storedSpeedTests } from '../speed-test'
@@ -64,7 +64,7 @@ export async function handleAdminStatus(deps: RouterDeps, requestId: string, now
   const lastSpeedTests = await storedSpeedTests(deps.store)
   const lastSpeedTest = newestSpeedTest(lastSpeedTests)
   const readiness = { profiles, now, env: deps.env }
-  const statuses = await observeNodeStatuses(deps, nodes, readiness)
+  const statuses = await observeNodeStatuses(deps, nodes, readiness, true)
   const statusNodes = nodes.map((node) => {
     const { metrics, ...other } = node
     const { strataDecodeSamples: _decodeSamples, ...consoleMetrics } = metrics ?? {}
@@ -119,10 +119,9 @@ function nodeDisplayStatus(node: NodeRecord, readiness: NodeReadiness): string {
   const serving = node.runtime === 'strata'
     ? readiness.profiles.some((profile) => profile.runtime === 'strata' && profile.id === metrics?.loadedProfileId && nodeReadyForProfile(node, profile, readiness.now, readiness.env))
     : ((metrics?.readyModels?.length ?? 0) > 0 && (runtimeState === 'ready' || runtimeState === 'running'))
-    || (metrics?.apiReady === true && metrics.consoleReady === true && (
-      (metrics.stageCount ?? 0) > 0 || (node.runtime === 'meshllm' && metrics.stageAssignments?.some(stage =>
-        stage.state === 'ready' && (stage.nodeId === node.id || stage.nodeId === metrics.meshNodeId)))
-    ))
+    || (node.runtime === 'meshllm' && metrics?.apiReady === true && metrics.consoleReady === true &&
+      reportedStageAssignments(node).some(stage => stage.state === 'ready' && !!stage.nodeId?.trim() &&
+        (stage.nodeId === node.id || stage.nodeId === metrics.meshNodeId)))
   if (serving) return 'Serving'
   if (runtimeState === 'downloading' || runtimeState === 'starting' || runtimeState === 'loading' || metrics?.apiReady === true || metrics?.consoleReady === true) return 'Preparing'
   return 'Disconnected'
@@ -131,7 +130,9 @@ function nodeDisplayStatus(node: NodeRecord, readiness: NodeReadiness): string {
 const MAX_PARALLEL_NODE_PROBES = 6
 const MAX_NODE_PROBES_PER_READ = 24
 const NODE_PROBE_REFRESH_MS = 5_000
-const NODE_PROBE_FRESH_MS = 10_000
+const NODE_PROBE_FRESH_MS = 20_000
+const NODE_PROBE_TIMEOUT_MS = 1_500
+const NODE_PROBE_READ_BUDGET_MS = 1_800
 const MAX_NODE_OBSERVATIONS = 2_000
 
 type ReachabilityObservation = { attemptedAt: number; status: 'Serving' | 'Disconnected' }
@@ -143,7 +144,7 @@ type ReachabilityObserver = {
 // Keep only settled observations across requests; fetches belong to their initiating request.
 const reachabilityByEnvironment = new WeakMap<RouterDeps['env'], ReachabilityObserver>()
 
-export async function observeNodeStatuses(deps: RouterDeps, nodes: readonly NodeRecord[], readiness: NodeReadiness): Promise<ReadonlyMap<string, string>> {
+export async function observeNodeStatuses(deps: RouterDeps, nodes: readonly NodeRecord[], readiness: NodeReadiness, fullFleet: boolean): Promise<ReadonlyMap<string, string>> {
   const statuses = new Map<string, string>()
   const observer = reachabilityByEnvironment.get(deps.env) ?? { results: new Map<string, ReachabilityObservation>(), active: new Set<string>(), cursor: '' }
   reachabilityByEnvironment.set(deps.env, observer)
@@ -170,29 +171,37 @@ export async function observeNodeStatuses(deps: RouterDeps, nodes: readonly Node
   if (!candidates.length || observer.active.size >= MAX_PARALLEL_NODE_PROBES) return statuses
 
   // Rotate bulk reads by node ID, not cache contents; eviction cannot reset progress.
-  const cursor = observer.cursor
+  const cursor = fullFleet ? observer.cursor : ''
   candidates.sort((a, b) => Number(a.id <= cursor) - Number(b.id <= cursor) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-  const budget = AbortSignal.timeout(1_500)
+  const budget = AbortSignal.timeout(NODE_PROBE_READ_BUDGET_MS)
   const queue = candidates.values()
   let dispatched = 0
+  let lastDispatchedId: string | undefined
+  let firstCutShort: { order: number; previousCursor: string } | undefined
   await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL_NODE_PROBES - observer.active.size, candidates.length) }, async () => {
     while (!budget.aborted && dispatched < MAX_NODE_PROBES_PER_READ && observer.active.size < MAX_PARALLEL_NODE_PROBES) {
       const { value: candidate } = queue.next()
       if (!candidate) break
       const { id, key, url } = candidate
       if (observer.active.has(key) || (observer.results.get(key)?.attemptedAt ?? -Infinity) >= readiness.now) continue
-      dispatched++
+      const order = ++dispatched
+      const previousCursor = observer.cursor
       observer.active.add(key)
-      if (nodes.length > 1) observer.cursor = id
+      if (fullFleet) lastDispatchedId = observer.cursor = id
       let status: ReachabilityObservation['status'] = 'Disconnected'
+      const signal = AbortSignal.any([AbortSignal.timeout(NODE_PROBE_TIMEOUT_MS), budget])
       try {
         // The agent rejects this unauthenticated HEAD before reaching the runtime.
-        const response = await deps.mesh.fetch(url, { method: 'HEAD', redirect: 'manual', signal: budget })
+        const response = await deps.mesh.fetch(url, { method: 'HEAD', redirect: 'manual', signal })
         if (response.status === 401 && response.headers.get('x-content-type-options') === 'nosniff' &&
           response.headers.get('content-type') === 'text/plain; charset=utf-8') status = 'Serving'
         await response.body?.cancel()
       } catch {
-        // A failed observation affects only this node.
+        // A cut-short probe is not negative evidence; keep the prior verdict if fresh.
+        if (budget.aborted && signal.reason === budget.reason) {
+          if (!firstCutShort || order < firstCutShort.order) firstCutShort = { order, previousCursor }
+          continue
+        }
       } finally {
         observer.active.delete(key)
       }
@@ -202,6 +211,8 @@ export async function observeNodeStatuses(deps: RouterDeps, nodes: readonly Node
       statuses.set(id, status)
     }
   }))
+  // Retry a truncated tail first on the next fleet read, without undoing another read’s progress.
+  if (fullFleet && firstCutShort && observer.cursor === lastDispatchedId) observer.cursor = firstCutShort.previousCursor
   return statuses
 }
 
@@ -265,7 +276,7 @@ export async function handleApiStatus(request: Request, deps: RouterDeps, reques
   const lastSpeedTests = await storedSpeedTests(deps.store)
   const lastSpeedTest = newestSpeedTest(lastSpeedTests)
   const readiness = { profiles, now, env: deps.env }
-  const statuses = detailed ? await observeNodeStatuses(deps, nodes, readiness) : new Map<string, string>()
+  const statuses = detailed ? await observeNodeStatuses(deps, nodes, readiness, true) : new Map<string, string>()
   const runtimeInstalls = nodes.map((node) => ({ nodeId: node.id, ...runtimeBinaryStatus(node, runtimeVersions) }))
   return json({
     generatedAt: now,

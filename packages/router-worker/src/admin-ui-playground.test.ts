@@ -469,6 +469,16 @@ describe('dashboard throughput trace and playground contracts', () => {
     }
   })
 
+  it('REQ-ADM-039 counts the router-confirmed split owner for its adopted model only', async () => {
+    const profile = { id: 'split', runtime: 'meshllm', displayName: 'Split', upstreamModel: 'split-model', publicAliases: ['codeflare-mesh'], active: true, meshllm: { split: true } }
+    const owner = { id: 'owner', status: 'online', displayStatus: 'Serving', activeProfileIds: ['split'], metrics: { runtimeState: 'starting', apiReady: true, consoleReady: true, readyModels: ['split-model'], stageAssignments: [{ nodeId: 'owner', stageIndex: 0, layerStart: 0, layerEnd: 15, state: 'ready' }] } }
+    const nodes = [owner, { ...owner, id: 'foreign', displayStatus: 'Preparing' }, { ...owner, id: 'catalog-only', displayStatus: 'Preparing', metrics: { ...owner.metrics, stageAssignments: [] } }, { ...owner, id: 'another-model', metrics: { ...owner.metrics, readyModels: ['other'] } }]
+    const meshes = [{ id: 'default', name: 'Default', alias: 'codeflare-mesh', machineCount: nodes.length, modelCount: 1 }]
+    const harness = await dashboardHarness({ status: statusFixture({ nodes, meshes, profiles: [profile] }) })
+    const card = descendants(harness.byId('overview-mesh')).find(el => el.getAttribute('data-mesh-status') === 'default')!
+    expect(card.getAttribute('data-serving')).toBe('1')
+  })
+
   it('REQ-ADM-039 overview mesh status cards summarize each mesh: model, machines, serving, last speed test', async () => {
     const meshes = [
       { id: 'default', name: 'Default', alias: 'codeflare-mesh', machineCount: 1, modelCount: 1 },
